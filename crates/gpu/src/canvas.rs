@@ -1119,6 +1119,17 @@ const UNIFORM_SLOTS_MADE: u64 = 64;
 const SMUDGE_SLOTS_MADE: u64 = 64;
 const WET_PASSES_MADE: u64 = 4;
 
+/// The most wet passes, and smudge stamps' uniform slots, a render makes its buffers for them hold
+/// before it records its work: what a piece of it sent at once takes (each piece's are written as
+/// it is sent, from the buffer's start), at most [`WORK_AT_ONCE`] of work, so this many stamps
+/// painted in place with as many waiting for the rest of their display frame. More are made room
+/// for as they come (see [`Canvas::wet_pass_room`] and `smudge_uniform_room`). Made for all of a
+/// render's stamps instead, a pass of 8 KB each, a render laying a long wet stroke at once asked
+/// for a buffer of 4 GB, past the most a GPU makes, and every render laying wet paint after it
+/// failed (its bind groups invalid, the canvas flickering).
+const WET_PASSES_AT_ONCE: u64 = 2 * (WORK_AT_ONCE / IN_PLACE_STAMP_WORK);
+const SMUDGE_SLOTS_AT_ONCE: u64 = 4 * (WORK_AT_ONCE / IN_PLACE_STAMP_WORK);
+
 /// The most words a list of the rule's tiles holds (8 MB): a part of the canvas whose list would
 /// hold more is laid in smaller parts (see [`rule_lists`]). A sample stroke of thousands of big
 /// stamps took hundreds of MB in one, past what a phone could make.
@@ -2423,6 +2434,10 @@ fn wet_deposit_bounds(stamp: &SmudgeUniform, bounds: IRect) -> IRect {
 /// The pixels a run of stamps' bounds may cover together past twice theirs (see [`deposit_runs`]).
 const RUN_SPARE: u64 = 64 * 64;
 const WET_PASS_SIZE: u64 = std::mem::size_of::<WetPass>() as u64;
+/// What a wet pass takes of its buffer, in whole uniform slots.
+const WET_PASS_SLOT: u64 = WET_PASS_SIZE.div_ceil(SLOT) * SLOT;
+// (a pass is bound alone, within the least a uniform binding holds on any GPU: WebGL2's 16 KB)
+const _: () = assert!(WET_PASS_SIZE <= 16 << 10 && SMUDGE_UNIFORM_SIZE <= 16 << 10 && UNIFORM_SIZE <= 16 << 10);
 
 /// A smudge stroke in progress: what the brush carries, and what the stroke keeps of its layer and
 /// the buffers its compute passes work in (see `smudge.rs`).
@@ -3846,6 +3861,14 @@ pub struct Canvas {
     /// The passes of wet paint a render lays (see [`WetPass`]), and how many it holds.
     wet_params: wgpu::Buffer,
     wet_capacity: u64,
+    /// How many buffers have been made for wet passes past the first (see
+    /// [`Canvas::wet_pass_room`]): for tests.
+    wet_buffers_made: u64,
+    /// The most bytes the buffers of a render's uniforms, smudge stamps' and wet passes may take
+    /// here, below what the device makes (see [`Canvas::buffer_most`]): for tests.
+    buffer_most_set: u64,
+    /// Whether a render's painting has been said to come past what such a buffer holds.
+    told_buffer_most: bool,
     /// Stand-ins for a smudge's grain buffers when its stroke has none.
     smudge_spare: [wgpu::Buffer; 2],
     /// Stamps of input that hasn't happened yet (predicted), drawn over the canvas for one frame.
@@ -4300,6 +4323,9 @@ impl Canvas {
             smudge_room,
             wet_params: wet_params(device, WET_PASSES_MADE),
             wet_capacity: WET_PASSES_MADE,
+            wet_buffers_made: 0,
+            buffer_most_set: u64::MAX,
+            told_buffer_most: false,
             prediction: Vec::new(),
             laid: None,
             laid_second: None,
@@ -5777,6 +5803,45 @@ impl Canvas {
     #[doc(hidden)]
     pub fn set_stamps_at_once(&mut self, stamps: u64) {
         self.stamps_at_once = stamps.max(1);
+    }
+
+    /// Holds the buffers of a render's uniforms, smudge stamps' and wet passes to `bytes` each (none:
+    /// to what the device makes), as on a GPU that makes no bigger buffers: for tests.
+    #[doc(hidden)]
+    pub fn set_buffer_most(&mut self, bytes: Option<u64>) {
+        self.buffer_most_set = bytes.unwrap_or(u64::MAX).max(SLOT.max(WET_PASS_SLOT));
+    }
+
+    /// What the buffers of a render's uniforms, smudge stamps' and wet passes take, bytes, and how
+    /// many buffers of wet passes have been made past the first (each as those laid together came
+    /// to more than the one before held): for tests.
+    #[doc(hidden)]
+    pub fn paint_buffers(&self) -> ([u64; 3], u64) {
+        let sizes = [self.uniform_buffer.size(), self.smudge_params.size(), self.wet_params.size()];
+        (sizes, self.wet_buffers_made)
+    }
+
+    /// The most bytes one of the buffers of a render's uniforms, smudge stamps' and wet passes may
+    /// take: what the device makes (see [`Canvas::set_buffer_most`]).
+    fn buffer_most(&self, device: &wgpu::Device) -> u64 {
+        device.limits().max_buffer_size.min(self.buffer_most_set)
+    }
+
+    /// The most wet passes one buffer holds here.
+    fn wet_passes_most(&self, device: &wgpu::Device) -> u64 {
+        (self.buffer_most(device) / WET_PASS_SLOT).max(1)
+    }
+
+    /// The most uniform slots (smudge stamps' among them) one buffer holds here.
+    fn slots_most(&self, device: &wgpu::Device) -> u64 {
+        (self.buffer_most(device) / SLOT).max(1)
+    }
+
+    /// Says once that a render's painting came past what one of its buffers holds (`what`).
+    fn tell_buffer_most(&mut self, what: std::fmt::Arguments<'_>) {
+        if !std::mem::replace(&mut self.told_buffer_most, true) {
+            log::warn!("{what}");
+        }
     }
 
     /// How many stamps have been queued to be laid so far (each lot of a stroke's, and its
@@ -7904,17 +7969,38 @@ impl Canvas {
         // left to the renders after
         let in_place_most = self.in_place_most(gpu, target_shown, queued_in_place);
         let full = self.full();
+        // the uniforms: the display takes four slots, and frosted panels three and one for each;
+        // remaking the caches composites the layers once more
+        let frosted = target.as_ref().and_then(|t| t.backdrop).map_or(0, |b| b.regions.len() + b.windows.len() + 3);
+        let cached = if self.cache_composites { doc.layers().len() + 2 } else { 0 };
+        let veiled = usize::from(self.veil.is_some());
+        let fixed = doc.layers().len() + 4 + veiled + frosted + cached;
+        let uniforms_most = usize::try_from(self.slots_most(device)).unwrap_or(usize::MAX);
+        let op_slots: Vec<usize> = ops.iter().map(|op| self.slots_for(op, &ops)).collect();
         // what this render may lay: no more stamps than one upload takes, nor (showing the canvas)
-        // more of either kind than its share of the GPU (see `in_place_most`, `dry_most`), the
-        // rest left as it is. Taken whole, a big shape's every move queued up was uploaded, sized
-        // for and put back again by every frame, however little of it the frame laid
+        // more of either kind than its share of the GPU (see `in_place_most`, `dry_most`), nor more
+        // uniforms than a buffer holds, the rest left as it is. Taken whole, a big shape's every
+        // move queued up was uploaded, sized for and put back again by every frame, however little
+        // of it the frame laid
         let (ops, held_back) = {
             let (mut taken, mut count) = (Vec::with_capacity(ops.len()), 0u64);
             let (mut in_place_taken, mut dry_taken) = (0u64, 0u64);
             let mut ops = ops.into_iter();
+            let mut op_slots = op_slots.into_iter();
+            let mut worked = fixed;
             let mut held_back = false;
             while let Some(op) = ops.next() {
                 let n = if let Op::Stamps { instances, .. } = &op { instances.len() as u64 } else { 0 };
+                let slots = op_slots.next().unwrap_or(0);
+                let past_slots = matches!(op, Op::Stamps { .. })
+                    && !taken.is_empty()
+                    && worked.saturating_add(slots) > uniforms_most;
+                if past_slots {
+                    self.tell_buffer_most(format_args!(
+                        "a render's work came to more uniforms than a buffer holds ({uniforms_most}): the rest is \
+                         laid by the renders after"
+                    ));
+                }
                 let past_share = match &op {
                     Op::Stamps { instances, style, second: false, pencil: false, .. } if style.in_place() => {
                         let work = stamps_work(instances, full, true);
@@ -7930,13 +8016,14 @@ impl Canvas {
                     }
                     _ => false,
                 };
-                if past_share || (count > 0 && count.saturating_add(n) > most_stamps) {
+                if past_share || past_slots || (count > 0 && count.saturating_add(n) > most_stamps) {
                     let rest: Vec<Op> = std::iter::once(op).chain(ops.by_ref()).collect();
                     self.ops.splice(0..0, rest);
                     held_back = true;
                     break;
                 }
                 count = count.saturating_add(n);
+                worked = worked.saturating_add(slots);
                 taken.push(op);
             }
             (taken, held_back)
@@ -7966,15 +8053,12 @@ impl Canvas {
             gpu.queue.write_buffer(&self.stamp_buffer, 0, bytemuck::cast_slice(&instances));
         }
 
-        // the display takes four slots, and frosted panels three and one for each
-        let frosted = target.as_ref().and_then(|t| t.backdrop).map_or(0, |b| b.regions.len() + b.windows.len() + 3);
-        // remaking the caches composites the layers once more
-        let cached = if self.cache_composites { doc.layers().len() + 2 } else { 0 };
         let worked: usize = ops.iter().map(|op| self.slots_for(op, &ops)).sum();
-        let veiled = usize::from(self.veil.is_some());
-        let slots = (worked + doc.layers().len() + 4 + veiled + frosted + cached) as u64;
+        // (as many as a buffer holds at most: the work taken above comes to no more)
+        let slots_most = self.slots_most(device);
+        let slots = ((worked + fixed) as u64).min(slots_most);
         if slots > self.uniform_slots {
-            self.uniform_slots = slots.next_power_of_two();
+            self.uniform_slots = slots.next_power_of_two().min(slots_most);
             let (buffer, bind) = uniforms(device, &self.pipelines.uniform_layout, self.uniform_slots);
             self.uniform_buffer = buffer;
             self.uniform_bind = bind;
@@ -7982,8 +8066,9 @@ impl Canvas {
         // the uniforms stamps painted in place take: a stamp's own and, for wet paint, its pass's
         // (at most one a stamp, the stamps held back from before among them). Paint laid apart is
         // put together after each lot of stamps, each lot of its second's, and twice as a stroke
-        // ends. Too few passes and none of it is written: the stroke, started again, comes out
-        // with nothing (a stamp cut into windows takes more uniforms: `smudge.rs` makes room)
+        // ends. Made ahead for no more than a piece of the work sent at once takes (see
+        // `WET_PASSES_AT_ONCE`), nor than a buffer holds: each piece's are written as it is sent,
+        // and more are made room for as they come (`wet_pass_room`, `smudge_uniform_room`)
         let held = self.smudge.as_ref().map_or(0, |s| s.pending.len() as u64);
         let (smudge_count, wet_count) = ops.iter().fold((2 * held + 1, held + 1), |(slots, passes), op| match op {
             Op::Stamps { second: true, .. } => (slots + 1, passes),
@@ -7994,13 +8079,17 @@ impl Canvas {
             Op::Commit(stroke) if stroke.style.in_place() => (slots + 2, passes),
             _ => (slots, passes),
         });
-        let smudge_count = smudge_count * SMUDGE_UNIFORM_SIZE.div_ceil(SLOT);
+        let smudge_most = self.slots_most(device);
+        let smudge_count =
+            (smudge_count * SMUDGE_UNIFORM_SIZE.div_ceil(SLOT)).min(SMUDGE_SLOTS_AT_ONCE).min(smudge_most);
         if smudge_count > self.smudge_capacity {
-            self.smudge_capacity = smudge_count.next_power_of_two();
+            self.smudge_capacity = smudge_count.next_power_of_two().min(smudge_most);
             self.smudge_params = smudge_params(device, self.smudge_capacity);
         }
+        let wet_most = self.wet_passes_most(device);
+        let wet_count = wet_count.min(WET_PASSES_AT_ONCE).min(wet_most);
         if wet_count > self.wet_capacity {
-            self.wet_capacity = wet_count.next_power_of_two();
+            self.wet_capacity = wet_count.next_power_of_two().min(wet_most);
             self.wet_params = wet_params(device, self.wet_capacity);
         }
         let mut uniforms = UniformData::default();
@@ -9926,6 +10015,32 @@ impl Canvas {
         self.bands(smudge::Pipe::Synthesize, uniform, rect, (true, false), 0)
     }
 
+    /// Room for `count` more wet passes in the buffer they go in, `passes` those it holds so far
+    /// (written to it as the work they go with is sent): where it hasn't that much left, those are
+    /// written to it now (the passes laid with it read them, as they are when it is sent) and the
+    /// rest go in another, as big as they take as far as a buffer may be (see
+    /// [`Canvas::buffer_most`]). Whether all of them fit in it: past that, said once.
+    fn wet_pass_room(&mut self, gpu: &Gpu, passes: &mut UniformData, count: u64) -> bool {
+        if passes.data.len() as u64 / WET_PASS_SLOT + count <= self.wet_capacity {
+            return true;
+        }
+        if !passes.data.is_empty() {
+            gpu.queue.write_buffer(&self.wet_params, 0, &passes.data);
+        }
+        *passes = UniformData::default();
+        let most = self.wet_passes_most(&gpu.device);
+        self.wet_capacity = self.wet_capacity.max(count).next_power_of_two().min(most);
+        self.wet_params = wet_params(&gpu.device, self.wet_capacity);
+        self.wet_buffers_made = self.wet_buffers_made.saturating_add(1);
+        if count > most {
+            self.tell_buffer_most(format_args!(
+                "wet paint: {count} passes at once, past the {most} a buffer holds here: laid a buffer of them at a \
+                 time"
+            ));
+        }
+        count <= most
+    }
+
     /// Lays wet paint, a pass a display frame (see [`wet_pass`]; at most [`WET_PASS_MOST`] stamps):
     /// `stamps` in order, with their wet-mix scaling and places in the stroke. Each pass works out
     /// what each of its stamps lays down from the layer as the pass finds it (see the shader's
@@ -9968,6 +10083,15 @@ impl Canvas {
         let defer_synthesis = defer_synthesis && laid_apart == 1;
         let mut pieces = if defer_synthesis { Vec::new() } else { self.due_synthesis() };
         let groups = |r: IRect| [r.width().div_ceil(8), r.height().div_ceil(8)];
+        // room for its passes in the buffer they go in: a pass a stamp at most (dry, a pass a lot
+        // of them). Where they come to more than a buffer holds, the pieces listed so far are laid
+        // as it fills, with the passes it holds, and the rest listed in another
+        let passes_at_most = match style.wet_pull {
+            None if self.stamp_by_stamp => 0,
+            None => stamps.len().div_ceil(WET_PASS_MOST) as u64,
+            Some(_) => stamps.len() as u64,
+        };
+        let fits = self.wet_pass_room(gpu, passes, passes_at_most);
         if style.wet_pull.is_none() {
             // dry paint laid in place: each stamp lays the paint itself, no pass of plots; listed a
             // lot at a time as a pass's stamps are, and laid in runs at once (each rounding as the
@@ -10014,6 +10138,10 @@ impl Canvas {
                 if self.stamp_by_stamp {
                     pieces.extend(one_by_one(self, &own, 0));
                     continue;
+                }
+                if !fits && passes.data.len() as u64 / WET_PASS_SLOT >= self.wet_capacity {
+                    self.lay_pieces(gpu, encoder, params, &std::mem::take(&mut pieces), (&brush, second.as_ref()));
+                    self.wet_pass_room(gpu, passes, 1);
                 }
                 let listed = passes.push(&list);
                 let boxes: Vec<(usize, IRect)> = own.iter().map(|(_, b)| *b).enumerate().collect();
@@ -10086,6 +10214,10 @@ impl Canvas {
                     let group = rest.get(..count.max(1)).unwrap_or_default();
                     *done += group.len().max(1);
                     let n = group.len();
+                    if !fits && passes.data.len() as u64 / WET_PASS_SLOT >= self.wet_capacity {
+                        self.lay_pieces(gpu, encoder, params, &std::mem::take(&mut pieces), (&brush, second.as_ref()));
+                        self.wet_pass_room(gpu, passes, 1);
+                    }
                     let Some(carry) = self.smudge.as_mut().and_then(|s| s.carries.get_mut(*copy)) else { continue };
                     let first = carry.passes == 0;
                     // each plot as many texels a side as the pass's largest stamp is pixels across,
@@ -16806,7 +16938,7 @@ fn spare_buffer(device: &wgpu::Device) -> wgpu::Buffer {
 fn wet_params(device: &wgpu::Device, count: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("wet passes"),
-        size: count.max(1) * WET_PASS_SIZE.div_ceil(SLOT) * SLOT,
+        size: count.max(1) * WET_PASS_SLOT,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })

@@ -7894,3 +7894,172 @@ fn wet_dual_brush_frames() {
     assert!(free <= 1.0, "freehand frames resident took {free:.2} of the windows' time");
     assert!(moved <= 0.9, "shape moves resident took {moved:.2} of the windows' time");
 }
+
+/// A long wet stroke's `n` small stamps, zigzagging down a canvas `width` × `height` a little apart,
+/// eight a display frame (as a pen drawing quickly lays them).
+fn long_wet_stroke(n: usize, width: u32, height: u32) -> Vec<Stamp> {
+    let (w, h) = (width as f32 - 20.0, height as f32 - 20.0);
+    (0..n)
+        .map(|i| {
+            let across = (i as f32 / 160.0).fract();
+            let x = 10.0 + w * (1.0 - (2.0 * across - 1.0).abs());
+            let y = 10.0 + h * i as f32 / n as f32;
+            Stamp { time_ms: i as f64 * 2.0, distance: i as f32 * 3.0, ..Stamp::round(Vec2::new(x, y), 4.0, 0.8) }
+        })
+        .collect()
+}
+
+/// Wet paint with wet edges (put together with what it is laid on as it goes).
+fn long_wet_style() -> StrokeStyle {
+    StrokeStyle {
+        wet_pull: Some(0.9),
+        wet_edges: 0.5,
+        grade: 1.0,
+        dilution: 0.4,
+        load: 0.3,
+        rendering: Rendering::Gradual,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.1, 0.3, 0.8], 1.0)
+    }
+}
+
+/// Stripes of red, yellow and white down a picture `width` × `height`, 24 pixels wide.
+fn stripes(width: u32, height: u32) -> Vec<u8> {
+    (0..width * height)
+        .flat_map(|i| match (i % width / 24) % 3 {
+            0 => [230, 60, 40, 255],
+            1 => [250, 220, 80, 255],
+            _ => [255, 255, 255, 255],
+        })
+        .collect()
+}
+
+/// `stamps` of `style` laid as one stroke on a canvas `width` × `height` over stripes of colour,
+/// all in the one render that lays them (frames fallen behind, or work run without a frame), or
+/// (`each`) a render for each lot of 40 as they come, the buffers of the render's painting held to
+/// `most` bytes each where given: the layer, and the canvas's buffers of uniforms, smudge stamps
+/// and wet passes as it left them (see `Canvas::paint_buffers`).
+fn wet_laid(
+    gpu: &Gpu,
+    (width, height): (u32, u32),
+    style: StrokeStyle,
+    stamps: &[Stamp],
+    (most, each): (Option<u64>, bool),
+) -> (Vec<u8>, ([u64; 3], u64)) {
+    let mut doc = Document::new(width, height);
+    let mut canvas = Canvas::new(gpu, &doc).unwrap();
+    canvas.set_buffer_most(most);
+    canvas.upload_layer(gpu, doc.current(), &stripes(width, height)).unwrap();
+    canvas.begin_stroke(doc.current(), style);
+    for lot in stamps.chunks(40) {
+        canvas.add_stamps(lot);
+        if each {
+            canvas.render(gpu, &mut doc, None);
+        }
+    }
+    canvas.end_stroke();
+    canvas.render(gpu, &mut doc, None);
+    (canvas.read_layer(gpu, doc.current()).unwrap(), canvas.paint_buffers())
+}
+
+/// The canvas flickering as wet brushes painted, on an AMD laptop's Direct3D 12 (discord): a render
+/// that laid a long wet stroke at once made its buffer of wet passes for all of the stroke's stamps, a
+/// pass of 8 KB each, though each piece of the render's work sent writes its own from the buffer's
+/// start. Past 2^18 stamps that came to 4 GB, more than the GPU makes (2 GB): the buffer and every
+/// bind group of it were invalid from then on, and each render laying wet paint after it failed
+/// whole. Here the same on a GPU held to buffers of 32 MB, where 4097 stamps at once were past
+/// it: 5000 of them lay with no GPU error, as on the GPU as it is and as the same stroke laid a lot
+/// a render; and neither GPU keeps more than a piece's passes (512 of them, 4 MB), where they kept
+/// 8192 (64 MB). (Wet paint needs buffers of 17 MB to carry its plots.)
+#[test]
+fn a_long_wet_stroke_laid_at_once_keeps_its_passes_to_a_buffer_the_gpu_makes() {
+    let Some(full) = gpu() else { return };
+    let limits = wgpu::Limits {
+        max_buffer_size: 32 << 20,
+        max_storage_buffer_binding_size: full.device.limits().max_storage_buffer_binding_size.min(32 << 20),
+        ..full.device.limits()
+    };
+    let Ok(held) = Gpu::headless_limited(limits) else { return };
+    assert_eq!(held.device.limits().max_buffer_size, 32 << 20);
+    let (_check, _held_check) = (NoErrors(&full), NoErrors(&held));
+    let stamps = long_wet_stroke(5000, 512, 256);
+    let (on_full, (full_buffers, _)) = wet_laid(&full, (512, 256), long_wet_style(), &stamps, (None, false));
+    let (at_once, (held_buffers, made)) = wet_laid(&held, (512, 256), long_wet_style(), &stamps, (None, false));
+    let (in_lots, _) = wet_laid(&held, (512, 256), long_wet_style(), &stamps, (None, true));
+    eprintln!(
+        "uniforms', smudge stamps', wet passes' buffers: {:?} KB, held to 32 MB {:?} KB ({made} more)",
+        full_buffers.map(|b| b >> 10),
+        held_buffers.map(|b| b >> 10)
+    );
+    assert_eq!(held.errors(), 0, "GPU errors held to 32 MB buffers");
+    for buffers in [full_buffers, held_buffers] {
+        assert!(buffers.iter().all(|&b| b <= 32 << 20), "{buffers:?}");
+        assert!(buffers[2] <= 4 << 20, "wet passes for more than a piece of the work: {} KB", buffers[2] >> 10);
+    }
+    // it laid paint, as laid a lot a render and on the GPU as it is
+    let under = stripes(512, 256);
+    let painted = at_once.as_chunks::<4>().0.iter().zip(under.as_chunks::<4>().0).filter(|(p, u)| p != u).count();
+    let differ = |other: &[u8]| at_once.iter().zip(other).filter(|(a, b)| a != b).count();
+    let (from_lots, from_full) = (differ(&in_lots), differ(&on_full));
+    eprintln!(
+        "{painted} of {} pixels painted; channels otherwise: {from_lots} a lot a render, {from_full} unheld",
+        512 * 256
+    );
+    assert!(painted > 20_000, "{painted} pixels painted");
+    assert_eq!(from_lots, 0, "laid at once, {from_lots} channels came out otherwise than a lot a render");
+    assert_eq!(from_full, 0, "held to 32 MB buffers, {from_full} channels came out otherwise");
+}
+
+/// Wet paint whose passes laid together come to more than a buffer of them holds (held here to 8
+/// passes a buffer, and the uniforms to 256) lays them a buffer at a time, with no GPU error and
+/// the same picture as laid with room for them, its buffers within what they were held to. With
+/// wet edges and without.
+#[test]
+fn wet_paint_past_what_a_buffer_of_its_passes_holds_lays_a_buffer_at_a_time() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let stamps = long_wet_stroke(1200, 384, 192);
+    for style in [long_wet_style(), StrokeStyle { wet_edges: 0.0, ..long_wet_style() }] {
+        let (roomy, _) = wet_laid(&gpu, (384, 192), style, &stamps, (None, false));
+        let (held, (buffers, made)) = wet_laid(&gpu, (384, 192), style, &stamps, (Some(64 << 10), false));
+        let differ = roomy.iter().zip(&held).filter(|(a, b)| a != b).count();
+        let most = roomy.iter().zip(&held).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        eprintln!(
+            "wet edges {}: {made} buffers of wet passes made past the first, buffers {:?} KB; {differ} channels \
+             differ, by {most} at most",
+            style.wet_edges,
+            buffers.map(|b| b >> 10)
+        );
+        assert!(made > 10, "the passes never came past a buffer: {made}");
+        assert!(buffers.iter().all(|&b| b <= 64 << 10), "{buffers:?}");
+        assert_eq!(differ, 0, "laid a buffer at a time, {differ} channels came out otherwise (by {most})");
+    }
+}
+
+/// A render whose work comes to more uniforms than a buffer holds (held here to 256 slots, a stroke
+/// of 400 lots of stamps taking two each) lays as many as fit and leaves the rest to the renders
+/// after it, with no GPU error and the same picture as laid in one.
+#[test]
+fn work_past_what_a_buffer_of_uniforms_holds_waits_for_the_next_render() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let stamps: Vec<Stamp> =
+        (0..400).map(|i| dot(Vec2::new(8.0 + i as f32 * 0.6, 32.0 + (i % 7) as f32), 6.0)).collect();
+    let lay = |most: Option<u64>| {
+        let mut doc = Document::new(256, 64);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.set_buffer_most(most);
+        canvas.begin_stroke(doc.current(), style(StrokeTool::Paint, 0.5));
+        for stamp in &stamps {
+            canvas.add_stamps(std::slice::from_ref(stamp));
+        }
+        canvas.end_stroke();
+        canvas.render(&gpu, &mut doc, None);
+        (canvas.read_layer(&gpu, doc.current()).unwrap(), canvas.paint_buffers().0)
+    };
+    let (roomy, _) = lay(None);
+    let (held, buffers) = lay(Some(64 << 10));
+    eprintln!("held to 64 KB: buffers {:?} KB", buffers.map(|b| b >> 10));
+    assert!(buffers.iter().all(|&b| b <= 64 << 10), "{buffers:?}");
+    assert!(roomy.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count() > 3000);
+    assert_eq!(roomy, held, "laid over more renders, it came out otherwise");
+}
