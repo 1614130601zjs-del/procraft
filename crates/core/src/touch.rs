@@ -65,9 +65,41 @@ pub enum CompanionMode {
 const RAPID_REPEAT_MS: f64 = 120.0;
 /// A pen held over the canvas and not heard from for this long (seconds) has gone.
 const PEN_HOVER_STALE_S: f32 = 0.5;
+/// A finger landing this soon (seconds) after the system said the pen was no longer held over the
+/// canvas is still taken by Hover's touch: a system may end the pen's hover as a finger lands,
+/// just before it (one device's input at a time), and Galaxy tablets are said to let no finger
+/// through at all while the S Pen is held over the glass, only as it leaves.
+const HOVER_TOUCH_GRACE_S: f32 = 0.2;
 /// After the pen leaves (lifts, or stops being held over the canvas), a finger landing alone is
 /// still taken for the hand that held it for this long (seconds).
 const PEN_GONE_S: f32 = 0.5;
+
+/// Says in the log, once a run each, how a finger landed with Hover's touch on: while the pen was
+/// held over the canvas (`hovering`), or not (`taken` all the same, its hover having ended just
+/// now), the pen last heard of then at `heard`. Whether a tablet lets a finger through while its
+/// pen is held over the glass then shows in a report's log.
+fn tell_hover_touch(hovering: bool, taken: bool, heard: Option<std::time::Instant>) {
+    static WHILE_HOVERING: AtomicBool = AtomicBool::new(false);
+    static NOT_HOVERING: AtomicBool = AtomicBool::new(false);
+    if hovering {
+        if !WHILE_HOVERING.swap(true, Ordering::Relaxed) {
+            log::info!("Hover's touch: a finger landed while the pen was held over the canvas");
+        }
+        return;
+    }
+    if NOT_HOVERING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let taken = if taken { "taken" } else { "not taken" };
+    match heard {
+        Some(at) => log::info!(
+            "Hover's touch: a finger landed with the pen not held over the canvas, last heard of {} ms before ({taken})",
+            at.elapsed().as_millis()
+        ),
+        None => log::info!("Hover's touch: a finger landed with no pen held over the canvas yet ({taken})"),
+    }
+}
+
 /// A pen has given a pressure over nothing since the app started: each artwork's touches begin
 /// knowing it.
 static PEN_PRESSURE: AtomicBool = AtomicBool::new(false);
@@ -661,6 +693,9 @@ pub(crate) struct Touches {
     /// When the pen was last told held over the canvas (none: it has left), and Hover's touch:
     /// where its finger last was (window x) and how far apart two fingers last were.
     pen_hovering: Option<std::time::Instant>,
+    /// When the system last said the pen was no longer held over the canvas (see
+    /// [`HOVER_TOUCH_GRACE_S`]).
+    hover_ended: Option<std::time::Instant>,
     /// The pen on the canvas, when it last lifted (its input's time, milliseconds), and when it was
     /// last no longer held over it.
     pen_pointer: Option<u64>,
@@ -787,6 +822,7 @@ impl Default for Touches {
             pan_last: None,
             panned: false,
             pen_hovering: None,
+            hover_ended: None,
             pen_pointer: None,
             pen_lifted_ms: None,
             pen_left: None,
@@ -1332,8 +1368,10 @@ impl CanvasSession {
         let now = std::time::Instant::now();
         if hovering {
             t.pen_hovering = Some(now);
+            t.hover_ended = None;
         } else if t.pen_hovering.take().is_some() {
             t.pen_left = Some(now);
+            t.hover_ended = Some(now);
         }
         let lone = matches!(t.mode, Mode::Finger | Mode::Idle | Mode::Pick | Mode::Held);
         if hovering && !was_near && Self::pen_near(&t, None) && !t.down.is_empty() && t.modify_pointer.is_none() && lone
@@ -2197,9 +2235,19 @@ impl CanvasSession {
             out.push(TouchCommand::Pick { x: at.0, y: at.1 });
             return;
         }
-        // Hover: with the pen held over the canvas, a finger drags the opacity and a pinch the size
+        // Hover: with the pen held over the canvas (or its hover ended by the system just now, see
+        // `HOVER_TOUCH_GRACE_S`), a finger drags the opacity and a pinch the size
         let hovering = t.pen_hovering.is_some_and(|at| at.elapsed().as_secs_f32() < PEN_HOVER_STALE_S);
-        if kind == PointerKind::Finger && hovering && t.settings.hover_touch && self.shared.lock().shape.is_none() {
+        let just_ended =
+            t.pen_pointer.is_none() && t.hover_ended.is_some_and(|at| at.elapsed().as_secs_f32() < HOVER_TOUCH_GRACE_S);
+        if kind == PointerKind::Finger && t.settings.hover_touch {
+            tell_hover_touch(hovering, just_ended, t.pen_hovering.or(t.hover_ended));
+        }
+        if kind == PointerKind::Finger
+            && (hovering || just_ended)
+            && t.settings.hover_touch
+            && self.shared.lock().shape.is_none()
+        {
             t.stroke_pointer = id;
             t.hover_x = at.0;
             t.hover_spread = 0.0;
@@ -5270,6 +5318,63 @@ mod tests {
         assert_eq!(s.touch_layer_opacity(), None);
     }
 
+    /// A Galaxy Tab S10 Ultra's S Pen (Discord): Hover's touch did nothing there. The system may
+    /// end the pen's hover as a finger lands, just before the finger comes, and Galaxy tablets let
+    /// no finger through while the S Pen is held over the glass, only as it leaves it: a finger
+    /// landing within [`HOVER_TOUCH_GRACE_S`] of the hover's end is still Hover's, dragging the
+    /// opacity and pinching the size to its lift. Later, or with the pen on the glass, it is not:
+    /// it paints, or is the hand's.
+    #[test]
+    fn a_finger_landing_as_the_system_ends_the_pen_s_hover_is_still_hover_s() {
+        let s = session();
+        s.shared.lock().window_size = (1000, 800);
+        s.set_brush_size(0.5);
+        s.set_brush_opacity(0.5);
+        s.set_touch_settings(TouchSettings { hover_touch: true, ..TouchSettings::default() });
+        // the hover ended as the finger came: a fifth of the window across adds a fifth
+        s.set_touch_pen_hovering(true);
+        s.set_touch_pen_hovering(false);
+        s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 0.0));
+        assert_eq!(s.touch_move(1, at(300.0, 100.0, 16.0)), vec![TouchCommand::BrushChanged]);
+        assert!((s.info().opacity - 0.7).abs() < 1e-4, "{}", s.info().opacity);
+        // a second finger, the pen still away: twice as far apart, twice the size
+        s.touch_down(2, PointerKind::Finger, at(400.0, 100.0, 20.0));
+        s.touch_move(2, at(500.0, 100.0, 30.0));
+        assert!((s.info().size - 1.0).abs() < 1e-4, "{}", s.info().size);
+        s.touch_up(2, at(500.0, 100.0, 40.0));
+        let out = s.touch_up(1, at(300.0, 100.0, 50.0));
+        assert!(!out.contains(&TouchCommand::StrokeEnded), "{out:?}");
+        // just within the grace: still Hover's
+        let within = std::time::Duration::from_secs_f32(HOVER_TOUCH_GRACE_S * 0.75);
+        s.set_touch_pen_hovering(true);
+        s.set_touch_pen_hovering(false);
+        s.touches().hover_ended = std::time::Instant::now().checked_sub(within);
+        s.touch_down(1, PointerKind::Finger, at(300.0, 100.0, 100.0));
+        assert_eq!(s.touch_move(1, at(200.0, 100.0, 116.0)), vec![TouchCommand::BrushChanged]);
+        assert!((s.info().opacity - 0.6).abs() < 1e-4, "{}", s.info().opacity);
+        s.touch_up(1, at(200.0, 100.0, 130.0));
+        // past it: the finger paints
+        let past = std::time::Duration::from_secs_f32(HOVER_TOUCH_GRACE_S + 0.05);
+        s.set_touch_pen_hovering(true);
+        s.set_touch_pen_hovering(false);
+        s.touches().hover_ended = std::time::Instant::now().checked_sub(past);
+        s.touches().pen_left = None;
+        s.touch_down(1, PointerKind::Finger, at(10.0, 10.0, 200.0));
+        s.touch_move(1, at(60.0, 10.0, 220.0));
+        assert!(s.touch_up(1, at(60.0, 10.0, 240.0)).contains(&TouchCommand::StrokeEnded));
+        assert!((s.info().opacity - 0.6).abs() < 1e-4, "the opacity left as it was");
+        // the hover ended as the pen came down to draw: a finger landing is the hand's, not Hover's
+        s.set_touch_pen_hovering(true);
+        s.set_touch_pen_hovering(false);
+        s.touch_down(5, PointerKind::Stylus, at(300.0, 300.0, 300.0));
+        assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 500.0, 310.0)).is_empty());
+        s.touch_move(1, at(300.0, 500.0, 320.0));
+        s.touch_move(5, at(340.0, 320.0, 330.0));
+        assert!(s.touch_up(5, at(360.0, 330.0, 340.0)).contains(&TouchCommand::StrokeEnded));
+        s.touch_up(1, at(300.0, 500.0, 350.0));
+        assert!((s.info().opacity - 0.6).abs() < 1e-4, "the opacity left as it was");
+    }
+
     #[test]
     fn hover_s_finger_drags_the_opacity_and_two_pinch_the_size() {
         let s = session();
@@ -5294,8 +5399,9 @@ mod tests {
         assert!((s.info().opacity - 0.75).abs() < 1e-4, "{}", s.info().opacity);
         let out = s.touch_up(1, at(250.0, 100.0, 50.0));
         assert!(!out.contains(&TouchCommand::StrokeEnded), "{out:?}");
-        // the pen gone, a finger paints again
+        // the pen gone (a while ago), a finger paints again
         s.set_touch_pen_hovering(false);
+        s.touches().hover_ended = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1));
         s.touch_down(1, PointerKind::Finger, at(10.0, 10.0, 100.0));
         s.touch_move(1, at(60.0, 10.0, 120.0));
         assert!(s.touch_up(1, at(60.0, 10.0, 140.0)).contains(&TouchCommand::StrokeEnded));
