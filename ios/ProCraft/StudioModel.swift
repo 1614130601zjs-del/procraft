@@ -289,7 +289,8 @@ final class StudioModel {
                 }
                 DispatchQueue.main.async {
                     guard let self, self.isOpen, self.dual else { return }
-                    self.parts = made
+                    // (a part whose ask gave way to a newer one keeps the stroke it shows)
+                    self.parts = zip(made, self.parts).map { $0 ?? $1 }
                 }
             }
         }

@@ -660,7 +660,7 @@ impl CanvasSession {
                 None => return,
             }
         };
-        self.clear_layer();
+        self.wipe_pad();
         // drawn as they were, they are kept again as they go
         for (pointer, input) in strokes {
             if input.is_empty() {
@@ -669,6 +669,23 @@ impl CanvasSession {
             self.stroke_begin(pointer, input);
             self.stroke_end(Vec::new());
         }
+    }
+
+    /// Clears the layer the pad's strokes are drawn on again (see [`CanvasSession::replay_strokes`]),
+    /// behind what is queued: nothing laid or read back here. (The Clear of the layers' menu lays
+    /// all that is queued under the canvas's lock and reads back what is painted, for an undo step
+    /// the pad has no use for: on a weak GPU a pad drawn again as a slider moved held its lock for
+    /// seconds so, and a touch on the pad waited behind it.)
+    fn wipe_pad(&self) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+        let current = st.doc.current();
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.clear_layer(current);
+        }
+        self.shared.frame(st);
     }
 
     /// This canvas (the brush studio's pad) paints like `studio`'s brush being edited, in colour
@@ -687,6 +704,11 @@ impl CanvasSession {
         let pad = std::sync::Arc::clone(&self);
         std::thread::spawn(move || {
             loop {
+                // the frames lay what they still lay of the last redraw first, the pad let go
+                // meanwhile: with the frames held they couldn't, and the pad's clearing waited a
+                // quarter of a second for them, then laid all of it at once under the pad's lock
+                // (seconds of a weak GPU's, a touch on the pad waiting behind them), to clear it
+                pad.shared.await_frames_laid_while_drawn();
                 let next = {
                     let mut sync = pad.shared.pad_sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     match sync.next.take() {
@@ -776,7 +798,9 @@ impl CanvasSession {
         let sample = std::mem::replace(&mut self.shared.lock().pad_sample, false);
         if sample {
             self.forget_strokes();
-            self.clear_layer();
+            // (on the app's thread, as the pen lands: the Clear of the layers' menu waited there for
+            // the frames to lay the scribble, then read back what was painted)
+            self.wipe_pad();
         }
     }
 

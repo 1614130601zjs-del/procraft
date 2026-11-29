@@ -7291,7 +7291,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            if (studioOpen) studioParts = parts
+            // (a part whose ask gave way to a newer one keeps the stroke it shows)
+            if (studioOpen) studioParts = parts.mapIndexed { i, part -> part ?: studioParts.getOrNull(i) }
         }
     }
 

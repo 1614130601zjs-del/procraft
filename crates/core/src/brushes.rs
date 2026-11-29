@@ -788,8 +788,19 @@ impl CanvasSession {
         self.sample_stroke(brush, width, height, false, None)
     }
 
-    /// The same of the first or `second` part alone of the dual brush open in the studio.
+    /// The same of the first or `second` part alone of the dual brush open in the studio, the
+    /// newest ask for each part drawn as for the whole: asked for again as a slider rests, each was
+    /// drawn, one after another, a weak GPU's seconds each, and the strokes asked for after waited
+    /// behind them.
     pub fn studio_part_preview(&self, second: bool, width: u32, height: u32) -> Option<ThumbnailImage> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (first_asks, second_asks) = &self.shared.studio_part_previews;
+        let asks = if second { second_asks } else { first_asks };
+        let ask = asks.fetch_add(1, SeqCst).wrapping_add(1);
+        let _turn = STUDIO_PREVIEW_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if asks.load(SeqCst) != ask {
+            return None;
+        }
         let brush = self.shared.lock().studio_part(second)?;
         self.sample_stroke(brush, width, height, false, None)
     }
