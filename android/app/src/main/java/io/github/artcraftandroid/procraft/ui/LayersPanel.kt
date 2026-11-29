@@ -79,6 +79,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
@@ -194,7 +195,9 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var dragId by remember { mutableStateOf<ULong?>(null) }
-    var dragOffset by remember { mutableFloatStateOf(0f) }
+    // where the dragged rows were as the drag began, and how far the finger and the list have gone
+    // since: the rows follow the finger, whatever place the list lays them in
+    var drag by remember { mutableStateOf<RowDrag?>(null) }
     // the rows that go with the dragged one (its mask, a group's layers)
     var dragUnit by remember { mutableStateOf(emptySet<ULong>()) }
     // where the dragged row lands if let go now, and the row it has been held over long enough to
@@ -283,13 +286,15 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
             // the row under the dragged one's middle, and since when
             var over: ULong? = null
             var overSince = last
-            // placed again only when it moves or a hold comes due
-            var placedFor: Pair<Float, ULong?>? = null
+            // placed again only when it moves, the list scrolls under it or a hold comes due
+            var placedFor: Triple<Float, Float, ULong?>? = null
             while (true) {
                 val now = androidx.compose.runtime.withFrameNanos { it }
                 val seconds = (now - last) / 1e9f
                 last = now
-                val y = (rows[id] ?: continue).center.y + dragOffset
+                val d = drag?.takeIf { it.id == id } ?: continue
+                // under the finger, wherever the list lays the row
+                val y = d.middle()
                 // held over one row a moment, it goes onto it when let go
                 val under = rows.entries.firstOrNull { (k, r) -> k !in dragUnit && y >= r.top && y < r.bottom }?.key
                 if (under != over) {
@@ -297,9 +302,9 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                     overSince = now
                 }
                 heldOver = over.takeIf { (now - overSince) / 1e9f >= vm.rowHoldSeconds }
-                if (placedFor != y to heldOver) {
-                    placedFor = y to heldOver
-                    dropAt = vm.rowDrop(id, rows, y, heldOver)
+                if (placedFor != Triple(y, d.scrolled, heldOver)) {
+                    placedFor = Triple(y, d.scrolled, heldOver)
+                    dropAt = vm.rowDrop(id, d.rowsNow(rows), y, heldOver)
                 }
                 val box = listBox[0]
                 val towards = when {
@@ -307,7 +312,10 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                     y > box.bottom - dragEdge -> (y - box.bottom + dragEdge) / dragEdge
                     else -> 0f
                 }.coerceIn(-1f, 1f)
-                if (towards != 0f) dragOffset += list.scrollBy(towards * dragScroll * seconds)
+                if (towards != 0f) {
+                    val scrolled = list.scrollBy(towards * dragScroll * seconds)
+                    drag = drag?.takeIf { it.id == id }?.scrolledBy(scrolled)
+                }
             }
         }
         // two rows being pinched, each following its finger part of the way
@@ -339,14 +347,35 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                 val pinnable = androidx.compose.ui.layout.LocalPinnableContainer.current
                 val pinned = remember { arrayOfNulls<androidx.compose.ui.layout.PinnableContainer.PinnedHandle>(1) }
                 val aside by androidx.compose.animation.core.animateFloatAsState(
-                    remember(l.id) { androidx.compose.runtime.derivedStateOf { if (dragId == null) 0f else makingWay(l.id, dragUnit, dropAt, rows, rowGap) } }.value,
+                    remember(l.id) {
+                        androidx.compose.runtime.derivedStateOf {
+                            val d = drag
+                            if (dragId == null || d == null) 0f else makingWay(l.id, dragUnit, dropAt, d.rowsNow(rows), rowGap)
+                        }
+                    }.value,
                     Motion.rowFade(),
                 )
                 Column(
                     Modifier.animateItem(Motion.rowFade(), if (dragging || blendAt >= 0) null else Motion.rowMove(), Motion.rowFade())
                         .onGloballyPositioned { rows[l.id] = it.boundsInWindow() }
-                        .zIndex(if (dragging) 1f else squeeze?.above(l.id) ?: 0f).graphicsLayer {
-                            translationY = if (dragging) dragOffset else (squeeze?.offset(l.id) ?: 0f) + aside
+                        .zIndex(if (dragging) 1f else squeeze?.above(l.id) ?: 0f)
+                        // dragged, drawn under the finger from wherever the list lays it (scrolled
+                        // away, it lays the row beside the rows it shows, not where it belongs)
+                        .layout { measurable, constraints ->
+                            val placeable = measurable.measure(constraints)
+                            layout(placeable.width, placeable.height) {
+                                // (read only by the dragged rows: the others aren't placed again as it moves)
+                                val d = if (dragging) drag else null
+                                if (d != null) {
+                                    val shift = coordinates?.positionInWindow()?.let { d.shift(l.id, it.y) } ?: (d.moved + d.scrolled)
+                                    placeable.placeWithLayer(0, 0) { translationY = shift }
+                                } else {
+                                    placeable.place(0, 0)
+                                }
+                            }
+                        }
+                        .graphicsLayer {
+                            translationY = if (dragging) 0f else (squeeze?.offset(l.id) ?: 0f) + aside
                             alpha = if (blendAt in 0 until index) belowShown else 1f
                         }
                         .twoFingers(
@@ -364,9 +393,10 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                             if (l.kind == LayerType.MASK) return@pointerInput
                             detectDragGesturesAfterLongPress(
                                 onDragStart = {
+                                    val unit = vm.movingWith(l) + l.id
                                     dragId = l.id
-                                    dragOffset = 0f
-                                    dragUnit = vm.movingWith(l) + l.id
+                                    drag = RowDrag(l.id, unit.mapNotNull { k -> rows[k]?.let { k to it } }.toMap())
+                                    dragUnit = unit
                                     dropAt = null
                                     heldOver = null
                                     swiped = null
@@ -374,21 +404,21 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                                 },
                                 onDrag = { change, amount ->
                                     change.consume()
-                                    dragOffset += amount.y
+                                    drag = drag?.takeIf { it.id == l.id }?.movedBy(amount.y)
                                     // dragged out past the panel's side, the row (with what goes with it) is
                                     // lifted out, held by the finger from then on wherever it goes
                                     val at = vm.fingersAt[change.id]
                                     val box = vm.layersBox
                                     if (at != null && box != null && (at.x < box.left - liftReach || at.x > box.right + liftReach)) {
-                                        val corner = (rows[l.id]?.topLeft ?: at) + Offset(0f, dragOffset)
-                                        vm.liftLayers(l, change.id, at, corner)
+                                        vm.liftLayers(l, change.id, at, drag?.corner() ?: at)
                                     }
                                 },
                                 onDragEnd = {
-                                    // where its middle came to rest, placed as the core places it
-                                    rows[l.id]?.let { vm.dropRow(l, vm.rowDrop(l.id, rows, it.center.y + dragOffset, heldOver)) }
+                                    // where its middle came to rest under the finger, placed as the core places it,
+                                    // by the other rows where they are and its own where its place is now
+                                    drag?.takeIf { it.id == l.id }?.let { d -> vm.dropRow(l, vm.rowDrop(l.id, d.rowsNow(rows), d.middle(), heldOver)) }
                                     dragId = null
-                                    dragOffset = 0f
+                                    drag = null
                                     dragUnit = emptySet()
                                     dropAt = null
                                     heldOver = null
@@ -397,7 +427,7 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                                 },
                                 onDragCancel = {
                                     dragId = null
-                                    dragOffset = 0f
+                                    drag = null
                                     dragUnit = emptySet()
                                     dropAt = null
                                     heldOver = null
