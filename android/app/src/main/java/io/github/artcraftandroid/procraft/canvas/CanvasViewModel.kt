@@ -9989,19 +9989,45 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private var frameThumbJob: Job? = null
 
+    /**
+     * Reads every frame's picture for the timeline again. One the core has none of yet (the artwork
+     * just opened, its canvas not made yet, or a stroke still being laid) keeps the picture it shows
+     * and is asked for again shortly, until it comes: asked for once as the artwork opened, the
+     * timeline stayed blank until the layers next changed (#445).
+     */
     private fun refreshFrameThumbnails() {
         val s = session ?: return
         val ids = animationFrames
         frameThumbJob?.cancel()
         frameThumbJob = viewModelScope.launch {
-            for (id in ids) {
-                val image = withContext(Dispatchers.Default) {
-                    val t = s.frameThumbnail(id, FRAME_THUMB_SIDE.toUInt()) ?: return@withContext null
-                    val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
-                    bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
-                    bitmap.asImageBitmap()
+            var asking = ids
+            var wait = FRAME_THUMB_AGAIN_MS
+            val until = android.os.SystemClock.uptimeMillis() + FRAME_THUMB_GIVE_UP_MS
+            while (asking.isNotEmpty() && session === s) {
+                val later = mutableListOf<ULong>()
+                for (id in asking) {
+                    val picture = withContext(Dispatchers.Default) {
+                        when (val p = runCatching { s.framePicture(id, FRAME_THUMB_SIDE.toUInt()) }.getOrNull()) {
+                            is io.github.artcraftandroid.procraft.core.FramePicture.Shown -> {
+                                val t = p.picture
+                                val bitmap = io.github.artcraftandroid.procraft.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+                                bitmap.asImageBitmap()
+                            }
+                            else -> p
+                        }
+                    }
+                    when (picture) {
+                        is androidx.compose.ui.graphics.ImageBitmap -> frameThumbnails[id] = picture
+                        io.github.artcraftandroid.procraft.core.FramePicture.Blank -> frameThumbnails.remove(id)
+                        // none yet: the one shown stays until it comes
+                        else -> later += id
+                    }
                 }
-                if (image != null) frameThumbnails[id] = image else frameThumbnails.remove(id)
+                if (later.isEmpty() || android.os.SystemClock.uptimeMillis() > until) break
+                kotlinx.coroutines.delay(wait)
+                wait = (wait * 2).coerceAtMost(FRAME_THUMB_AGAIN_MOST_MS)
+                asking = later
             }
         }
     }
@@ -10126,15 +10152,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         animationSettingsOpen = false
         frameOptionsOpen = false
         playJob?.cancel()
+        val played = synchronized(playLock) { ++playRound }
         playJob = viewModelScope.launch {
             var at = 0
             var step = 1
+            // each frame on the beat, however long the one before took to show (#445)
+            var due = android.os.SystemClock.uptimeMillis().toDouble()
             while (true) {
                 val frame = places[order[at]]
                 playingFrame = frame
                 playingSlot = order[at]
-                s.setPlayFrame(frame.toUInt())
-                kotlinx.coroutines.delay(1000L / (animation?.fps ?: a.fps).toInt().coerceAtLeast(1))
+                // off the main thread: it waits while the canvas draws a frame
+                withContext(Dispatchers.Default) {
+                    synchronized(playLock) { if (playRound == played) s.setPlayFrame(frame.toUInt()) }
+                }
+                val fps = (animation?.fps ?: a.fps).toInt().coerceAtLeast(1)
+                due = io.github.artcraftandroid.procraft.core.animationNextDue(due, android.os.SystemClock.uptimeMillis().toDouble(), fps.toUInt())
+                kotlinx.coroutines.delay((due - android.os.SystemClock.uptimeMillis()).toLong().coerceAtLeast(0L))
                 // round again, turned back, or (a single pass) done
                 val next = io.github.artcraftandroid.procraft.core.animationNextStep(a.playback, order.size.toUInt(), at.toUInt(), step) ?: break
                 at = next.at.toInt()
@@ -10144,13 +10178,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Held while a frame is put on the canvas to play, so one played late never lands after playing stops. */
+    private val playLock = Any()
+    /** Counted up each time playing starts or stops: a frame of a round that ended isn't shown. */
+    private var playRound = 0
+
     fun stopPlaying() {
         playJob?.cancel()
         playJob = null
         if (playingFrame != null) {
             playingFrame = null
             playingSlot = null
-            session?.setPlayFrame(null)
+            synchronized(playLock) {
+                playRound++
+                session?.setPlayFrame(null)
+            }
         }
     }
 
@@ -10819,6 +10861,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         /** The timeline's frame pictures' longest side, pixels; a frame's longest hold. */
         const val FRAME_THUMB_SIDE = 96
         const val MAX_HOLD = 60
+        /**
+         * A frame's picture the core has none of yet is asked for again this soon, twice as long
+         * after each time up to the most, and given up on after the last (a canvas that never draws).
+         */
+        const val FRAME_THUMB_AGAIN_MS = 100L
+        const val FRAME_THUMB_AGAIN_MOST_MS = 1000L
+        const val FRAME_THUMB_GIVE_UP_MS = 120_000L
         /** A Web Ready animation's longest side, pixels. */
         const val WEB_READY_SIDE = 480
         /** An animated video's longest side at most, pixels. */

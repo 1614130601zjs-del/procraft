@@ -485,39 +485,65 @@ impl CanvasSession {
     }
 
     /// Frame `id`'s picture over the whole canvas, fitted to `max_side` (premultiplied), for the
-    /// timeline; none for a group with nothing showing or before the canvas exists.
+    /// timeline; none for a group with nothing showing or when there is none yet (see
+    /// [`CanvasSession::frame_picture`], which tells the two apart).
     pub fn frame_thumbnail(&self, id: u64, max_side: u32) -> Option<ThumbnailImage> {
+        match self.frame_picture(id, max_side) {
+            FramePicture::Shown { picture } => Some(picture),
+            FramePicture::Blank | FramePicture::NotYet => None,
+        }
+    }
+
+    /// Frame `id`'s picture for the timeline, as [`CanvasSession::frame_thumbnail`] makes it; or
+    /// that nothing of it shows; or that there is none yet: the artwork just opened, its canvas not
+    /// made yet, or what was drawn still being laid. A picture asked for as the artwork opens comes
+    /// before the canvas does: taken for none, the timeline stayed blank until the layers next
+    /// changed (#445). The apps keep the picture they have and ask again shortly.
+    pub fn frame_picture(&self, id: u64, max_side: u32) -> FramePicture {
         // each copy started under the lock and waited for once it is let go, so touches and frames
         // go on meanwhile (read after every stroke); beside the frames, once they have laid a heavy
         // stroke's end rather than all of it at once
         let (group, pending) = {
             let (mut guard, laid) = self.shared.lock_beside_frames();
-            // (still laying it after a while, none: its layers are part laid, perhaps half laid
-            // again, a picture that never showed, and the app keeps the one it has)
+            // (still laying it after a while, not yet: its layers are part laid, perhaps half laid
+            // again, a picture that never showed)
             if !laid {
-                return None;
+                return FramePicture::NotYet;
             }
             let st = &mut *guard;
             let id = LayerId(id);
-            let group = st.doc.layer(id)?.kind == LayerKind::Group;
-            let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
+            let Some(layer) = st.doc.layer(id) else { return FramePicture::Blank };
+            let group = layer.kind == LayerKind::Group;
+            let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else {
+                return FramePicture::NotYet;
+            };
             canvas.render(gpu, &mut st.doc, None);
             let layers = if group { showing_in(&st.doc, id, 1.0) } else { vec![(id, 1.0)] };
+            if layers.is_empty() {
+                return FramePicture::Blank;
+            }
             let mut pending = Vec::with_capacity(layers.len());
             for (layer, opacity) in layers {
-                pending.push((canvas.start_layer_picture_as_laid(gpu, layer, max_side).ok()?, opacity));
+                match canvas.start_layer_picture_as_laid(gpu, layer, max_side) {
+                    Ok(p) => pending.push((p, opacity)),
+                    Err(_) => return FramePicture::NotYet,
+                }
             }
             (group, pending)
         };
         if !group {
-            let t = pending.into_iter().next()?.0.pixels().ok()?;
-            return Some(ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba });
+            return match pending.into_iter().next().map(|(p, _)| p.pixels()) {
+                Some(Ok(t)) => {
+                    FramePicture::Shown { picture: ThumbnailImage { width: t.width, height: t.height, rgba: t.rgba } }
+                }
+                _ => FramePicture::NotYet,
+            };
         }
         // a group's layers laid over one another at this size, with no regard to their blend
         // modes: rendering the group alone would composite the whole canvas twice for each frame
         let mut picture: Option<ThumbnailImage> = None;
         for (layer, opacity) in pending {
-            let t = layer.pixels().ok()?;
+            let Ok(t) = layer.pixels() else { return FramePicture::NotYet };
             let p = picture.get_or_insert_with(|| ThumbnailImage {
                 width: t.width,
                 height: t.height,
@@ -527,7 +553,7 @@ impl CanvasSession {
                 lay_over(&mut p.rgba, &t.rgba, opacity);
             }
         }
-        picture
+        picture.map_or(FramePicture::Blank, |picture| FramePicture::Shown { picture })
     }
 
     /// How many more frames the frame of layer `id` is held.
@@ -606,6 +632,18 @@ fn lay_over(under: &mut [u8], top: &[u8], opacity: f32) {
     }
 }
 
+/// A frame's picture for the timeline ([`CanvasSession::frame_picture`]).
+#[derive(Clone, Debug, PartialEq, uniffi::Enum)]
+pub enum FramePicture {
+    /// Its picture.
+    Shown { picture: ThumbnailImage },
+    /// Nothing of it shows: no picture.
+    Blank,
+    /// None yet (the canvas not made, or what was drawn still being laid): the picture shown kept,
+    /// and asked for again shortly.
+    NotYet,
+}
+
 /// A step of playing: the place in the sequence shown next, and the way it is going (1 forward,
 /// -1 back).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
@@ -632,6 +670,18 @@ pub fn animation_next_step(playback: AnimationPlayback, len: u32, at: u32, step:
         }
         _ => None,
     }
+}
+
+/// When the frame after one due at `due` is due while playing at `fps` frames a second, now being
+/// `now` (both milliseconds on one clock): a frame's time after it, keeping the beat however late
+/// the frame due came, or from now once it fell a whole frame behind (a hold-up then skips ahead
+/// rather than rushing frames to catch up). Playing went from frame to frame a frame's time after
+/// each was shown, so every frame shown late put the rest off and the beat wandered (#445).
+#[uniffi::export]
+pub fn animation_next_due(due: f64, now: f64, fps: u32) -> f64 {
+    let frame = 1000.0 / f64::from(fps.max(1));
+    let next = due + frame;
+    if !next.is_finite() || !now.is_finite() || next <= now { now + frame } else { next }
 }
 
 /// The animated exports' frame rate slider: 0.1 to 60 frames a second, the rate growing as the

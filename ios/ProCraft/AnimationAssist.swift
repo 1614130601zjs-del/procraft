@@ -92,17 +92,41 @@ final class AnimationAssist {
         readThumbnails()
     }
 
+    /// Reads every frame's picture again. One the core has none of yet (the artwork just opened, its
+    /// canvas not made yet, or a stroke still being laid) keeps the picture it shows and is asked for
+    /// again shortly, until it comes: asked for once as the artwork opened, the timeline stayed blank
+    /// until the layers next changed.
     private func readThumbnails() {
         reading?.cancel()
         let session = model.session
         let ids = frames
         reading = Task { @MainActor [weak self] in
-            for id in ids {
-                let made = await Task.detached(priority: .utility) {
-                    session.frameThumbnail(id: id, maxSide: frameThumbSide).flatMap { CanvasModel.image($0) }
-                }.value
-                guard let self, !Task.isCancelled else { return }
-                self.thumbnails[id] = made
+            var asking = ids
+            var wait: UInt64 = 100_000_000
+            let until = ProcessInfo.processInfo.systemUptime + 120
+            while !asking.isEmpty {
+                var later: [UInt64] = []
+                for id in asking {
+                    let made: (image: UIImage?, notYet: Bool) = await Task.detached(priority: .utility) {
+                        switch session.framePicture(id: id, maxSide: frameThumbSide) {
+                        case .shown(let picture): return (CanvasModel.image(picture), false)
+                        case .blank: return (nil, false)
+                        case .notYet: return (nil, true)
+                        }
+                    }.value
+                    guard let self, !Task.isCancelled else { return }
+                    if made.notYet {
+                        later.append(id)
+                    } else {
+                        self.thumbnails[id] = made.image
+                    }
+                }
+                if later.isEmpty || ProcessInfo.processInfo.systemUptime > until {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: wait)
+                wait = min(wait * 2, 1_000_000_000)
+                asking = later
             }
         }
     }
@@ -263,6 +287,8 @@ final class AnimationAssist {
         playing = Task { @MainActor [weak self] in
             var at = 0
             var step: Int32 = 1
+            // each frame on the beat, however long the one before took to show
+            var due = ProcessInfo.processInfo.systemUptime * 1000
             while !Task.isCancelled {
                 guard let self else { return }
                 let frame = places[order[at]]
@@ -270,7 +296,9 @@ final class AnimationAssist {
                 self.playingSlot = order[at]
                 session.setPlayFrame(frame: UInt32(frame))
                 let fps = max(Int(self.settings?.fps ?? first.fps), 1)
-                try? await Task.sleep(for: .milliseconds(1000 / fps))
+                due = animationNextDue(due: due, now: ProcessInfo.processInfo.systemUptime * 1000, fps: UInt32(fps))
+                let wait = max(due - ProcessInfo.processInfo.systemUptime * 1000, 0)
+                try? await Task.sleep(for: .milliseconds(Int(wait)))
                 // round again, turned back, or (a single pass) done, its last frame still shown
                 guard let next = animationNextStep(playback: first.playback, len: UInt32(order.count), at: UInt32(at), step: step) else { return }
                 at = Int(next.at)

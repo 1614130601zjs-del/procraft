@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, pos2, vec2};
 use procraft_core::{
-    AnimationPlayback, AnimationSettings, CanvasSession, Palettes, ScrollMotion, animation_next_step, scroll_drag,
-    scroll_drag_velocity, scroll_motion, scroll_motion_at,
+    AnimationPlayback, AnimationSettings, CanvasSession, FramePicture, Palettes, ScrollMotion, animation_next_due,
+    animation_next_step, scroll_drag, scroll_drag_velocity, scroll_motion, scroll_motion_at,
 };
 
 use crate::colours::HarmonyKind;
@@ -260,8 +260,12 @@ impl AnimationBar {
             Some(next) => {
                 p.at = next.at;
                 p.step = next.step;
-                p.due = Some(now + frame_time(settings));
-                ctx.request_repaint_after(frame_time(settings));
+                // on the beat, however late this frame came (#445)
+                let late = now.saturating_duration_since(due).as_secs_f64() * 1000.0;
+                let next_ms = animation_next_due(0.0, late, settings.fps).max(0.0);
+                let next_due = due + Duration::from_secs_f64(next_ms / 1000.0);
+                p.due = Some(next_due);
+                ctx.request_repaint_after(next_due.saturating_duration_since(now));
             }
             // a single pass ends on its last frame, still shown
             None => p.due = None,
@@ -302,18 +306,26 @@ impl AnimationBar {
             }
         }
         self.thumbs.retain(|id, _| frames.contains(id));
+        let mut waiting = false;
         for &id in frames {
-            match session.frame_thumbnail(id, FRAME_THUMB_SIDE) {
-                Some(t) => {
+            match session.frame_picture(id, FRAME_THUMB_SIDE) {
+                FramePicture::Shown { picture: t } => {
                     let image =
                         egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
                     self.thumbs
                         .insert(id, ctx.load_texture(format!("frame {id}"), image, egui::TextureOptions::LINEAR));
                 }
-                None => _ = self.thumbs.remove(&id),
+                FramePicture::Blank => _ = self.thumbs.remove(&id),
+                // none yet (the canvas not made, a stroke still laid): the one shown kept
+                FramePicture::NotYet => waiting = true,
             }
         }
-        self.thumbs_read = Some((edits, frames.len(), Instant::now()));
+        // one with none yet read again before long, as though the artwork had changed (#445)
+        let read = if waiting { u64::MAX } else { edits };
+        self.thumbs_read = Some((read, frames.len(), Instant::now()));
+        if waiting {
+            ctx.request_repaint_after(THUMBS_AGAIN);
+        }
     }
 
     /// The frames in the rounded `track`, the current (or played) one in the middle with a blue

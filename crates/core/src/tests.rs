@@ -10672,6 +10672,137 @@ fn a_group_frame_shows_the_layers_showing_in_it() {
     // and nothing showing is no picture
     s.set_layer_visible(first, false);
     assert!(s.frame_thumbnail(group, 40).is_none());
+    assert_eq!(s.frame_picture(group, 40), crate::FramePicture::Blank, "told apart from none yet");
+}
+
+#[test]
+fn an_animation_opened_says_its_frames_pictures_are_not_ready_until_its_canvas_is_then_gives_them() {
+    // #445: the timeline asked for its frames' pictures as the artwork opened, before its canvas
+    // was made, took the answer for none and stayed blank until the layers next changed
+    let Some(s) = four_frames(false, false) else { return };
+    let dir = std::env::temp_dir().join(format!("procraft-frames-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    s.save(dir.to_string_lossy().into_owned()).unwrap();
+    let opened = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
+    let frames = opened.animation_frames();
+    assert_eq!(frames.len(), 4);
+    for &f in &frames {
+        assert_eq!(opened.frame_picture(f, 40), crate::FramePicture::NotYet, "no canvas yet: not yet, not blank");
+    }
+    // the canvas made (as the screen shows it): each frame's picture, its dot in it
+    {
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let mut st = opened.shared.lock();
+        st.window_size = (120, 120);
+        st.view = Some(View::fit((120, 120), (120, 120)));
+        st.gpu = Some(gpu);
+        st.ensure_canvas();
+    }
+    for (k, &f) in frames.iter().enumerate() {
+        let crate::FramePicture::Shown { picture } = opened.frame_picture(f, 40) else {
+            panic!("frame {k} has a picture once the canvas is made");
+        };
+        assert_eq!((picture.width, picture.height), (40, 40));
+        assert!(picture.rgba.chunks(4).any(|p| p[3] > 100), "frame {k}'s dot");
+    }
+    drop(opened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn playing_keeps_the_beat_however_late_a_frame_came() {
+    // #445: each frame was shown a frame's time after the one before had shown, so every late one
+    // put the rest off: at 24 a second, a frame 10 ms late made the next 52 ms after its due time
+    let frame = 1000.0 / 24.0;
+    assert!((crate::animation_next_due(0.0, 0.0, 24) - frame).abs() < 1e-9, "on time: a frame on");
+    assert!((crate::animation_next_due(0.0, 10.0, 24) - frame).abs() < 1e-9, "10 ms late: still on the beat");
+    assert!((crate::animation_next_due(0.0, 40.0, 24) - frame).abs() < 1e-9, "nearly a frame late: on the beat");
+    // a whole frame behind: from now, skipping rather than rushing frames to catch up
+    assert!((crate::animation_next_due(0.0, 50.0, 24) - (50.0 + frame)).abs() < 1e-9);
+    assert!((crate::animation_next_due(0.0, 0.0, 0) - 1000.0).abs() < 1e-9, "a rate of none plays one a second");
+    // a hundred frames each shown up to 30 ms late, at 24 a second: on the beat to the end
+    let (mut due, mut drift) = (0.0, 0.0_f64);
+    for k in 0..100_u32 {
+        let late = f64::from((k * 7919) % 31);
+        let shown = due + late;
+        due = crate::animation_next_due(due, shown, 24);
+        drift = drift.max((due - f64::from(k + 1) * frame).abs());
+    }
+    assert!(drift < 1e-6, "off the beat by {drift} ms after 100 frames");
+}
+
+#[test]
+fn playing_an_animation_draws_each_frame_within_its_time() {
+    // #445: how long the canvas takes to show each frame as an animation plays (its frame changed,
+    // then drawn to the window as the apps draw it), against a frame's time at 24 a second
+    use std::time::{Duration, Instant};
+    let Some(s) = session(2048, 1600) else { return };
+    s.set_brush_size(0.6);
+    const FRAMES: u32 = 12;
+    for k in 0..FRAMES {
+        if k > 0 {
+            s.add_layer();
+        }
+        s.set_color(k as f32 / FRAMES as f32, 0.3, 1.0 - k as f32 / FRAMES as f32);
+        let x = 200.0 + 100.0 * k as f32;
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 200.0, 0.0)]);
+        s.stroke_add(
+            (1..40).map(|i| sample(x + (i % 5) as f32 * 40.0, 200.0 + i as f32 * 30.0, f64::from(i) * 8.0)).collect(),
+        );
+        s.stroke_end(vec![]);
+    }
+    assert!(s.set_animation_assist(true));
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let view = window_view(&s, 1600);
+    let draw = || {
+        let started = Instant::now();
+        s.draw(
+            &view,
+            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            (1600, 1600),
+            procraft_engine::profile::Profile::Srgb,
+            started,
+        );
+        let (done, drawn) = std::sync::mpsc::channel();
+        gpu.queue.on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        while drawn.try_recv().is_err() {
+            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        started.elapsed()
+    };
+    // (the first frames make what the canvas keeps)
+    for _ in 0..3 {
+        draw();
+    }
+    let still = (0..10).map(|_| draw()).max().unwrap_or_default();
+    let sequence = s.animation_sequence();
+    let mut times = Vec::new();
+    for round in 0..3 {
+        for slot in s.animation_played_places() {
+            let started = Instant::now();
+            s.set_play_frame(Some(sequence[slot as usize]));
+            draw();
+            if round > 0 {
+                times.push(started.elapsed());
+            }
+        }
+    }
+    s.set_play_frame(None);
+    times.sort();
+    let (median, longest) = (times[times.len() / 2], times[times.len() - 1]);
+    let budget = Duration::from_secs_f64(1.0 / 24.0);
+    println!(
+        "playing {FRAMES} frames of a 2048 canvas on this GPU: median {:.2} ms, longest {:.2} ms a frame \
+         (a still frame {:.2} ms; a frame's time at 24 a second {:.1} ms)",
+        median.as_secs_f64() * 1000.0,
+        longest.as_secs_f64() * 1000.0,
+        still.as_secs_f64() * 1000.0,
+        budget.as_secs_f64() * 1000.0
+    );
+    assert!(longest < budget, "a frame took {longest:?}, over a frame's time {budget:?}");
 }
 
 #[test]
