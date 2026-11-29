@@ -581,6 +581,19 @@ mod tests {
         s.layers().into_iter().map(|l| s.copy_layer_contents(l.id).map(|c| c.rgba).unwrap_or_default()).collect()
     }
 
+    /// Whether `gpu`, destroyed and waited for, tells it is lost within a few seconds. wgpu tells a
+    /// destroyed device's loss from the poll that finds its queue empty, whichever thread's it is:
+    /// another thread waiting on a read by polling (the time-lapse's keeper) can take the call and
+    /// make it only after this thread's wait is over, as it did on an Adreno 750's OpenGL ES.
+    fn told_lost(gpu: &Gpu) -> bool {
+        let since = Instant::now();
+        while !gpu.is_lost() && since.elapsed() < Duration::from_secs(5) {
+            let _ = procraft_gpu::poll(&gpu.device, wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        gpu.is_lost()
+    }
+
     /// The session's device lost, as a driver's reset loses it.
     fn lose(s: &crate::CanvasSession) -> Gpu {
         let gpu = s.shared.lock().gpu.clone().unwrap();
@@ -961,7 +974,7 @@ mod tests {
         });
         gpu.device.destroy();
         let _ = gpu.wait();
-        assert!(gpu.is_lost());
+        assert!(told_lost(&gpu), "the loss never told");
         let lost_at = Instant::now();
         assert!(keeper.settle(Duration::from_secs(10)), "the time-lapse's keeper never ended");
         let keeper_ended = lost_at.elapsed();

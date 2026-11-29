@@ -20161,6 +20161,45 @@ fn liquify_closed_is_one_step_that_undone_opens_it_again() {
     assert!(open(&s) && line_row(&s) == two);
 }
 
+/// Where Liquify has moved nothing, the layer shows exactly as it is, every pixel of it: as it
+/// opens, with Adjust at none, with its stroke undone, after Reset, and kept so. (On an Adreno 750,
+/// Vulkan and OpenGL ES alike, the copy read filtered at each pixel's middle came out a level off
+/// along the line's soft edges, 91 pixels of this canvas: the layer showed changed as Liquify
+/// opened, and its undo past every stroke and its closing disagreed.)
+#[test]
+fn liquify_shows_the_layer_exactly_where_it_moved_nothing() {
+    use crate::Adjustment;
+    let Some(s) = session(100, 100) else { return };
+    s.set_brush_size(0.2);
+    s.set_color(0.0, 0.0, 0.0);
+    s.stroke_begin(PointerKind::Finger, vec![sample(5.0, 50.0, 0.0)]);
+    s.stroke_add((1..10).map(|i| sample(5.0 + i as f32 * 10.0, 50.0, f64::from(i) * 8.0)).collect());
+    s.stroke_end(vec![]);
+    let layer = whole(&s);
+    // (the line's edges are soft: pixels between clear and black, where a filtered read shows)
+    assert!(layer.chunks(4).any(|p| p[3] > 0 && p[0] > 0 && p[0] < 255));
+    let differ = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count();
+    assert!(s.adjustment_start(Adjustment::Liquify));
+    s.adjustment_liquify_value(0, 0.12);
+    s.adjustment_liquify_value(3, 0.0);
+    assert_eq!(differ(&whole(&s), &layer), 0, "opened");
+    push_down(&s, 25.0);
+    let pushed = whole(&s);
+    assert!(differ(&pushed, &layer) > 0, "the push did nothing");
+    s.adjustment_liquify_amount(0.0);
+    s.adjustment_liquify_amount_end();
+    assert_eq!(differ(&whole(&s), &layer), 0, "with Adjust at none");
+    assert_eq!(s.undo().as_deref(), Some("Adjust"));
+    assert!(whole(&s) == pushed);
+    assert_eq!(s.undo().as_deref(), Some("Push"));
+    assert_eq!(differ(&whole(&s), &layer), 0, "its stroke undone");
+    assert_eq!(s.redo().as_deref(), Some("Push"));
+    s.adjustment_liquify_reset();
+    assert_eq!(differ(&whole(&s), &layer), 0, "after Reset");
+    assert!(s.adjustment_end(true));
+    assert_eq!(differ(&whole(&s), &layer), 0, "kept");
+}
+
 /// Each drag of the Adjust slider is an undo step of its own, two in a row undone one at a time.
 #[test]
 fn liquify_each_adjust_drag_is_its_own_step() {
