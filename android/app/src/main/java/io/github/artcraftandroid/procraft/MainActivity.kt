@@ -147,6 +147,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        MainThreadWatch.start()
         vm.readAppSettings()
         vm.resumeTracking()
         vm.appInFront(true)
@@ -156,6 +157,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        MainThreadWatch.stop()
         vm.appInFront(false)
         vm.saveNow()
         displays.unregisterDisplayListener(displayListener)
@@ -172,6 +174,12 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        // told while in front, it goes in the log: a log shared after the system closed the app says why
+        if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            val memory = android.app.ActivityManager.MemoryInfo()
+            getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
+            AppLog.w("ProCraft", "the system is short of memory (level $level): %.2f GB available".format(java.util.Locale.ROOT, memory.availMem / 1e9))
+        }
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             vm.session?.trimMemory()
             // the library's sample strokes too: the rows showing draw theirs again from the core's copy

@@ -460,6 +460,115 @@ fn brush_studio_probe() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The longest the app's own thread may wait on the canvas while the brush library's panel is open,
+/// its strokes drawn, a brush chosen and the panel closed (see
+/// `the_brush_panel_s_glass_goes_as_it_closes_and_the_app_never_waits_long`): a frame's hold is a
+/// millisecond or so, run alone, and a tenth of a second beside the other tests on the same GPU.
+const APP_WAIT_MOST: Duration = Duration::from_millis(250);
+
+/// How soon after the brush library's panel closes a frame takes the canvas without its glass.
+const GLASS_GONE_MOST: Duration = Duration::from_millis(250);
+
+/// #448: the brush library's panel opened over a canvas, its rows' sample strokes drawn one at a
+/// time as the app draws them, a brush chosen now and then, then the panel closed, the render loop
+/// drawing frames as the app's does: the app's own thread never waits more than [`APP_WAIT_MOST`]
+/// (its reads each frame, the brushes chosen, the glass told as the panel opens and closes); the
+/// panel's glass is gone from the canvas within [`GLASS_GONE_MOST`] of its closing, strokes still
+/// being drawn; and the canvas the strokes were drawn on is let go once the library has closed and
+/// the last is drawn (within the time it is kept, two seconds, and a second more). Printed: the
+/// times.
+#[test]
+fn the_brush_panel_s_glass_goes_as_it_closes_and_the_app_never_waits_long() {
+    let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+    let (w, h, pt) = (1600u32, 1200u32, 2.0f32);
+    let dir = std::env::temp_dir().join(format!("procraft-panel-glass-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = CanvasSession::new(w, h);
+    s.open_brushes(dir.to_string_lossy().into_owned());
+    s.use_gpu(gpu.clone());
+    s.show_in(w, h);
+    s.set_display_scale(pt);
+    s.set_refresh_rate(60.0);
+    s.set_glass(glass(w as f32, pt, None), Vec::new());
+    let running = run_loop(&s, READY);
+    crate::tests::settled(&s);
+    let began = Instant::now();
+    let app = AppThread::start(&s, began);
+    let mut most = Duration::ZERO;
+    let mut timed = |f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        f();
+        most = most.max(t.elapsed());
+    };
+    for k in 0..=12 {
+        timed(&mut || s.set_glass(glass(w as f32, pt, Some(k as f32 / 12.0)), Vec::new()));
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    // the rows of the set the brush in use is in, one at a time, as they are asked for
+    let current = s.current_brush();
+    let places: Vec<(u32, u32)> = s
+        .brush_library()
+        .iter()
+        .skip(current.set as usize)
+        .flat_map(|set| set.brushes.iter().map(|b| (b.set, b.index)))
+        .take(8)
+        .collect();
+    let worker = {
+        let (s, places) = (Arc::clone(&s), places.clone());
+        std::thread::spawn(move || places.iter().all(|&(set, index)| s.brush_preview(set, index, 530, 162).is_some()))
+    };
+    for &(set, index) in places.iter().step_by(3) {
+        std::thread::sleep(Duration::from_millis(150));
+        timed(&mut || assert!(s.select_brush(set, index)));
+    }
+    // the panel closes (the glass told each frame as it goes), and the library lets go of its strokes
+    for k in (1..=12).rev() {
+        timed(&mut || s.set_glass(glass(w as f32, pt, Some(k as f32 / 12.0)), Vec::new()));
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    let shown = s.activity().frames;
+    let closed = Instant::now();
+    timed(&mut || s.set_glass(glass(w as f32, pt, None), Vec::new()));
+    {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || s.let_go_of_previews());
+    }
+    let bars = glass(w as f32, pt, None);
+    let gone = loop {
+        let taken = !s.shared.glass_waiting() && {
+            let st = s.shared.lock();
+            st.backdrops.iter().flatten().copied().eq(bars.iter().copied())
+        };
+        if taken && s.activity().frames > shown {
+            break closed.elapsed();
+        }
+        assert!(closed.elapsed() < Duration::from_secs(10), "the panel's glass never went");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(worker.join().unwrap(), "every stroke drawn");
+    let last = Instant::now();
+    while s.preview_canvas_bytes().is_some() && last.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let let_go = last.elapsed();
+    let (app_most, _) = app.stop();
+    drop(running);
+    println!(
+        "the app's calls took {:.1} ms at most, its reads {:.1} ms; the panel's glass gone {:.0} ms after it closed; \
+         the strokes' canvas let go {:.0} ms after the last",
+        ms(most),
+        ms(app_most),
+        ms(gone),
+        ms(let_go)
+    );
+    assert!(most <= APP_WAIT_MOST && app_most <= APP_WAIT_MOST, "the app waited {most:?}, {app_most:?}");
+    assert!(gone <= GLASS_GONE_MOST, "the panel's glass stayed {gone:?}");
+    assert!(s.preview_canvas_bytes().is_none(), "the strokes' canvas kept {let_go:?} after the last");
+    assert_eq!(gpu.errors(), 0);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The longest a read of the studio's drawing pad (as the app's thread makes each frame) or a
 /// stroke drawn on it may wait while it is drawn again as a slider moves (tens of milliseconds,
 /// beside the other tests on the same GPU).
