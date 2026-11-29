@@ -430,6 +430,11 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         // by what the event says is held: some pens' drivers send no press of their own, only their
         // hover and touch events with the button in them
         val penIn = (0 until e.pointerCount).any { isPen(e.getToolType(it), e.source) }
+        if (penIn) {
+            // a key that comes now may be the pen's button's (the log tells it)
+            vm.penHeardAt = e.eventTime
+            tellPenButtons(e)
+        }
         val a = e.actionMasked
         val (pressed, letGo) = penButtons.next(e.buttonState, penIn, penTouching(a), penLifting(a), penLeaving(a))
         val own = e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS || e.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
@@ -475,14 +480,16 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     /**
      * A side button that comes as a key, pressed or let go, or a double-tap that does: at the pen, or
      * the middle of the canvas before it has shown. A double-tap is never held, so set to erase
-     * while held it switches to the eraser and back, as when left alone.
+     * while held it switches to the eraser and back, as when left alone. A button the pen's motion
+     * events give too counts once ([PenButtons.key]).
      */
     private val penKeyHeard: (Boolean, PenKeyAction) -> Unit = { second, action ->
         val at = penAt ?: Offset(width / 2f, height / 2f)
+        val button = if (second) SECOND_BUTTON else FIRST_BUTTON
         session?.let { s ->
             when (action) {
-                PenKeyAction.PRESSED -> penPressed(s, second, at.x, at.y)
-                PenKeyAction.LET_GO -> penLetGo(s, second)
+                PenKeyAction.PRESSED -> if (penButtons.key(button, down = true).first != 0) penPressed(s, second, at.x, at.y)
+                PenKeyAction.LET_GO -> if (penButtons.key(button, down = false).second != 0) penLetGo(s, second)
                 PenKeyAction.DOUBLE_TAPPED -> penFault {
                     s.setTouchSettings(vm.touchSettings())
                     obey(s.touchPenDoubleTap(PenPreferred.SWITCH_ERASER, at.x, at.y))
@@ -612,17 +619,29 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         val toolType = e.getToolType(i)
         if (!pointersTold.isNew(e.deviceId, toolType, e.source)) return
         val device = e.device
-        // (a pen paired over Bluetooth may carry a name its owner gave it: only a built-in one's)
-        val builtIn = device != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && !device.isExternal
-        val named = if (builtIn) " \"${device?.name}\"" else ""
-        val about = device?.let { "device %04x:%04x%s".format(java.util.Locale.ROOT, it.vendorId, it.productId, named) } ?: "no device"
         val axis = device?.getMotionRange(MotionEvent.AXIS_PRESSURE, e.source)?.let { it.min..it.max }
-        AppLog.i(TAG, pointerFacts(what, about, toolType, e.source, kindOf(e, i), e.getPressure(i), axis, e.buttonState, e.getTouchMajor(i)))
+        AppLog.i(TAG, pointerFacts(what, deviceFacts(device), toolType, e.source, kindOf(e, i), e.getPressure(i), axis, e.buttonState, e.getTouchMajor(i)))
         // every axis a pen's device says it gives (a barrel's turn has no axis of Android's own)
         if (isPen(toolType, e.source)) {
             val axes = device?.motionRanges.orEmpty().filter { it.source and e.source != 0 }.map { MotionEvent.axisToString(it.axis) }.distinct()
             AppLog.i(TAG, "its axes: ${axes.joinToString().ifEmpty { "none said" }}")
+            // and the keys its buttons may come as, and whether the system hands its buttons on at all
+            val has = device?.hasKeys(*PEN_BUTTON_KEYS)
+            val keys = PEN_BUTTON_KEYS.filterIndexed { k, _ -> has?.getOrNull(k) == true }.map { android.view.KeyEvent.keyCodeToString(it) }
+            AppLog.i(TAG, penButtonKeysFacts(keys, device?.sources ?: 0, systemHearsStylusButtons(context)))
         }
+    }
+
+    /** Each pen device's buttons as its events show them, told once in the log. */
+    private val penButtonsTold = PenButtonsTold()
+
+    /** A pen's event [e]: the buttons it shows held, or names, told in the log the first time its device's events show them so. */
+    private fun tellPenButtons(e: MotionEvent) {
+        val own = e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS || e.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
+        val named = if (own) e.actionButton else 0
+        if (!penButtonsTold.isNew(e.deviceId, e.buttonState, named)) return
+        val tool = (0 until e.pointerCount).map { e.getToolType(it) }.firstOrNull { isPen(it, e.source) } ?: e.getToolType(0)
+        AppLog.i(TAG, penButtonsFacts(MotionEvent.actionToString(e.action), e.buttonState, named, tool, e.source, e.deviceId))
     }
 
     /** The pointer's samples in this event: the batched ones since the last event, then the latest. */

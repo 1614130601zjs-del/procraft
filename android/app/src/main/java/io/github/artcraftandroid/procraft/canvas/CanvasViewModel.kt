@@ -4151,6 +4151,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The canvas view's ear for a pen's side button that comes as a key (true: the second), and what it did. */
     var penKeyHeard: ((second: Boolean, action: PenKeyAction) -> Unit)? = null
 
+    /** When the pen's last event came over the canvas (the input clock, milliseconds; never: 0), for the log to tell a key that comes with it near. */
+    var penHeardAt = 0L
+
     /** The canvas view's touch input, for what covers the canvas and passes its touches on (the guide editor). */
     var canvasTouch: ((android.view.MotionEvent) -> Boolean)? = null
 

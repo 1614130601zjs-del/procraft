@@ -1,6 +1,8 @@
 package io.github.artcraftandroid.procraft.canvas
 
+import android.content.Context
 import android.os.Build
+import android.provider.Settings
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -13,6 +15,29 @@ internal const val PEN_DOUBLE_TAP_KEY = 718
 
 /** Presses of that key closer than this (ms) are one double-tap given twice. */
 private const val DOUBLE_TAP_GIVEN_TWICE_MS = 300L
+
+/**
+ * Android's own keys for a pen's first and second button (Android 14's `KEYCODE_STYLUS_BUTTON_PRIMARY`
+ * and `_SECONDARY`), and its third and its tail's. Android's own system keeps them, giving apps the
+ * buttons in the pen's motion events alone; a tablet's own system may hand them on.
+ */
+internal const val STYLUS_PRIMARY_KEY = 308
+internal const val STYLUS_SECONDARY_KEY = 309
+private const val STYLUS_TERTIARY_KEY = 310
+private const val STYLUS_TAIL_KEY = 311
+
+/** The keys a pen's buttons may come as, which the log asks its device about. */
+internal val PEN_BUTTON_KEYS = intArrayOf(
+    STYLUS_PRIMARY_KEY,
+    STYLUS_SECONDARY_KEY,
+    STYLUS_TERTIARY_KEY,
+    STYLUS_TAIL_KEY,
+    KeyEvent.KEYCODE_PAGE_UP,
+    KeyEvent.KEYCODE_PAGE_DOWN,
+)
+
+/** A key this soon (ms) after the pen's last event came with the pen near: it may be its button's. */
+internal const val PEN_NEAR_MS = 2_000L
 
 /** What a pen's button that comes as a key did: pressed, let go, or (a double-tap's key) tapped, never held. */
 enum class PenKeyAction { PRESSED, LET_GO, DOUBLE_TAPPED }
@@ -117,9 +142,16 @@ internal fun tabletTouchSettings(
  */
 internal fun mousePressPaints(buttonState: Int): Boolean = buttonState == 0 || buttonState and MotionEvent.BUTTON_PRIMARY != 0
 
-/** The pen's side buttons as its events say they are held, from one event to the next. */
+/**
+ * The pen's side buttons as its events say they are held, from one event to the next, and as its
+ * keys say (a button that comes as a key: [key]).
+ */
 internal class PenButtons {
+    /** As the motion events say. */
     private var held = 0
+
+    /** As the keys say: the motion events may leave these out. */
+    private var keyHeld = 0
 
     /** The pen's touch events have shown a button held: its driver puts them in, so one missing as it lifts was let go. */
     private var touchesShowButtons = false
@@ -144,10 +176,29 @@ internal class PenButtons {
         val shown = penButtonsIn(buttonState)
         if ((touching || lifting) && shown != 0) touchesShowButtons = true
         val kept = touching || leaving || (lifting && !touchesShowButtons)
-        val now = shown or (if (kept) held else 0)
-        val change = (now and held.inv()) to (held and now.inv())
-        held = now
-        return change
+        return change(shown or (if (kept) held else 0), keyHeld)
+    }
+
+    /**
+     * The pen's [button] ([FIRST_BUTTON] or [SECOND_BUTTON]) came as a key, going [down] or up: the
+     * buttons pressed and let go, as for [next]. A system that gives a button both ways, as a key
+     * and in the motion events, has it count once: held by either it is held, so a press the
+     * other has already given is no new one, and it is let go once neither holds it. Held by a key,
+     * motion events that leave it out let nothing go. A key's press while its key already holds it
+     * is a press again: its let-go went elsewhere (keys don't repeat here).
+     */
+    fun key(button: Int, down: Boolean): Pair<Int, Int> {
+        if (down) keyHeld = keyHeld and button.inv()
+        return change(held, if (down) keyHeld or button else keyHeld and button.inv())
+    }
+
+    /** The buttons held now [motion] by the motion events and [keys] by the keys: those pressed and let go since. */
+    private fun change(motion: Int, keys: Int): Pair<Int, Int> {
+        val before = held or keyHeld
+        held = motion
+        keyHeld = keys
+        val after = held or keyHeld
+        return (after and before.inv()) to (before and after.inv())
     }
 }
 
@@ -180,14 +231,17 @@ private val PEN_NAME = Regex("""\b(pen|stylus)\b""", RegexOption.IGNORE_CASE)
 
 /**
  * Which of a pen's two side buttons [keyCode] is (true: the second), from a device that has
- * [sources], is of [keyboardType] and is called [name]; null if it is no pen's. Some pens, as
- * Redmi's Smart Pen, give their buttons as Page Up and Page Down. A key's own source says keyboard
- * whatever else its device is, so this goes by the device: a stylus, one without letters, or one
- * named as a pen (a pen paired over Bluetooth may list a whole keyboard's keys). Those keys stay a
- * typing keyboard's own.
+ * [sources], is of [keyboardType] and is called [name]; null if it is no pen's. Android's own keys
+ * for them ([STYLUS_PRIMARY_KEY], [STYLUS_SECONDARY_KEY]) are, from whatever device, where a
+ * tablet's system hands them on. Some pens, as Redmi's Smart Pen, give their buttons as Page Up and
+ * Page Down. A key's own source says keyboard whatever else its device is, so this goes by the
+ * device: a stylus, one without letters, or one named as a pen (a pen paired over Bluetooth may
+ * list a whole keyboard's keys). Those keys stay a typing keyboard's own.
  */
 internal fun penKeyButton(keyCode: Int, sources: Int, keyboardType: Int, name: String): Boolean? {
     val second = when (keyCode) {
+        STYLUS_PRIMARY_KEY -> return false
+        STYLUS_SECONDARY_KEY -> return true
         KeyEvent.KEYCODE_PAGE_UP -> false
         KeyEvent.KEYCODE_PAGE_DOWN -> true
         else -> return null
@@ -203,6 +257,44 @@ internal fun penKeyButton(keyCode: Int, sources: Int, keyboardType: Int, name: S
  */
 internal fun maybePenKeys(sources: Int, name: String): Boolean =
     sources and InputDevice.SOURCE_STYLUS == InputDevice.SOURCE_STYLUS || PEN_NAME.containsMatchIn(name)
+
+/**
+ * Whether a key goes in the log, for what a pen's button sends that the canvas doesn't take: from a
+ * device with [sources] called [name] that may be a pen's ([maybePenKeys]), or, with the pen near
+ * ([penNear]), from one that is no typing keyboard: one the system made ([virtual]: a tablet's own
+ * pen settings may send their button so) or one without letters (as a touchscreen's).
+ */
+internal fun keyToTell(sources: Int, name: String, keyboardType: Int, virtual: Boolean, penNear: Boolean): Boolean =
+    maybePenKeys(sources, name) || penNear && (virtual || keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC)
+
+/**
+ * What the log says of a key a pen's button may have sent, as it went down: [keyName], its
+ * [scanCode] and [meta] state, from [device] (as for a pointer: its vendor and product, and a
+ * built-in one's name) whose [sources] those are, and whether the pen was near ([penNear]) or the
+ * device may be a pen's.
+ */
+internal fun keyFacts(keyName: String, scanCode: Int, meta: Int, device: String, sources: Int, penNear: Boolean): String =
+    "a key %s: %s (scan %d), meta 0x%x, from %s (sources 0x%x)".format(
+        java.util.Locale.ROOT, if (penNear) "with the pen near" else "from a pen", keyName, scanCode, meta, device, sources,
+    )
+
+/**
+ * Whether the system hands a pen's buttons on to apps: Android 14's stylus settings can ignore them
+ * all (Ignore all stylus button presses), and then no app hears them, as keys or in the pen's
+ * motion events. Null before Android 14, or where the system doesn't say.
+ */
+internal fun systemHearsStylusButtons(context: Context): Boolean? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+    return runCatching { Settings.Secure.getInt(context.contentResolver, "stylus_buttons_enabled", 1) != 0 }.getOrNull()
+}
+
+/** An input [device] as the log tells it: its vendor and product, and a built-in one's name (one paired over Bluetooth may carry a name its owner gave it). */
+internal fun deviceFacts(device: InputDevice?): String {
+    device ?: return "no device"
+    val builtIn = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !device.isExternal
+    val named = if (builtIn) " \"${device.name}\"" else ""
+    return "device %04x:%04x%s".format(java.util.Locale.ROOT, device.vendorId, device.productId, named)
+}
 
 /** Each key from each device told once in the log. */
 internal class KeysTold {
@@ -245,6 +337,46 @@ internal fun pointerFacts(
     val axis = pressureAxis?.let { "%.2f to %.2f".format(java.util.Locale.ROOT, it.start, it.endInclusive) } ?: "none"
     return "a pointer %s: %s, tool %s, source 0x%x, taken for %s; pressure %.3f (its device gives %s); buttons 0x%x; touch %.1f px".format(
         java.util.Locale.ROOT, what, device, tool, source, kind.name.lowercase(java.util.Locale.ROOT), pressure, axis, buttons, touchMajor,
+    )
+}
+
+/**
+ * What the log says of a pen's buttons the first time the pen comes: the keys its device says its
+ * buttons may come as ([keys], their names: Android's own keys for a pen's buttons there say it
+ * has those buttons), its device's [sources], and whether the system hands them on to apps
+ * ([systemHears]: see [systemHearsStylusButtons]).
+ */
+internal fun penButtonKeysFacts(keys: List<String>, sources: Int, systemHears: Boolean?): String {
+    val system = when (systemHears) {
+        true -> "the system hands stylus buttons on"
+        false -> "the system ignores stylus buttons (Ignore all stylus button presses is on)"
+        null -> "the system says nothing of stylus buttons"
+    }
+    return "its buttons as keys: %s; its device's sources 0x%x; %s".format(java.util.Locale.ROOT, keys.joinToString().ifEmpty { "none said" }, sources, system)
+}
+
+/** Each pen device's buttons, as its events show them, told once in the log. */
+internal class PenButtonsTold {
+    private val told = HashSet<Triple<Int, Int, Int>>()
+
+    /**
+     * Whether [buttons] held, with [actionButton] (the button a press or let-go of its own names;
+     * 0 for other events), from device [deviceId] are yet to be told (they count as told now). None
+     * held and none named never are.
+     */
+    fun isNew(deviceId: Int, buttons: Int, actionButton: Int): Boolean =
+        (buttons != 0 || actionButton != 0) && told.add(Triple(deviceId, buttons, actionButton))
+}
+
+/**
+ * What the log says of a pen's buttons the first time its device's events show them so: the
+ * [buttons] held in an event of [action] (its name), the button a press or let-go of its own names
+ * ([actionButton]), the pointer's [toolType] and the event's [source]: how a pen's buttons come.
+ */
+internal fun penButtonsFacts(action: String, buttons: Int, actionButton: Int, toolType: Int, source: Int, deviceId: Int): String {
+    val tool = TOOL_NAMES.getOrNull(toolType) ?: "$toolType"
+    return "a pen's buttons: 0x%x in %s (its button 0x%x), tool %s, source 0x%x, from device %d".format(
+        java.util.Locale.ROOT, buttons, action, actionButton, tool, source, deviceId,
     )
 }
 
