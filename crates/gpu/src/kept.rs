@@ -10,6 +10,13 @@
 //! is lost (see [`forget_kept_pipelines`]): Mali GPUs lost their Vulkan device again and again
 //! after an update, loading what the build before had kept (with what the new one added), and a
 //! fresh install, starting without it, drew on.
+//!
+//! A device lost that was made from what an earlier run of the same build kept refuses it for the
+//! rest of that build (see [`Kept::refuse`]): a Mali-G57's run that loaded what the build's own
+//! first run had kept lost its device 50 seconds into its first strokes, where that first run,
+//! starting without it, drew for 17 minutes; forgotten after a loss, it was kept again by the next
+//! device, to be loaded again at the next start. Until the app or the system is updated, that
+//! GPU's pipelines are then made afresh at each start.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +32,11 @@ static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 
 /// How the files the driver's data is kept in begin (see `wgpu::util::pipeline_cache_key`).
 const KEPT_PREFIX: &str = "wgpu_pipeline_cache_";
+
+/// How the file that refuses a GPU's kept pipelines for a build begins (see [`Kept::refuse`]),
+/// before the name its kept file would have: apart from [`KEPT_PREFIX`], so forgetting what was
+/// kept leaves it.
+const REFUSED_PREFIX: &str = "refused_";
 
 /// The most a kept file holds: a larger one is let go, and the cache made afresh. The driver
 /// keeps what it was given with what is new, so each update with shaders of its own adds to it.
@@ -82,6 +94,8 @@ pub(crate) struct Kept {
     saved: Mutex<Option<u64>>,
     /// How many times what was kept had been forgotten as it was opened (see [`FORGOTTEN`]).
     forgotten: u64,
+    /// Whether it was made from what an earlier run kept (not empty).
+    loaded: bool,
 }
 
 impl Kept {
@@ -104,6 +118,16 @@ impl Kept {
         let others = removed(dir, |n| n.starts_with(&key) && !n.starts_with(&name));
         if others > 0 {
             log::info!("the pipelines kept by another build of the app let go ({others} files)");
+        }
+        // refused in this build (a device made from them was lost): none kept, none loaded; another
+        // build's refusal goes (the app or the system updated since)
+        let refused = refusal(dir, &name);
+        let _ = removed(dir, |n| n.starts_with(&format!("{REFUSED_PREFIX}{key}")) && dir.join(n) != refused);
+        if refused.exists() {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(loading(&file));
+            log::info!("the kept pipelines are refused in this build (a device made from them was lost): made afresh");
+            return None;
         }
         let mark = loading(&file);
         if mark.exists() {
@@ -132,7 +156,30 @@ impl Kept {
             })
         };
         log::info!("the kept pipelines: {} KB", data.as_ref().map_or(0, |(bytes, _)| bytes.len() / 1024));
-        Some(Kept { cache, file, saved: Mutex::new(data.map(|(_, sum)| sum)), forgotten })
+        let loaded = data.as_ref().is_some_and(|(bytes, _)| !bytes.is_empty());
+        Some(Kept { cache, file, saved: Mutex::new(data.map(|(_, sum)| sum)), forgotten, loaded })
+    }
+
+    /// Whether it was made from what an earlier run kept.
+    pub(crate) fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// Its device, made from what an earlier run kept, was lost: what the driver made of that may
+    /// be what lost it, so the rest of this build keeps none for this GPU and loads none (see the
+    /// module's note); what is kept goes. Whether the refusal was written.
+    pub(crate) fn refuse(&self) -> bool {
+        let Some(dir) = self.file.parent() else { return false };
+        let Some(name) = self.file.file_name().and_then(|n| n.to_str()) else { return false };
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_file(loading(&self.file));
+        match std::fs::write(refusal(dir, name), b"a device made from these kept pipelines was lost\n") {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("refusing the kept pipelines: {e}");
+                false
+            }
+        }
     }
 
     /// The pipelines are made with it: it didn't stop the start.
@@ -167,6 +214,11 @@ impl Kept {
             Err(e) => log::warn!("keeping the pipelines: {e}"),
         }
     }
+}
+
+/// The file in `dir` that refuses the pipelines kept in its file `name` (see [`Kept::refuse`]).
+fn refusal(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{REFUSED_PREFIX}{name}"))
 }
 
 /// The mark a start leaves while it loads `file`.
@@ -312,6 +364,76 @@ mod tests {
         assert_eq!(forget_in(&dir), 1);
         assert!(!after_update.exists() && dir.join("unrelated.txt").exists());
         assert_eq!(gpu.errors(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The canvases' pipelines made with `kept`'s cache.
+    fn made_with(gpu: &crate::Gpu, kept: &Kept) {
+        let _ = crate::canvas::Pipelines::new(&gpu.device, crate::canvas::Abilities::of(gpu), Some(kept.cache.clone()));
+        kept.made();
+    }
+
+    /// The Mali-G57's runs: the build's first run compiles its pipelines and keeps them, the next
+    /// loads them and its device is lost. That refuses them for the rest of the build: what was
+    /// kept goes, and later starts (a new device in the same run among them) load none and keep
+    /// none; a device compiled afresh refuses nothing when lost; once the app is updated they are
+    /// kept and loaded again, the refusal gone. Forgetting what was kept (after any loss) leaves
+    /// the refusal.
+    #[test]
+    fn a_device_lost_that_was_made_from_kept_pipelines_refuses_them_for_the_build() {
+        let Ok(gpu) = crate::Gpu::headless() else {
+            return eprintln!("skipped: no GPU");
+        };
+        let Some(key) = wgpu::util::pipeline_cache_key(&gpu.adapter.get_info()) else {
+            return eprintln!("skipped: the GPU keeps no pipelines");
+        };
+        if !gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            return eprintln!("skipped: the GPU keeps no pipelines");
+        }
+        let dir = folder("refused");
+        let file = dir.join(file_name(&key, BUILD));
+        let refused = refusal(&dir, &file_name(&key, BUILD));
+        // the build's first run: compiled afresh, kept; its device lost would refuse nothing
+        let first = Kept::open(&gpu.device, &gpu.adapter, &dir, BUILD).unwrap();
+        assert!(!first.loaded());
+        made_with(&gpu, &first);
+        first.save();
+        assert!(read(&file).is_some());
+        let fresh = crate::Gpu::headless().unwrap();
+        let _ = fresh.kept.set(Some(first));
+        assert!(!fresh.refuse_kept_pipelines(), "compiled afresh: nothing refused");
+        assert!(!refused.exists() && file.exists());
+
+        // the next run loads them, and its device is lost
+        let second = Kept::open(&gpu.device, &gpu.adapter, &dir, BUILD).unwrap();
+        assert!(second.loaded());
+        made_with(&gpu, &second);
+        let lost = crate::Gpu::headless().unwrap();
+        let _ = lost.kept.set(Some(second));
+        assert!(lost.refuse_kept_pipelines(), "made from what was kept: refused");
+        assert!(refused.exists() && !file.exists());
+        assert!(!crate::Gpu::headless().unwrap().refuse_kept_pipelines(), "no cache: nothing refused");
+
+        // later starts in the build, and the next device of the run: none loaded or kept
+        for _ in 0..2 {
+            assert!(Kept::open(&gpu.device, &gpu.adapter, &dir, BUILD).is_none());
+            assert!(!file.exists() && refused.exists());
+        }
+        // forgetting what is kept (any loss) leaves the refusal
+        assert_eq!(forget_in(&dir), 0);
+        assert!(refused.exists());
+
+        // the app updated: kept and loaded again, the old build's refusal gone
+        let updated = Kept::open(&gpu.device, &gpu.adapter, &dir, UPDATED).unwrap();
+        assert!(!refused.exists(), "another build's refusal goes");
+        assert!(!updated.loaded());
+        made_with(&gpu, &updated);
+        updated.save();
+        let again = Kept::open(&gpu.device, &gpu.adapter, &dir, UPDATED).unwrap();
+        assert!(again.loaded(), "loaded again once updated");
+        made_with(&gpu, &again);
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("{key}: refused for the build after a loss, kept and loaded again once updated");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

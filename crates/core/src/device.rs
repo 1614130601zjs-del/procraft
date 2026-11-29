@@ -160,6 +160,12 @@ pub(crate) fn start_log() {
             crate::app_log::install(None);
             let before = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
+                // (a poll of a device its driver lost panics in wgpu, caught and taken for the
+                // loss it is: no crash, so not told as one)
+                if procraft_gpu::panic_caught_here() {
+                    log::warn!("a wait on the GPU gave up, caught (no crash): {info}");
+                    return;
+                }
                 log::error!("{info}");
                 before(info);
             }));

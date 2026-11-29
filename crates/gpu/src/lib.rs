@@ -78,6 +78,30 @@ pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 /// Whether a wait on the GPU that failed has been told in the log: only the first is.
 static WAIT_FAILED_TOLD: AtomicBool = AtomicBool::new(false);
 
+std::thread_local! {
+    /// Whether this thread is in a call into wgpu whose panic is caught and taken for an error
+    /// (see [`caught`]).
+    // (already const: clippy 1.99 asks for it again when built for Android)
+    #[allow(clippy::missing_const_for_thread_local)]
+    static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is in a call into wgpu whose panic is caught and taken for an error: a poll
+/// of a device its driver lost (wgpu's poll panics there, having no error to give). A panic hook
+/// tells such a panic in the log as what it is, not as a crash.
+pub fn panic_caught_here() -> bool {
+    CATCHING.with(std::cell::Cell::get)
+}
+
+/// Runs `call`, a call into wgpu, its panic caught (and told by [`panic_caught_here`] while it
+/// runs).
+fn caught<T>(call: impl FnOnce() -> T) -> std::thread::Result<T> {
+    let was = CATCHING.with(|c| c.replace(true));
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+    CATCHING.with(|c| c.set(was));
+    done
+}
+
 /// Polls `device` as `how` says (waiting for what was sent to it, or not), failing soft: wgpu's own
 /// poll panics where the device is lost or out of memory (errors it can't return), which here is
 /// [`GpuError::Lost`], and any other failure [`GpuError::Failed`], the first of them logged. A wait
@@ -91,14 +115,14 @@ pub fn poll(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStat
         wgpu::PollType::Wait { submission_index, timeout: Some(limit) } => {
             return polled_within(limit, |slice| {
                 let slice = wgpu::PollType::Wait { submission_index: submission_index.clone(), timeout: Some(slice) };
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.poll(slice)))
+                caught(|| device.poll(slice))
             });
         }
         how => return polled(|| device.poll(how)),
     };
     waited_in_slices(WAIT_MOST, || {
         let slice = wgpu::PollType::Wait { submission_index: submission_index.clone(), timeout: Some(WAIT_SLICE) };
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device.poll(slice)))
+        caught(|| device.poll(slice))
     })
 }
 
@@ -162,7 +186,7 @@ static WAIT_GAVE_UP_TOLD: AtomicBool = AtomicBool::new(false);
 
 /// [`poll`] with the poll given, as wgpu's might go.
 fn polled(poll: impl FnOnce() -> Result<wgpu::PollStatus, wgpu::PollError>) -> Result<wgpu::PollStatus, GpuError> {
-    told(std::panic::catch_unwind(std::panic::AssertUnwindSafe(poll)))
+    told(caught(poll))
 }
 
 /// What a poll came to, as [`poll`] gives it, the first failure logged.
@@ -959,6 +983,16 @@ impl Gpu {
         }
     }
 
+    /// The device was lost: if its pipelines were made from what an earlier run kept, that is
+    /// refused for the rest of this build of the app (see `kept.rs`), and true. False where they
+    /// were compiled afresh, or nothing is kept.
+    pub fn refuse_kept_pipelines(&self) -> bool {
+        match self.kept.get() {
+            Some(Some(kept)) if kept.loaded() => kept.refuse(),
+            _ => false,
+        }
+    }
+
     /// Canvases made on this device from now on (`on`) are refused by it, as a driver that can't
     /// make them refuses them: an error comes in their making (their composite is asked to be wider
     /// than the GPU's textures go). For testing what the app does when a canvas can't be made on
@@ -1370,12 +1404,28 @@ mod tests {
     }
 
     /// A poll panicking, as wgpu's does on a device lost or out of memory, is the device lost; one
-    /// that fails or runs out of time is an error; neither goes on as a panic.
+    /// that fails or runs out of time is an error; neither goes on as a panic. While the poll runs
+    /// (as a panic hook runs, before the unwinding) the thread says its panic is caught, so the
+    /// app's log tells it as no crash; after, and on other threads, it doesn't.
     #[test]
     fn a_poll_that_panics_or_fails_is_an_error() {
-        use super::{GpuError, polled};
+        use super::{GpuError, panic_caught_here, polled};
         assert!(matches!(polled(|| Ok(wgpu::PollStatus::QueueEmpty)), Ok(wgpu::PollStatus::QueueEmpty)));
-        assert!(matches!(polled(|| panic!("Error in Device::poll: Parent device is lost")), Err(GpuError::Lost)));
+        let said = std::cell::Cell::new(false);
+        let lost = polled(|| {
+            said.set(panic_caught_here());
+            panic!("Error in Device::poll: Parent device is lost")
+        });
+        assert!(matches!(lost, Err(GpuError::Lost)));
+        assert!(said.get(), "caught, said so as it panicked");
+        assert!(!panic_caught_here(), "said no more after");
+        let nested = super::caught(|| {
+            let _ = super::caught(|| ());
+            panic_caught_here()
+        });
+        assert!(matches!(nested, Ok(true)), "still caught after an inner call");
+        let other = super::caught(|| std::thread::spawn(panic_caught_here).join().unwrap_or(true));
+        assert!(matches!(other, Ok(false)), "another thread's calls aren't caught by this one's");
         assert!(matches!(polled(|| Err(wgpu::PollError::Timeout)), Err(GpuError::Failed(_))));
         assert!(matches!(polled(|| Err(wgpu::PollError::WrongSubmissionIndex(2, 1))), Err(GpuError::Failed(_))));
         // a device destroyed: waited on, it is lost, then refused at once

@@ -356,13 +356,21 @@ pub(crate) fn configure_with(
         config.color_space = wgpu::SurfaceColorSpace::DisplayP3;
     }
     config.desired_maximum_frame_latency = FRAME_LATENCY;
-    // a configure the GPU refuses (it couldn't come idle in time, as while an artwork opens) leaves
-    // the surface unconfigured: none, so the next frame tries again (else it stayed blank)
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    surface.configure(&gpu.device, &config);
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        log::warn!("the surface couldn't be configured yet: {e}");
-        return None;
+    // a configure the GPU refuses (it couldn't come idle, other work sent meanwhile, as while an
+    // artwork opens) is tried again at once, a few times; still refused, it leaves the surface
+    // unconfigured: none, so the next frame tries again (else it stayed blank)
+    let tried = configure_tries(|| {
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        surface.configure(&gpu.device, &config);
+        pollster::block_on(scope.pop()).map(|e| e.to_string())
+    });
+    match tried {
+        Err((tries, e)) => {
+            log::warn!("the surface couldn't be configured yet (tried {tries} times): {e}");
+            return None;
+        }
+        Ok(tries) if tries > 1 => log::info!("the surface configured in {tries} tries (the GPU was busy)"),
+        Ok(_) => {}
     }
     log::info!(
         "surface {}×{} {:?} {:?} {:?}",
@@ -375,9 +383,74 @@ pub(crate) fn configure_with(
     Some(config)
 }
 
+/// The most times a configure is tried at once while the GPU refuses it for not coming idle (see
+/// [`configure_tries`]).
+const CONFIGURE_TRIES: u32 = 4;
+
+/// How long after a configure refused so the next try comes.
+const CONFIGURE_AGAIN_AFTER: Duration = Duration::from_millis(2);
+
+/// What wgpu's error says where a configure was refused for the GPU not coming idle: another
+/// thread's work was sent while it waited for the GPU's.
+const NOT_IDLE: &str = "come idle";
+
+/// Tries `configure` (a configure of the window's surface, giving its error, if any) until it
+/// works: again at once, [`CONFIGURE_AGAIN_AFTER`] apart and [`CONFIGURE_TRIES`] times at most,
+/// while the GPU refuses it for not coming idle (another thread's work sent meanwhile, as an
+/// artwork opens: a tablet's took four frames' tries, 127 ms, before the canvas showed); any other
+/// error at once. How many tries it took, or how many were made and the last error.
+fn configure_tries(mut configure: impl FnMut() -> Option<String>) -> Result<u32, (u32, String)> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let Some(e) = configure() else { return Ok(tries) };
+        if tries >= CONFIGURE_TRIES || !e.contains(NOT_IDLE) {
+            return Err((tries, e));
+        }
+        std::thread::sleep(CONFIGURE_AGAIN_AFTER);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use procraft_gpu::wgpu::PresentMode;
+
+    /// As a Galaxy Tab S10 Ultra's log had it: a configure refused for the GPU not coming idle
+    /// (another thread's work sent meanwhile) is tried again at once, and the canvas shows as soon
+    /// as one works, not frames later; refused every time, it gives up after a few tries, a few
+    /// milliseconds in all (the next frame tries again); any other error isn't tried again.
+    #[test]
+    fn a_configure_refused_while_the_gpu_is_busy_is_tried_again_at_once() {
+        let busy = "Validation Error\n\nCaused by:\n  In Surface::configure\n    Failed to wait for GPU to come \
+                    idle before reconfiguring the Surface";
+        let mut refused = 2;
+        let started = std::time::Instant::now();
+        let tried = super::configure_tries(|| {
+            (refused > 0).then(|| {
+                refused -= 1;
+                busy.to_owned()
+            })
+        });
+        assert_eq!(tried, Ok(3));
+        let mut calls = 0;
+        let given_up = super::configure_tries(|| {
+            calls += 1;
+            Some(busy.to_owned())
+        });
+        let took = started.elapsed();
+        assert_eq!(given_up, Err((super::CONFIGURE_TRIES, busy.to_owned())));
+        assert_eq!(calls, super::CONFIGURE_TRIES);
+        println!("refused twice then configured, and refused {calls} times, in {} ms", took.as_millis());
+        assert!(took < std::time::Duration::from_millis(200), "{took:?}");
+        let mut calls = 0;
+        let other = super::configure_tries(|| {
+            calls += 1;
+            Some("Requested format Rgba16Float is not in list of supported formats".to_owned())
+        });
+        assert!(matches!(other, Err((1, _))));
+        assert_eq!(calls, 1);
+        assert_eq!(super::configure_tries(|| None), Ok(1));
+    }
 
     /// The desktop's windows and the tablets' are configured alike: the newest frame shown at each
     /// refresh where the system offers that, one frame in flight.

@@ -10,6 +10,11 @@
 //! ([`LOST_RECORD`]) for later starts in the same build. Once the app or the system is updated,
 //! Vulkan is tried again.
 //!
+//! A device lost that was made from the pipelines an earlier run kept refuses them for the rest of
+//! the build (a Mali-G57 lost its device 50 seconds into a start that loaded them, where the start
+//! without them drew for 17 minutes), so the next devices compile them afresh (see
+//! `procraft_gpu::Gpu::refuse_kept_pipelines`).
+//!
 //! A canvas Vulkan couldn't make at all (its driver refusing what it is asked) goes the same way
 //! ([`canvas_failed`]): the artwork opens on OpenGL ES before the app is told the device can't
 //! draw it. A Tab S6 Lite's Mali-G72 showed no canvas at all where the build before drew one.
@@ -171,6 +176,14 @@ fn lost_in(
 ) -> (usize, Option<AfterLoss>) {
     if !gpu.take_loss() {
         return (losses.lock().unwrap_or_else(PoisonError::into_inner).all, None);
+    }
+    // made from what an earlier run kept of its pipelines: refused for the rest of the build (each
+    // start would load it again, see `procraft_gpu`'s `kept.rs`)
+    if gpu.refuse_kept_pipelines() {
+        log::warn!(
+            "the GPU device lost was made from the pipelines an earlier run kept: none are kept or loaded again in \
+             this build"
+        );
     }
     let at = gpu.lost_at().unwrap_or_else(Instant::now);
     let order = backends_after(record.as_ref());
@@ -902,5 +915,114 @@ mod tests {
         assert_eq!(frames.load(Ordering::Relaxed), 0, "nothing drawn on a lost device");
         assert!(gpu.take_loss());
         assert!(!gpu.take_loss(), "counted once");
+    }
+
+    /// A Mali-G57's run (Discord, v0.0.8), on this machine: the device lost a few strokes in, as
+    /// time-lapse frames were still coming back from it and the window drew, then more strokes and
+    /// frames asked for on the lost device. Nothing panics on past the calls that catch wgpu's own
+    /// (the time-lapse's keeper ends, each frame it held let go as unreadable; strokes and frames on
+    /// the lost device do nothing and try nothing on it); the render loop hands the loss back; the
+    /// lost canvas and device are let go and the artwork comes back on a new device as last saved,
+    /// its canvas made again, draws, saves and records time-lapse frames again. Timed: the keeper's
+    /// end after the loss, and the reopening.
+    #[test]
+    fn a_device_lost_with_time_lapse_frames_on_their_way_back_comes_back_and_records_again() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let Some(s) = crate::tests::session(256, 256) else { return };
+        let dir = folder("lapse-in-flight");
+        let path = dir.to_string_lossy().into_owned();
+        stroke(&s, 16.0);
+        s.save(path.clone()).unwrap();
+        let saved = contents(&s);
+        let lapse = crate::TimeLapse::new(path.clone());
+        assert!(s.record_time_lapse(Arc::clone(&lapse)));
+        let recorded = lapse.count();
+        assert_eq!(recorded, 1);
+        // strokes, each frame's picture started on the GPU and handed to the keeper, none waited for
+        let keeper = s.shared.lock().lapse_keeper.clone();
+        for k in 0..6 {
+            stroke(&s, 24.0 + 6.0 * k as f32);
+            let mut st = s.shared.lock();
+            st.lapse_wanted = Some(Arc::clone(&lapse));
+            st.take_lapse_picture(true);
+        }
+        // lost as they come back (the window's image made before)
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("window"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        gpu.device.destroy();
+        let _ = gpu.wait();
+        assert!(gpu.is_lost());
+        let lost_at = Instant::now();
+        assert!(keeper.settle(Duration::from_secs(10)), "the time-lapse's keeper never ended");
+        let keeper_ended = lost_at.elapsed();
+        let kept_through = lapse.count();
+        assert!(kept_through <= recorded + 6);
+        // strokes and time-lapse frames on the lost device: nothing, nothing tried on it
+        let errors = gpu.errors();
+        for k in 0..5 {
+            stroke(&s, 70.0 + 4.0 * k as f32);
+            assert!(!s.record_time_lapse(Arc::clone(&lapse)), "no frame from a lost device");
+        }
+        assert!(keeper.settle(Duration::from_secs(1)));
+        assert_eq!(lapse.count(), kept_through);
+        assert_eq!(gpu.errors(), errors, "nothing tried on the lost device after the loss");
+        assert!(s.take_failure().is_some(), "the app is told");
+
+        // the window's loop hands it back
+        {
+            let mut st = s.shared.lock();
+            st.reconfigure = true;
+            st.needs_frame = true;
+            st.hidden = false;
+        }
+        let frames = Arc::new(AtomicUsize::new(0));
+        let (running, counted) = (Arc::clone(&s.shared), Arc::clone(&frames));
+        let ended = std::thread::spawn(move || {
+            let mut screen = Offscreen(texture);
+            crate::frame_loop::draw_loop(&running, &mut screen, || {
+                counted.fetch_add(1, Ordering::Relaxed);
+            })
+        })
+        .join()
+        .expect("the render loop panicked");
+        assert_eq!(ended, crate::frame_loop::Ended::Lost);
+        assert_eq!(frames.load(Ordering::Relaxed), 0);
+
+        // let go and reopened on a new device, as the render thread does
+        let losses = Mutex::new(Losses::default());
+        let (count, after) = lost_in(&losses, None, None, &gpu);
+        assert_eq!(count, 1);
+        assert!(after.is_some(), "counted");
+        drop(gpu);
+        assert!(let_go(&s.shared, count));
+        let started = Instant::now();
+        let Ok(fresh) = Gpu::headless() else { return };
+        s.shared.reopen_after_loss(fresh.clone()).unwrap();
+        let reopened = started.elapsed();
+        assert!(s.shared.lock().canvas.is_some(), "the canvas made again");
+        assert_eq!(contents(&s), saved, "back as last saved");
+        stroke(&s, 120.0);
+        assert_ne!(contents(&s), saved, "draws again");
+        s.save(path.clone()).unwrap();
+        assert!(s.record_time_lapse(Arc::clone(&lapse)), "records again");
+        assert_eq!(lapse.count(), kept_through + 1);
+        assert_eq!(fresh.errors(), 0);
+        eprintln!(
+            "the keeper ended {} ms after the loss, {} of 6 frames on their way back kept; reopened in {} ms",
+            keeper_ended.as_millis(),
+            kept_through - recorded,
+            reopened.as_millis()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
