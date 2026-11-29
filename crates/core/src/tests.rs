@@ -24602,6 +24602,63 @@ fn an_edit_lays_again_only_where_it_changes_a_vector_layer_and_matches_it_laid_w
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The pieces of the GPU's memory its driver has mapped into the process, where it can be told:
+/// an Adreno's (`kgsl`) on Android; none elsewhere.
+fn gpu_mappings() -> Option<usize> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    Some(maps.lines().filter(|line| line.contains("kgsl")).count())
+}
+
+/// A vector layer of many strokes laid again whole goes to the GPU a few strokes a piece (see
+/// `STROKES_AT_ONCE`). Laid as one piece, each relay of these 384 strokes left some 16,000
+/// mappings of the GPU's memory behind on an Adreno's Vulkan (with a command pool wgpu keeps), and
+/// the fourth crashed its driver past the 65,530 a process may have. Laid again six times, no piece
+/// lays more than the most, and (where it can be told) the mappings grow by less than 10,000 in
+/// all (some 4,000 to 5,000 there; sixteen strokes a piece came to 11,400). Printed: the most
+/// strokes in a piece, the mappings before and after, and the slowest relay.
+#[test]
+fn a_vector_layer_laid_again_goes_a_few_strokes_a_piece_and_leaves_the_driver_s_memory_bounded() {
+    let side = 1536;
+    let Some((s, _plugins, dir)) = vector_session(side, "pieces") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.15);
+    // a grid of short strokes, 24 rows of 16
+    for row in 0..24 {
+        for col in 0..16 {
+            let (x, y) = (20.0 + col as f32 * 92.0, 30.0 + row as f32 * 62.0);
+            stroke_line(&s, (x, y), (x + 64.0, y + 28.0));
+        }
+    }
+    let most_in_a_piece =
+        |s: &CanvasSession| s.shared.lock().canvas.as_mut().map_or(0, |c| c.take_strokes_in_a_piece());
+    let before = gpu_mappings();
+    let _ = most_in_a_piece(&s);
+    let (mut most, mut slowest) = (0, std::time::Duration::ZERO);
+    for _ in 0..6 {
+        let t = std::time::Instant::now();
+        assert!(s.draw_plugin_layer_again(vector));
+        // (read back: the GPU through with it)
+        let _ = layer_rgba(&s, vector);
+        slowest = slowest.max(t.elapsed());
+        most = most.max(most_in_a_piece(&s));
+    }
+    let after = gpu_mappings();
+    println!(
+        "384 strokes laid again six times: at most {most} a piece (at most {}), the slowest relay {:.0} ms; the GPU's \
+         mappings {before:?} before, {after:?} after",
+        procraft_gpu::STROKES_AT_ONCE,
+        slowest.as_secs_f64() * 1000.0
+    );
+    assert!(most > 1 && most <= procraft_gpu::STROKES_AT_ONCE, "a piece laid {most} strokes");
+    if let (Some(before), Some(after)) = (before, after) {
+        assert!(after.saturating_sub(before) < 10_000, "the GPU's mappings went from {before} to {after}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A window-sized picture drawn into and read back, and how to draw a frame into it.
 fn frame_target(s: &CanvasSession, side: u32) -> (procraft_gpu::wgpu::Texture, procraft_gpu::Gpu) {
     let gpu = s.shared.lock().gpu.clone().unwrap();

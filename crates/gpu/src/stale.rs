@@ -1576,7 +1576,9 @@ mod tests {",
                 }
                 for pattern in raw {
                     let placed_own = name == "placed.rs" && pattern == "encoder.copy_buffer_to_texture(";
-                    if line.contains(pattern) && !placed_own {
+                    // (the queue that keeps the GPU within its submissions hands the write on)
+                    let sent_own = name == "sent.rs" && pattern == "queue.write_texture(";
+                    if line.contains(pattern) && !placed_own && !sent_own {
                         found.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
                     }
                 }
