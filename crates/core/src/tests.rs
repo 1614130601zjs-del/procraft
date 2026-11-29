@@ -13451,7 +13451,8 @@ fn a_save_made_while_painting_goes_on_is_one_moment_and_opens_whole() {
             .iter()
             .map(|&id| {
                 let file = dir.join("layers").join(format!("{id}.png"));
-                let rgba = crate::project::read_png(&file, 256, 256).unwrap();
+                // (opened as the app opens it: a layer's file leaves its clear bottom out)
+                let rgba = crate::project::layer_png(&std::fs::read(&file).unwrap(), 256, 256).unwrap();
                 (0..ROWS).take_while(|&r| rgba[((row(r) * 256 + 128) * 4 + 3) as usize] > 0).count()
             })
             .collect();

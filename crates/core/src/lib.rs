@@ -18,6 +18,8 @@ mod adjust_menu;
 mod adjusting;
 mod animation;
 mod app_log;
+#[cfg(test)]
+mod artwork_size_tests;
 mod bars;
 mod big_pictures;
 mod blend_wheel;
