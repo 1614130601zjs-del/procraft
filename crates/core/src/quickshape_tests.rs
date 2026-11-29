@@ -1661,3 +1661,251 @@ fn a_stroke_away_from_an_edited_shape_keeps_it_and_paints() {
     let moved = s.quickshape_info().expect("still edited after a drag on it");
     assert!(moved.handles[1] > info.handles[1] + 10.0, "{:?} against {:?}", moved.handles, info.handles);
 }
+
+/// What a heavy shape drawn, snapped, dragged out, its handle then dragged twice and kept, did with
+/// the Reference window showing the canvas or not (see [`shape_beside_the_reference`]).
+#[derive(Debug, Default)]
+struct BesideReference {
+    frames: usize,
+    /// Frames whose middle (the canvas's background, inside the shape) showed black.
+    black: usize,
+    /// The longest a frame held the canvas, and the longest it waited for it.
+    held_most: std::time::Duration,
+    waited_most: std::time::Duration,
+    /// The Reference window's reads: made, and the longest one took.
+    reads: u32,
+    read_most: std::time::Duration,
+    /// Stamps laid by renders that showed nothing (a read laying the shape at once).
+    laid_unshown: u64,
+    /// The most the canvas's textures held over what they held before the shape, MB.
+    grew_mb: u64,
+    errors: u64,
+}
+
+/// The Reference window in [`shape_beside_the_reference`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Window {
+    /// Not open.
+    Shut,
+    /// Open, read as the app reads it ([`CanvasSession::reference_canvas`]).
+    Open,
+    /// Open, read as v0.0.8 read it: once the canvas had nothing queued for the frames to lay, an
+    /// open stroke's work not counted (a shape being edited is one), three seconds at most, from a
+    /// render of its own, which lays what is left at once.
+    AsBefore,
+}
+
+/// A frame drawn for [`shape_beside_the_reference`]: whether more are wanted.
+type Frame<'a> = dyn FnMut(&CanvasSession, &mut BesideReference) -> Option<bool> + 'a;
+
+/// Frames drawn until what is asked of them is laid (600 at most).
+fn settle(s: &CanvasSession, out: &mut BesideReference, frame: &mut Frame<'_>) -> Option<usize> {
+    let mut n = 0;
+    while n < 600 && frame(s, out)? {
+        n += 1;
+    }
+    Some(n)
+}
+
+/// A shape of a heavy brush (wet paint laid in place, with a second) on a 1024 square canvas in a
+/// 512 window, at a slow GPU's pace (two million work a millisecond), the canvas given a 4 GB
+/// tablet's budget: a circle drawn and held until it snaps, dragged out in 12 moves, lifted; its
+/// handle then dragged twice, 8 moves each; kept. Frames are drawn (their GPU work waited for)
+/// until each move is laid, then until the stroke is laid and kept, each read back to see whether
+/// its middle shows black. With the Reference window open, it shows the canvas meanwhile, read on
+/// a thread of its own every 50 ms once the frames are drawn (the app reads it after each stroke
+/// and change, every 300 ms at most).
+fn shape_beside_the_reference(window: Window) -> Option<BesideReference> {
+    use procraft_engine::brush::{Brush, Taper};
+    use procraft_engine::profile::Profile;
+    use procraft_gpu::wgpu;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    const SIDE: u32 = 512;
+    let s = session(1024, SIDE)?;
+    let gpu = s.shared.lock().gpu.clone()?;
+    {
+        let mut st = s.shared.lock();
+        let canvas = st.canvas.as_mut()?;
+        canvas.set_record_most(Duration::from_secs(3600));
+        canvas.set_in_place_rate(Some(2e6));
+        canvas.set_dry_paced(true, Some(2e6));
+        canvas.set_resident_budget(1024 << 20);
+        let tool = st.tool;
+        let chosen = st.brush_mut(tool)?;
+        *chosen = Brush { spacing: 0.03, pen_taper: Taper::NONE, ..Brush::round_pen() };
+        chosen.set_setting("wet_dilution", 0.6);
+        chosen.set_setting("wet_charge", 0.5);
+        chosen.set_setting("wet_pull", 0.5);
+        chosen.secondary = Some(Box::new(Brush::round_pen()));
+        chosen.set_setting("dual_blend", 1.0);
+    }
+    s.set_color(0.1, 0.2, 0.6);
+    s.set_brush_size(0.25);
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("window"),
+        size: wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let before = s.shared.lock().canvas.as_ref()?.texture_bytes();
+    let mut out = BesideReference::default();
+    let started = Instant::now();
+    let mut grew = 0;
+    let mut frame = |s: &CanvasSession, out: &mut BesideReference| -> Option<bool> {
+        let asked = Instant::now();
+        let mut st = s.shared.lock();
+        out.waited_most = out.waited_most.max(asked.elapsed());
+        let held = Instant::now();
+        st.draw_frame(&view, wgpu::TextureFormat::Rgba8Unorm, (SIDE, SIDE), Profile::Srgb, started);
+        out.held_most = out.held_most.max(held.elapsed());
+        let canvas = st.canvas.as_ref()?;
+        grew = grew.max(canvas.texture_bytes().saturating_sub(before));
+        let laying = canvas.lays_over_frames() || canvas.catching_up() || canvas.relaying();
+        let behind = st.shape.as_ref().map_or(0, |e| e.moves_behind());
+        let more = st.needs_frame || behind > 0 || laying;
+        drop(st);
+        let pixels = procraft_gpu::read_texture(&gpu, &target, SIDE, SIDE).ok()?;
+        let at = ((SIDE / 2 * SIDE + SIDE / 2) * 4) as usize;
+        let middle = pixels.get(at..at + 3)?;
+        out.black += usize::from(middle.iter().all(|&c| c < 24));
+        out.frames += 1;
+        Some(more)
+    };
+    // the canvas shown, then the Reference window's reads
+    frame(&s, &mut out)?;
+    let reading = Arc::new(AtomicBool::new(window != Window::Shut));
+    let reader = {
+        let (s, reading) = (Arc::clone(&s), Arc::clone(&reading));
+        std::thread::spawn(move || {
+            let (mut count, mut most) = (0u32, Duration::ZERO);
+            while reading.load(Ordering::Relaxed) {
+                let t = Instant::now();
+                let read = if window == Window::AsBefore {
+                    let until = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < until
+                        && s.shared.lock().canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames)
+                    {
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                    let pending = {
+                        let mut guard = s.shared.lock();
+                        let st = &mut *guard;
+                        match (st.canvas.as_mut(), st.gpu.as_ref()) {
+                            (Some(canvas), Some(gpu)) => {
+                                Some(canvas.start_composite_thumbnail_without(gpu, &mut st.doc, 700, &[]))
+                            }
+                            _ => None,
+                        }
+                    };
+                    pending.is_some_and(|p| p.pixels().is_ok())
+                } else {
+                    s.reference_canvas(700).is_some()
+                };
+                count += u32::from(read);
+                most = most.max(t.elapsed());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (count, most)
+        })
+    };
+    let (cx, cy, r0) = (256.0f32, 256.0f32, 60.0f32);
+    let pen =
+        |x: f32, y: f32, t: f64| PenSample { x, y, pressure: 1.0, tilt: 0.0, orientation: 0.0, time_ms: t, roll: 0.0 };
+    let round: Vec<PenSample> = (0..=100)
+        .map(|i| {
+            let a = i as f32 / 100.0 * TAU;
+            pen(cx + r0 * a.cos(), cy + r0 * a.sin(), f64::from(i) * 8.0)
+        })
+        .collect();
+    // drawn as the frames go on, as a pen draws it
+    s.stroke_begin(PointerKind::Stylus, round[..1].to_vec());
+    for part in round[1..].chunks(4) {
+        s.stroke_add(part.to_vec());
+        frame(&s, &mut out)?;
+    }
+    s.quickshape_hold()?;
+    frame(&s, &mut out)?;
+    for k in 1..=12 {
+        s.stroke_add(vec![pen(cx + r0 + 80.0 * k as f32 / 12.0, cy, 1000.0 + f64::from(k) * 16.0)]);
+        settle(&s, &mut out, &mut frame)?;
+    }
+    s.stroke_end(vec![]);
+    settle(&s, &mut out, &mut frame)?;
+    // its handle dragged about twice, as a finger drags it
+    for way in [1.0f32, -1.0] {
+        let info = s.quickshape_info()?;
+        let (hx, hy) = (*info.handles.first()?, *info.handles.get(1)?);
+        s.quickshape_step();
+        for k in 1..=8 {
+            let d = 6.0 * k as f32 * way;
+            s.quickshape_move_handle(0, hx + d, hy + d / 2.0)?;
+            settle(&s, &mut out, &mut frame)?;
+        }
+        s.quickshape_drag_end();
+        settle(&s, &mut out, &mut frame)?;
+    }
+    s.quickshape_done();
+    settle(&s, &mut out, &mut frame)?;
+    reading.store(false, Ordering::Relaxed);
+    let (reads, read_most) = reader.join().ok()?;
+    out.reads = reads;
+    out.read_most = read_most;
+    out.laid_unshown = s.shared.lock().canvas.as_ref()?.laid_unshown();
+    out.grew_mb = grew >> 20;
+    out.errors = gpu.errors();
+    Some(out)
+}
+
+/// A Galaxy Tab S7 FE (Discord, v0.0.8): with the Reference window open, an ellipse made with
+/// QuickShape lagged badly, and the canvas then flashed black. In v0.0.8 each read of the canvas
+/// for the window, after waiting for the frames to lay what was left of the stroke (three seconds
+/// at most), made a render of its own: a heavy shape's stroke still being laid, or laid again as it
+/// was edited, was laid all at once there, in its hold of the canvas, the frames and touches
+/// waiting on it. Now, beside the window's reads (every 50 ms, more often than the app reads), a
+/// heavy shape drawn, dragged out and edited at a slow GPU's pace is laid by the frames alone, the
+/// reads laying none of it (bound: no stamp laid by a render that showed nothing); no frame waits
+/// for the canvas more than 100 ms longer than without the window (a read's hold is only a copy's
+/// start); none shows black; no GPU error comes. Read as v0.0.8 read it, for comparison (printed,
+/// not bound: it depends on when a read comes), the reads laid the shape's stroke themselves (1486
+/// stamps on the PC, the frames waiting 22 ms for the canvas against 3).
+#[test]
+fn a_heavy_shape_edited_with_the_reference_window_open_is_laid_by_the_frames_alone() {
+    let (Some(alone), Some(beside), Some(before)) = (
+        shape_beside_the_reference(Window::Shut),
+        shape_beside_the_reference(Window::Open),
+        shape_beside_the_reference(Window::AsBefore),
+    ) else {
+        return;
+    };
+    for (name, r) in [("without the window", &alone), ("with the window", &beside), ("read as v0.0.8 read it", &before)]
+    {
+        println!(
+            "{name}: {} frames, {} black; a frame held the canvas {} ms and waited {} ms for it at most; {} reads, \
+             the longest {} ms; {} stamps laid unshown; the textures grew {} MB; {} GPU errors",
+            r.frames,
+            r.black,
+            r.held_most.as_millis(),
+            r.waited_most.as_millis(),
+            r.reads,
+            r.read_most.as_millis(),
+            r.laid_unshown,
+            r.grew_mb,
+            r.errors
+        );
+    }
+    assert!(beside.reads >= 5, "the window read {} times", beside.reads);
+    for (name, r) in [("without the window", &alone), ("with the window", &beside)] {
+        assert_eq!(r.black, 0, "{name}: {} of {} frames black", r.black, r.frames);
+        assert_eq!(r.laid_unshown, 0, "{name}: renders that showed nothing laid the shape");
+        assert_eq!(r.errors, 0, "{name}: GPU errors");
+    }
+    let over = beside.waited_most.saturating_sub(alone.waited_most);
+    assert!(over < std::time::Duration::from_millis(100), "a frame waited {over:?} longer beside the window");
+}

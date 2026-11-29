@@ -130,6 +130,13 @@ const HOLD_REACH: f32 = 15.0;
 /// A stroke waits to be held still (draw and hold) only once it has gone this far (points, all
 /// told): a dot or a small scribble held never snaps to a shape.
 const QUICKSHAPE_FROM: f32 = 15.0;
+/// Draw and hold measures how far a stroke goes by its steadied point: where the samples of the
+/// last this long (ms) are on average, followed only once it is more than [`STEADY_REACH`] points
+/// away (and then by that much less), a delivery of samples at a time. A pen held still whose
+/// samples wobble a pixel or two (a digitizer's noise, several samples a frame) keeps still so; a
+/// stroke drawn on, however slowly or in however small circles, still goes as far.
+const STEADY_MS: f64 = 30.0;
+const STEADY_REACH: f32 = 0.6;
 /// A snapped shape being edited: a handle within this takes a drag, and its outline within this.
 const QUICKSHAPE_GRAB: f32 = 22.0;
 /// A shape's node stays where it is until the finger has gone this far (points), and then goes as
@@ -849,13 +856,48 @@ impl Default for Touches {
 }
 
 /// How far a touch waited on to be held still has gone (window pixels): all told, since a hold's
-/// wait last began and since draw and hold's did; and where it was last.
-#[derive(Clone, Copy, Debug, Default)]
+/// wait last began and since draw and hold's did; and where it was last. For draw and hold, its
+/// samples of the last [`STEADY_MS`] and its steadied point.
+#[derive(Clone, Debug, Default)]
 struct Travel {
     last: (f32, f32),
     all: f32,
     hold: f32,
     shape: f32,
+    recent: std::collections::VecDeque<(f64, f32, f32)>,
+    steady: Option<(f32, f32)>,
+}
+
+impl Travel {
+    /// The steadied point moved on by a delivery of `samples` (see [`STEADY_MS`]), `reach` window
+    /// pixels being [`STEADY_REACH`]: how far it went.
+    fn steady_step(&mut self, samples: &[PenSample], reach: f32) -> f32 {
+        let Some(newest) = samples.last() else { return 0.0 };
+        self.recent.extend(samples.iter().map(|s| (s.time_ms, s.x, s.y)));
+        // (a time that isn't a number keeps this delivery alone)
+        let from = newest.time_ms - STEADY_MS;
+        while self.recent.len() > samples.len()
+            && self.recent.front().is_none_or(|(t, ..)| from.is_nan() || t.is_nan() || *t <= from)
+        {
+            self.recent.pop_front();
+        }
+        let n = self.recent.len().max(1) as f32;
+        let (sx, sy) = self.recent.iter().fold((0.0f32, 0.0f32), |(x, y), s| (x + s.1, y + s.2));
+        let mean = (sx / n, sy / n);
+        let steady = self.steady.unwrap_or(mean);
+        if !(mean.0.is_finite() && mean.1.is_finite() && steady.0.is_finite() && steady.1.is_finite()) {
+            return 0.0;
+        }
+        let off = dist(mean, steady);
+        let moved = if off > reach {
+            let k = (off - reach) / off;
+            (steady.0 + (mean.0 - steady.0) * k, steady.1 + (mean.1 - steady.1) * k)
+        } else {
+            steady
+        };
+        self.steady = Some(moved);
+        dist(moved, steady)
+    }
 }
 
 impl Touches {
@@ -880,18 +922,20 @@ impl Touches {
     /// The touch waited on to be held still came down at `at`: nothing gone yet, and draw and hold
     /// waits until it has gone far enough.
     fn travel_from(&mut self, at: (f32, f32)) {
-        self.travel = Travel { last: at, ..Travel::default() };
+        self.travel = Travel { last: at, steady: Some(at), ..Travel::default() };
         self.quickshape_due = None;
     }
 
-    /// The touch waited on went on through `samples`. A hold's wait starts again each time it has
-    /// gone [`STILL`] since it began, and is given up once it has gone [`HOLD_REACH`] all told; with
-    /// `shapes` (a stroke that may snap to a shape), draw and hold waits only once it has gone
-    /// [`QUICKSHAPE_FROM`] all told, starting again likewise. True if draw and hold's wait began
-    /// again.
+    /// The touch waited on went on through `samples` (one delivery of them). A hold's wait starts
+    /// again each time it has gone [`STILL`] since it began, and is given up once it has gone
+    /// [`HOLD_REACH`] all told; with `shapes` (a stroke that may snap to a shape), draw and hold
+    /// waits only once it has gone [`QUICKSHAPE_FROM`] all told, starting again each time its
+    /// steadied point has gone [`STILL`] since, as of the delivery (see [`STEADY_MS`]). True if
+    /// draw and hold's wait began again. (It summed every sample's step: a pen's samples, several
+    /// a frame, each a little off, went 3 points in a fraction of a second held still, so a stroke
+    /// snapped only at the shortest delays, and then as it was drawn.)
     fn travelled(&mut self, samples: &[PenSample], shapes: bool) -> bool {
         let (still, reach, from) = (STILL * self.scale, HOLD_REACH * self.scale, QUICKSHAPE_FROM * self.scale);
-        let mut again = false;
         for s in samples {
             let at = (s.x, s.y);
             let step = dist(at, std::mem::replace(&mut self.travel.last, at));
@@ -906,16 +950,19 @@ impl Touches {
                     self.hold_due = Some(s.time_ms + self.settings.hold_ms);
                 }
             }
-            if shapes && travel.all > from {
-                travel.shape += step;
-                if travel.shape > still {
-                    travel.shape = 0.0;
-                    self.quickshape_due = Some(s.time_ms + self.settings.quickshape_ms);
-                    again = true;
-                }
-            }
         }
-        again
+        if !shapes {
+            return false;
+        }
+        let step = self.travel.steady_step(samples, STEADY_REACH * self.scale);
+        let Some(newest) = samples.last().filter(|_| self.travel.all > from) else { return false };
+        self.travel.shape += step;
+        if self.travel.shape <= still {
+            return false;
+        }
+        self.travel.shape = 0.0;
+        self.quickshape_due = Some(newest.time_ms + self.settings.quickshape_ms);
+        true
     }
 }
 
@@ -4988,6 +5035,114 @@ mod tests {
         }
         let d = due(&s).unwrap_or_default();
         assert!((5400.0 - 16.0..=5400.0).contains(&(d - 650.0)), "{d}");
+    }
+
+    /// A pen's samples as a tablet delivers them: `per` to a frame at `rate` a second, from
+    /// `from_ms` for `ms`, each where `path` has it at its time (points from (100, 100)) with
+    /// `wobble` window pixels of noise either way, its pressure wavering; at `scale` window pixels
+    /// a point. The frames, each its samples.
+    #[allow(clippy::too_many_arguments)]
+    fn wobbly(
+        rate: f64,
+        per: usize,
+        from_ms: f64,
+        ms: f64,
+        scale: f32,
+        wobble: f32,
+        seed: u64,
+        path: impl Fn(f64) -> (f32, f32),
+    ) -> Vec<Vec<PenSample>> {
+        let mut r = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut noise = move || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            (r >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        };
+        let count = (ms * rate / 1000.0) as usize;
+        let samples: Vec<PenSample> = (1..=count)
+            .map(|k| {
+                let t = from_ms + k as f64 * 1000.0 / rate;
+                let (x, y) = path(t - from_ms);
+                PenSample {
+                    x: (100.0 + x) * scale + wobble * noise(),
+                    y: (100.0 + y) * scale + wobble * noise(),
+                    pressure: 0.5 + 0.1 * noise(),
+                    tilt: 0.0,
+                    orientation: 0.0,
+                    time_ms: t,
+                    roll: 0.0,
+                }
+            })
+            .collect();
+        samples.chunks(per).map(<[PenSample]>::to_vec).collect()
+    }
+
+    /// Discord (QuickShape snapping only at the shortest delay, and then as a stroke is drawn): a
+    /// line drawn and then held as a hand holds a pen, its samples a pixel or two off either way
+    /// and drifting half a point a second, its pressure wavering, on a tablet of two pixels a point
+    /// (a pen's four samples a frame at 240 a second, two at 120 frames a second, and a finger's
+    /// one a frame at 120), snaps at the default delay (with two pixels of noise, at the latest
+    /// once the wait has started again); strokes drawn on with that noise, at 8 points a second or
+    /// in circles 2 points across, never do. Summing every sample's step, a pen held so never
+    /// snapped (half a pixel of noise was enough, at any delay but the shortest).
+    #[test]
+    fn a_stroke_held_by_a_hand_snaps_at_the_default_delay_and_one_drawn_on_never() {
+        let due = |s: &CanvasSession| s.touches().quickshape_due;
+        // when the wait runs out (none: it never does) while `frames` go on
+        let snapped = |s: &CanvasSession, frames: &[Vec<PenSample>]| -> Option<f64> {
+            for f in frames {
+                let now = f.first().map_or(0.0, |p| p.time_ms);
+                if let Some(d) = due(s).filter(|d| *d <= now) {
+                    return Some(d);
+                }
+                s.touch_move(1, f.clone());
+            }
+            None
+        };
+        let scale = 2.0f32;
+        let line = |t: f64| ((t / 400.0 * 100.0).min(100.0) as f32, 0.0);
+        for (rate, per) in [(240.0, 4), (240.0, 2), (120.0, 1)] {
+            for wobble in [0.0f32, 1.0, 2.0] {
+                for seed in 1..=4u64 {
+                    let what = format!("{rate}/s, {per} a frame, {wobble} px of noise, seed {seed}");
+                    // 100 points in 400 ms, then held 1.5 s
+                    let s = session();
+                    s.set_display_scale(scale);
+                    s.touch_down(1, PointerKind::Stylus, at(100.0 * scale, 100.0 * scale, 0.0));
+                    let held = |t: f64| {
+                        let (x, y) = line(t);
+                        let still = ((t - 400.0).max(0.0) / 1000.0) as f32;
+                        (x + 0.5 * still, y + 0.15 * still)
+                    };
+                    let at_ms = snapped(&s, &wobbly(rate, per, 0.0, 1900.0, scale, wobble, seed, held));
+                    let after = at_ms.map(|d| d - 400.0);
+                    // (two pixels of noise can start the wait once more, a little after)
+                    let most = if wobble > 1.0 { 1300.0 } else { 800.0 };
+                    assert!(after.is_some_and(|a| (630.0..=most).contains(&a)), "{what}: snapped {after:?} ms after");
+
+                    // drawn on at 8 points a second after the line, and in circles 2 points across
+                    let slow = |t: f64| {
+                        let (x, y) = line(t);
+                        (x + ((t - 400.0).max(0.0) / 1000.0 * 8.0) as f32, y)
+                    };
+                    let circles = |t: f64| {
+                        let (x, y) = line(t);
+                        let a = ((t - 400.0).max(0.0) / 200.0 * std::f64::consts::TAU) as f32;
+                        (x + a.cos() - 1.0, y + a.sin())
+                    };
+                    let drawn_on = |way: &str, path: &dyn Fn(f64) -> (f32, f32)| {
+                        let s = session();
+                        s.set_display_scale(scale);
+                        s.touch_down(1, PointerKind::Stylus, at(100.0 * scale, 100.0 * scale, 0.0));
+                        let at_ms = snapped(&s, &wobbly(rate, per, 0.0, 2400.0, scale, wobble, seed, path));
+                        assert_eq!(at_ms, None, "{what}: drawn on {way}, snapped");
+                    };
+                    drawn_on("slowly", &slow);
+                    drawn_on("in circles", &circles);
+                }
+            }
+        }
     }
 
     #[test]
