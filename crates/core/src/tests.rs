@@ -23939,6 +23939,201 @@ fn vector_strokes_moved_as_strokes_are_laid_again_exactly_in_one_step() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The leftmost and rightmost columns with ink in row `y` of `rgba` (a canvas `side` wide).
+fn ink_ends(rgba: &[u8], side: u32, y: u32) -> Option<(u32, u32)> {
+    let inked: Vec<u32> = (0..side).filter(|x| alpha_in(rgba, side, *x, y) > 64).collect();
+    Some((*inked.first()?, *inked.last()?))
+}
+
+#[test]
+fn a_transform_on_a_vector_layer_shows_and_moves_only_the_strokes_its_selection_takes() {
+    // #451: a selection round an arm, the body's line running through it and on out of it
+    let Some((s, _plugins, dir)) = vector_session(160, "taken-move") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.1);
+    stroke_across(&s, 40.0, 20.0, 60.0);
+    stroke_down(&s, 100.0, 20.0, 150.0);
+    s.select_shape(false, 5.0, 20.0, 115.0, 70.0, crate::SelectionJoin::Add);
+    let before = layer_rgba(&s, vector);
+    let selected = s.shared.lock().selection.clone().unwrap();
+    let (body_left, _) = ink_ends(&before, 160, 110).unwrap();
+    // the box goes round the arm alone: the body's line isn't taken (only part of it is selected)
+    let b = s.transform_begin().unwrap();
+    assert!(b.corners[2] < body_left as f32, "the box reaches {} past the body at {body_left}", b.corners[2]);
+    // moved down 50: as it shows meanwhile, the arm goes and the body's line stays whole
+    s.transform_grab(crate::TransformHandle::Move, 40.0, 40.0);
+    s.transform_drag(40.0, 90.0);
+    s.transform_release();
+    let shown = layer_rgba(&s, vector);
+    assert!(alpha_in(&shown, 160, 100, 45) > 64, "the body's line inside the selection stays as it showed");
+    assert!(alpha_in(&shown, 160, 40, 90) > 64 && alpha_in(&shown, 160, 40, 40) == 0, "the arm moved");
+    s.transform_end(true);
+    let laid = layer_rgba(&s, vector);
+    // what showed is what was laid: the body's line as it was, the arm 50 down
+    assert!((0..160).all(|y| alpha_in(&laid, 160, 100, y) == alpha_in(&before, 160, 100, y)), "the body's line");
+    let apart = shown.chunks(4).zip(laid.chunks(4)).filter(|(a, b)| a[3].abs_diff(b[3]) > 64).count();
+    let ink = laid.chunks(4).filter(|p| p[3] > 64).count();
+    assert!(apart * 20 < ink, "{apart} of {ink} inked pixels apart from the preview");
+    // the canvas's selection is the one selected again (the transform went by the arm's pixels)
+    let st = s.shared.lock();
+    assert_eq!(st.selection.as_ref(), Some(&selected));
+    assert_eq!(st.canvas.as_ref().and_then(|c| c.selection()), Some(selected.data.as_slice()));
+    drop(st);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn with_touching_strokes_taken_a_transform_shows_and_moves_each_whole() {
+    // #451 as the reporter met it: Selections take touching strokes on, a selection round an arm
+    // touches the body's line, which is taken whole and moves whole: as it shows while the
+    // transform is open (its box round all of it), not only where the selection lies over it
+    let Some((s, plugins, dir)) = vector_session(160, "taken-touching") else { return };
+    assert!(plugins.set_switch(format!("{VECTOR_ID}.touching"), true));
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.1);
+    stroke_across(&s, 40.0, 20.0, 60.0);
+    stroke_down(&s, 100.0, 20.0, 150.0);
+    s.select_shape(false, 5.0, 20.0, 115.0, 70.0, crate::SelectionJoin::Add);
+    assert_eq!(s.taken_plugin_items().len(), 2, "the arm, and the body's line it touches");
+    let before = layer_rgba(&s, vector);
+    let b = s.transform_begin().unwrap();
+    assert!(b.corners[5] > 145.0, "the box goes down the whole line: {:?}", b.corners);
+    // moved 20 right: the line moves whole, out of the selection too
+    s.transform_grab(crate::TransformHandle::Move, 40.0, 40.0);
+    s.transform_drag(60.0, 40.0);
+    s.transform_release();
+    let shown = layer_rgba(&s, vector);
+    assert!(alpha_in(&shown, 160, 120, 130) > 64 && alpha_in(&shown, 160, 100, 130) == 0, "moved where unselected too");
+    s.transform_end(true);
+    let laid = layer_rgba(&s, vector);
+    let apart = shown.chunks(4).zip(laid.chunks(4)).filter(|(a, b)| a[3].abs_diff(b[3]) > 64).count();
+    let ink = laid.chunks(4).filter(|p| p[3] > 64).count();
+    assert!(apart * 20 < ink, "{apart} of {ink} inked pixels apart from the preview");
+    let moved = shifted(&before, 160, 20);
+    let off = laid.chunks(4).zip(moved.chunks(4)).filter(|(a, b)| a[3].abs_diff(b[3]) > 64).count();
+    assert!(off * 20 < ink, "both laid again 20 across: {off} of {ink} inked pixels off");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_transform_on_a_vector_layer_cancelled_leaves_it_and_its_selection_as_they_were() {
+    let Some((s, _plugins, dir)) = vector_session(160, "taken-cancel") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.1);
+    stroke_across(&s, 40.0, 20.0, 60.0);
+    stroke_down(&s, 100.0, 20.0, 150.0);
+    s.select_shape(false, 5.0, 20.0, 115.0, 70.0, crate::SelectionJoin::Add);
+    let selected = s.shared.lock().selection.clone().unwrap();
+    let before = layer_rgba(&s, vector);
+    assert!(s.transform_begin().is_some());
+    s.transform_grab(crate::TransformHandle::Move, 40.0, 40.0);
+    s.transform_drag(40.0, 100.0);
+    s.transform_release();
+    s.transform_end(false);
+    assert_eq!(layer_rgba(&s, vector), before);
+    let st = s.shared.lock();
+    assert_eq!(st.selection.as_ref(), Some(&selected));
+    assert_eq!(st.canvas.as_ref().and_then(|c| c.selection()), Some(selected.data.as_slice()));
+    drop(st);
+    // and painting keeps to the selection as it was, not to the arm's pixels
+    stroke_across(&s, 60.0, 10.0, 30.0);
+    let painted = layer_rgba(&s, vector);
+    assert!((18..23).any(|x| alpha_in(&painted, 160, x, 60) > 64), "painted inside the selection");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the ink in column `x` of `rgba` (a canvas `side` wide) is between rows `rows`, on
+/// average; none where there is none.
+fn ink_middle(rgba: &[u8], side: u32, x: u32, rows: std::ops::Range<u32>) -> Option<f32> {
+    let (sum, weight) = rows.fold((0.0, 0.0), |(sum, weight), y| {
+        let a = f32::from(alpha_in(rgba, side, x, y));
+        (sum + a * y as f32, weight + a)
+    });
+    (weight > 0.0).then(|| sum / weight)
+}
+
+#[test]
+fn vector_strokes_distorted_or_warped_go_where_the_transform_showed_them() {
+    // #451: a distortion or a warp kept only where the box's corners went (the fourth left out)
+    let Some((s, _plugins, dir)) = vector_session(160, "bend") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.2);
+    stroke_across(&s, 40.0, 20.0, 140.0);
+    stroke_across(&s, 120.0, 20.0, 140.0);
+    let before = layer_rgba(&s, vector);
+    for (kind, name) in
+        [(crate::TransformKind::Distort, "distort transform"), (crate::TransformKind::Warp, "warp transform")]
+    {
+        let b = s.transform_begin().unwrap();
+        let b = s.transform_set_kind(kind).unwrap_or(b);
+        if kind == crate::TransformKind::Distort {
+            // the bottom right corner up and in
+            let (x, y) = (b.corners[4], b.corners[5]);
+            s.transform_grab(crate::TransformHandle::Corner { index: 2 }, x, y);
+            s.transform_drag(x - 20.0, y - 30.0);
+        } else {
+            // the surface under the lower stroke's middle pulled up
+            s.transform_grab(crate::TransformHandle::Move, 80.0, 120.0);
+            s.transform_drag(80.0, 95.0);
+        }
+        s.transform_release();
+        let shown = layer_rgba(&s, vector);
+        s.transform_end(true);
+        let laid = layer_rgba(&s, vector);
+        let mut worst: f32 = 0.0;
+        let mut bent: f32 = 0.0;
+        for x in 30..130 {
+            let (Some(a), Some(b), Some(was)) = (
+                ink_middle(&shown, 160, x, 70..160),
+                ink_middle(&laid, 160, x, 70..160),
+                ink_middle(&before, 160, x, 70..160),
+            ) else {
+                continue;
+            };
+            worst = worst.max((a - b).abs());
+            bent = bent.max((was - b).abs());
+        }
+        assert!(bent > 8.0, "{kind:?}: the lower stroke bent {bent} pixels");
+        assert!(worst < 1.5, "{kind:?}: laid up to {worst} pixels from where it showed");
+        assert!(
+            vector_items(&s, vector).iter().all(|i| i.transform.is_none()),
+            "its points carried, not its transform"
+        );
+        assert_eq!(s.undo().as_deref(), Some(name));
+        assert_eq!(layer_rgba(&s, vector), before);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stroke_drawn_in_a_selection_keeps_to_it_carried_through_a_distortion() {
+    // the selection a stroke was drawn within goes with its points
+    let Some((s, _plugins, dir)) = vector_session(160, "bend-clip") else { return };
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    s.set_brush_size(0.4);
+    s.select_shape(false, 0.0, 0.0, 80.0, 160.0, crate::SelectionJoin::Add);
+    stroke_across(&s, 80.0, 20.0, 140.0);
+    s.select_none();
+    let before = layer_rgba(&s, vector);
+    let (_, right) = ink_ends(&before, 160, 80).unwrap();
+    assert!(right <= 80, "drawn within the selection: it stops at {right}");
+    let b = s.transform_begin().unwrap();
+    let b = s.transform_set_kind(crate::TransformKind::Distort).unwrap_or(b);
+    // the right side's corners pulled further right: the cut edge goes with the stroke
+    let (x, y) = (b.corners[2], b.corners[3]);
+    s.transform_grab(crate::TransformHandle::Corner { index: 1 }, x, y);
+    s.transform_drag(x + 30.0, y);
+    s.transform_release();
+    let shown = layer_rgba(&s, vector);
+    s.transform_end(true);
+    let laid = layer_rgba(&s, vector);
+    let row = |p: &[u8]| ink_ends(p, 160, 80).map(|(_, r)| r);
+    let (shown_end, laid_end) = (row(&shown).unwrap(), row(&laid).unwrap());
+    assert!(laid_end > right + 4, "the cut edge moved with it: {right} to {laid_end}");
+    assert!(shown_end.abs_diff(laid_end) <= 2, "laid ending at {laid_end}, shown ending at {shown_end}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_strokes_a_selection_takes_show_their_box_and_arrows_nudge_them_with_the_selection() {
     let Some((s, _plugins, dir)) = vector_session(160, "nudge") else { return };

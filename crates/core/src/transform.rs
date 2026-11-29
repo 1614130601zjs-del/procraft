@@ -138,6 +138,14 @@ pub struct TransformBox {
 const GRID_SAMPLES: usize = 24;
 const MESH_STEPS: usize = 48;
 
+/// How far past its brush's width an item a transform takes on a plugin's layer reaches, canvas
+/// pixels each side: the soft edge a brush leaves goes with it.
+const TAKEN_EDGE: f32 = 2.0;
+
+/// How near (canvas pixels) a box's fourth corner is to where its other three put it for its
+/// content to count as moved flat, by one transform.
+const FLAT_WITHIN: f32 = 0.01;
+
 /// The smallest rectangle (x, y, width, height) holding every pixel with any alpha in
 /// premultiplied RGBA8 `pixels` (`width` wide), and the convex hull of those pixels' corners;
 /// none when all are clear.
@@ -316,6 +324,40 @@ fn corners_affine(from: [Vec2; 4], to: [Vec2; 4]) -> Option<Affine> {
     t.is_finite().then_some(t)
 }
 
+/// Whether transform `t` moved its content as `affine` (its corners' map) does: no warp, and the
+/// fourth corner where the other three put it (moved, scaled, turned or sheared, not distorted).
+fn kept_flat(t: &Transform, affine: Affine) -> bool {
+    t.warp().is_none() && affine.apply(t.source()[2]).distance(t.content()[2]) < FLAT_WITHIN
+}
+
+/// A point's way through a transform that bends its content: where a canvas point goes, and
+/// where one now came from.
+type Bend = (Box<dyn Fn(Vec2) -> Option<Vec2>>, Box<dyn Fn(Vec2) -> Option<Vec2>>);
+
+/// How transform `t` carries canvas points, as its preview carries pixels: through its warp's mesh
+/// over the source box, or the map from the source box to the distorted one; none if it has
+/// folded flat.
+fn bend_of(t: &Transform) -> Option<Bend> {
+    let [s0, s1, _, s3] = t.source();
+    let (across, down) = (s1 - s0, s3 - s0);
+    let (aa, dd) = (across.dot(across), down.dot(down));
+    if !(aa > 0.0 && dd > 0.0) {
+        return None;
+    }
+    if let Some(mesh) = t.warp() {
+        let forward = move |p: Vec2| {
+            let rel = p - s0;
+            let q = warp::point(&mesh, rel.dot(across) / aa, rel.dot(down) / dd);
+            q.is_finite().then_some(q)
+        };
+        let back = move |p: Vec2| warp::locate(&mesh, p).map(|(u, v)| s0 + across * u + down * v);
+        return Some((Box::new(forward), Box::new(back)));
+    }
+    let to = Homography::quad_to_quad(t.source(), t.content())?;
+    let from = to.inverse()?;
+    Some((Box::new(move |p| to.apply(p)), Box::new(move |p| from.apply(p))))
+}
+
 impl State {
     /// Ends an open transform: `commit` keeps it as one undo step, otherwise the layer is put back.
     /// A plugin's layer's items are moved as items, by where the box's corners went, and the layer
@@ -331,15 +373,25 @@ impl State {
             }
             // its pixels back as they were: as its items were laid, if they were then
             self.flush();
+            // the selection as it is again, where the transform took the items' own pixels
+            self.show_selection();
             if laid {
                 self.trust_laid(layer);
             }
             if let Some(moved) = moved {
                 let name = match self.transform_mode {
                     procraft_engine::transform::TransformMode::Uniform => "uniform transform",
+                    procraft_engine::transform::TransformMode::Distort if !kept_flat(&t, moved) => "distort transform",
+                    procraft_engine::transform::TransformMode::Warp if t.warp().is_some() => "warp transform",
                     _ => "non-uniform transform",
                 };
-                self.move_taken_items(layer, Some(&ids), moved, name);
+                if kept_flat(&t, moved) {
+                    self.move_taken_items(layer, Some(&ids), moved, name);
+                } else if let Some((forward, back)) = bend_of(&t) {
+                    // distorted or warped, as no one transform holds: each point carried as the
+                    // preview carried the pixels under it (once only its corners went: #451)
+                    self.bend_taken_items(layer, &ids, &*forward, &*back, name);
+                }
             }
             return;
         }
@@ -495,12 +547,27 @@ impl CanvasSession {
         // a plugin's layer alone moves its items as items: those the selection takes
         st.transform_items = None;
         let shown = st.doc.layer(current).is_some_and(|l| l.visible) && !st.doc.is_locked(current);
+        // what the transform takes of the layers: as selected, or on a plugin's layer the pixels of
+        // the items the selection takes, whole (those it moves when it ends), and nothing besides:
+        // the box goes round them and they move as the box does, so what moves while it is open is
+        // what moves once it ends (#451)
+        let mut taken_pixels = None;
         if chosen.len() <= 1 && st.plugin_layer_kind(current).is_some() && shown {
-            let ids: Vec<u32> = st.taken_items(current).unwrap_or_default().iter().filter_map(|i| i.id).collect();
+            let taken = st.taken_items(current).unwrap_or_default();
+            let ids: Vec<u32> = taken.iter().filter_map(|i| i.id).collect();
             if ids.is_empty() {
                 return None;
             }
             st.transform_items = Some((current, ids, false));
+            // (with nothing selected every item is taken: the whole layer moves, as it is)
+            if st.selection.is_some() {
+                let (width, height) = (st.doc.width(), st.doc.height());
+                let Some(pixels) = crate::plugin_layers::items_mask(&taken, width, height, TAKEN_EDGE) else {
+                    st.transform_items = None;
+                    return None;
+                };
+                taken_pixels = Some(pixels);
+            }
         }
         let targets = st.edited_layers_but(|id| st.transform_items.as_ref().is_some_and(|(items, ..)| *items == id));
         if targets.is_empty() {
@@ -516,11 +583,20 @@ impl CanvasSession {
         }
         let (width, height) = (st.doc.width(), st.doc.height());
         let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return None };
-        let area = transform_area(canvas, gpu, &targets, st.selection.as_ref(), (width, height));
-        if area.is_empty() {
-            return None;
+        // (the canvas's selection is what the transform cuts out: the items' pixels until it ends)
+        let takes = taken_pixels.as_ref().or(st.selection.as_ref());
+        if let Some(pixels) = &taken_pixels {
+            canvas.set_selection(gpu, Some(&pixels.data));
         }
-        let ([x, y, w, h], hull) = targets_shape(canvas, gpu, &targets, area, st.selection.as_ref())?;
+        let shape = Some(transform_area(canvas, gpu, &targets, takes, (width, height)))
+            .filter(|area| !area.is_empty())
+            .and_then(|area| Some((area, targets_shape(canvas, gpu, &targets, area, takes)?)));
+        let Some((area, ([x, y, w, h], hull))) = shape else {
+            if taken_pixels.is_some() {
+                canvas.set_selection(gpu, st.selection.as_ref().filter(|m| !m.is_empty()).map(|m| m.data.as_slice()));
+            }
+            return None;
+        };
         let corner = Vec2::new(area.x0 as f32, area.y0 as f32);
         let (x, y, hull) = (x + corner.x, y + corner.y, hull.into_iter().map(|p| p + corner).collect());
         // the other layers shown are snapped onto by their bounds: found now with snapping on,

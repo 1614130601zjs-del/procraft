@@ -861,6 +861,63 @@ impl Clip {
         mask
     }
 
+    /// It carried through a distortion or a warp: `carry` takes a point of it to where it goes,
+    /// `from` takes such a point back. Resampled (nearest) over the box its own box goes to, where
+    /// each pixel came from found every few pixels and between them in proportion (the bends are
+    /// smooth, and finding where a warp's point came from takes a while). None if it goes nowhere.
+    fn bent(&self, carry: &dyn Fn(Vec2) -> Vec2, from: &dyn Fn(Vec2) -> Option<Vec2>) -> Option<Clip> {
+        /// Points along and across its box, each way, whose carried places bound the new box.
+        const ACROSS: u32 = 16;
+        /// How far apart (pixels) the points are where `from` is asked.
+        const STEP: usize = 4;
+        let (x0, y0, w, h) = (self.x as f32, self.y as f32, self.width as f32, self.height as f32);
+        let mut reach: Option<[f32; 4]> = None;
+        for a in 0..=ACROSS {
+            for b in 0..=ACROSS {
+                let (u, v) = (a as f32 / ACROSS as f32, b as f32 / ACROSS as f32);
+                let p = carry(Vec2::new(x0 + w * u, y0 + h * v));
+                if !p.is_finite() {
+                    continue;
+                }
+                let [l, t, r, bottom] = reach.unwrap_or([p.x, p.y, p.x, p.y]);
+                reach = Some([l.min(p.x), t.min(p.y), r.max(p.x), bottom.max(p.y)]);
+            }
+        }
+        let [l, t, r, b] = reach?;
+        // (a pixel or two more round it: a bend's edge bulges between the points)
+        let (nx, ny) = ((l - 2.0).floor().max(0.0), (t - 2.0).floor().max(0.0));
+        let (right, bottom) = ((r + 2.0).ceil(), (b + 2.0).ceil());
+        if !(right > nx && bottom > ny) || right > u32::MAX as f32 || bottom > u32::MAX as f32 {
+            return None;
+        }
+        let (nw, nh) = ((right - nx) as usize, (bottom - ny) as usize);
+        let area = nw.checked_mul(nh).filter(|a| *a > 0 && *a <= MOST_CLIP)?;
+        // where the points of a coarse grid over it came from
+        let (gw, gh) = (nw / STEP + 2, nh / STEP + 2);
+        let grid: Vec<Option<Vec2>> = (0..gw * gh)
+            .map(|k| from(Vec2::new(nx + ((k % gw) * STEP) as f32 + 0.5, ny + ((k / gw) * STEP) as f32 + 0.5)))
+            .collect();
+        let at = |gx: usize, gy: usize| grid.get(gy * gw + gx).copied().flatten();
+        let mut coverage = vec![0_u8; area];
+        for (row, line) in coverage.chunks_exact_mut(nw).enumerate() {
+            let (gy, fy) = (row / STEP, (row % STEP) as f32 / STEP as f32);
+            for (col, v) in line.iter_mut().enumerate() {
+                let (gx, fx) = (col / STEP, (col % STEP) as f32 / STEP as f32);
+                let (Some(a), Some(b), Some(c), Some(d)) =
+                    (at(gx, gy), at(gx + 1, gy), at(gx, gy + 1), at(gx + 1, gy + 1))
+                else {
+                    continue;
+                };
+                let p = a.lerp(b, fx).lerp(c.lerp(d, fx), fy);
+                let (cx, cy) = ((p.x - x0).floor(), (p.y - y0).floor());
+                if cx >= 0.0 && cy >= 0.0 && cx < w && cy < h {
+                    *v = self.coverage.get(cy as usize * self.width as usize + cx as usize).copied().unwrap_or(0);
+                }
+            }
+        }
+        Some(Clip { x: nx as u32, y: ny as u32, width: nw as u32, height: nh as u32, coverage })
+    }
+
     /// It as a selection of a `width` × `height` canvas, moved by `transform` (where its stroke is
     /// laid now).
     fn mask(&self, width: u32, height: u32, transform: Option<Affine>) -> Mask {
@@ -2044,7 +2101,7 @@ impl State {
         match hit.and_then(|id| self.layer_items(layer)?.into_iter().find(|i| i.id == Some(id))) {
             Some(item) => {
                 let (width, height) = (self.doc.width(), self.doc.height());
-                match item_mask(&item, width, height) {
+                match items_mask(std::slice::from_ref(&item), width, height, 0.0) {
                     Some(mask) => self.join(mask, how, true),
                     None => return false,
                 }
@@ -2130,6 +2187,74 @@ impl State {
         let changes: Vec<Change> = items.iter().filter_map(|item| moved_change(item, t)).collect();
         self.change_items(layer, &changes, name)
     }
+
+    /// Carries the items `ids` of `layer` through a distortion or a warp, which no one transform
+    /// of theirs can hold: each point of theirs goes where `forward` takes the canvas point it is
+    /// laid at, and the selection each was drawn within with it (`back` takes a canvas point back to
+    /// where it came from). The layer is laid again, as one step called `name`: false if none
+    /// moved, or it couldn't.
+    pub(crate) fn bend_taken_items(
+        &mut self,
+        layer: LayerId,
+        ids: &[u32],
+        forward: &dyn Fn(Vec2) -> Option<Vec2>,
+        back: &dyn Fn(Vec2) -> Option<Vec2>,
+        name: &str,
+    ) -> bool {
+        let Some(items) = self.layer_items(layer) else { return false };
+        let changes: Vec<Change> = items
+            .iter()
+            .filter(|i| i.id.is_some_and(|id| ids.contains(&id)))
+            .filter_map(|item| bent_change(item, forward, back))
+            .collect();
+        self.change_items(layer, &changes, name)
+    }
+}
+
+/// The change that carries `item` through `forward` (see [`State::bend_taken_items`]): its points
+/// moved where they are recorded (its own transform, which still lays them, kept), and the
+/// selection it was drawn within resampled to go with them; none if its transform can't be undone.
+fn bent_change(
+    item: &Item,
+    forward: &dyn Fn(Vec2) -> Option<Vec2>,
+    back: &dyn Fn(Vec2) -> Option<Vec2>,
+) -> Option<Change> {
+    let id = item.id?;
+    let t = item.transform.unwrap_or(Affine::IDENTITY);
+    let undo = t.inverse()?;
+    // a recorded point to where it goes, recorded: laid by its transform, carried, taken back
+    let carry = |p: Vec2| forward(t.apply(p)).map(|q| undo.apply(q)).filter(|q| q.is_finite()).unwrap_or(p);
+    let mut fields = Record::default();
+    if !item.samples.is_empty() {
+        let mut samples = Vec::with_capacity(item.samples.len() * 32);
+        for s in &item.samples {
+            let p = carry(s.pos);
+            for v in [p.x, p.y, s.pressure, s.tilt, s.azimuth, s.roll] {
+                samples.extend_from_slice(&v.to_le_bytes());
+            }
+            samples.extend_from_slice(&s.time_ms.to_le_bytes());
+        }
+        fields.field(field::SAMPLES, &samples);
+    }
+    if let Some(region) = &item.region {
+        let outlines = region.outlines.iter().map(|o| o.iter().map(|p| carry(*p)).collect()).collect();
+        fields.field(field::OUTLINE, &Region { outlines }.bytes());
+    }
+    if let Some(shape) = &item.shape {
+        let mut bytes = vec![shape.0];
+        for p in shape.1.iter().map(|p| carry(*p)) {
+            bytes.extend_from_slice(&p.x.to_le_bytes());
+            bytes.extend_from_slice(&p.y.to_le_bytes());
+        }
+        fields.field(field::SHAPE, &bytes);
+    }
+    if let Some(clip) = &item.clip {
+        let from = |q: Vec2| back(t.apply(q)).map(|p| undo.apply(p));
+        if let Some(bent) = clip.bent(&carry, &from) {
+            fields.field(field::CLIP, &bent.bytes());
+        }
+    }
+    Some(Change { id, delete: false, fields: fields.bytes() })
 }
 
 /// A layer whose data a step changed: the layer, its data before and its data after.
@@ -2144,72 +2269,86 @@ fn moved_change(item: &Item, t: Affine) -> Option<Change> {
     Some(Change { id, delete: false, fields: fields.bytes() })
 }
 
-/// A selection of the pixels `item` covers on a `width` × `height` canvas, near enough: its paths
-/// as wide as its brush, or its region; none if it covers none.
-fn item_mask(item: &Item, width: u32, height: u32) -> Option<Mask> {
-    let [l, t, r, b] = items_reach(std::slice::from_ref(item))?;
-    let rect = IRect::new(
-        (l - 1.0).floor() as i32,
-        (t - 1.0).floor() as i32,
-        (r + 1.0).ceil() as i32,
-        (b + 1.0).ceil() as i32,
-    )
-    .intersect(IRect::from_size(width, height));
+/// Where `item` is laid, as paths of canvas points (its transform applied): the stroke and each
+/// copy its symmetry makes, or the outlines of the region it fills; and whether it fills them.
+fn laid_paths(item: &Item) -> (Vec<Vec<Vec2>>, bool) {
+    let to = item.transform.unwrap_or(Affine::IDENTITY);
+    if let Some(region) = &item.region {
+        let outlines = region.outlines.iter().map(|o| o.iter().map(|p| to.apply(*p)).collect()).collect();
+        return (outlines, true);
+    }
+    let own: Vec<Vec2> = item.samples.iter().map(|s| s.pos).collect();
+    let mut paths = vec![own.clone()];
+    if let Some(symmetry) = item.symmetry {
+        let guide = symmetry.guide();
+        let copies: Vec<Vec<Vec2>> = own.iter().map(|p| guide.copies(*p).into_iter().map(|c| c.0).collect()).collect();
+        for k in 0..copies.first().map_or(0, Vec::len) {
+            paths.push(copies.iter().filter_map(|c| c.get(k).copied()).collect());
+        }
+    }
+    (paths.into_iter().map(|path| path.into_iter().map(|p| to.apply(p)).collect()).collect(), false)
+}
+
+/// A selection of the pixels `items` cover on a `width` × `height` canvas, near enough: their
+/// paths as wide as their brushes, or their regions, each `grow` canvas pixels wider all round
+/// (taking in the soft edges a brush leaves past its width); none if they cover none.
+pub(crate) fn items_mask(items: &[Item], width: u32, height: u32, grow: f32) -> Option<Mask> {
+    let grow = if grow.is_finite() { grow.max(0.0) } else { 0.0 };
+    let laid: Vec<(Vec<Vec<Vec2>>, bool, f32)> = items
+        .iter()
+        .map(|item| {
+            let (paths, filled) = laid_paths(item);
+            let scale = item.transform.unwrap_or(Affine::IDENTITY).scale_factor();
+            // a stroke as wide as its brush, a region's edge only as wide as it grows
+            let line = if filled { 2.0 * grow } else { (item.width * scale).max(1.0) + 2.0 * grow };
+            (paths, filled, line)
+        })
+        .collect();
+    // the box round every point, as far out as the widest line reaches, on the canvas
+    let mut reach: Option<[f32; 4]> = None;
+    for (paths, _, line) in &laid {
+        let half = line / 2.0 + 1.0;
+        for p in paths.iter().flatten().filter(|p| p.is_finite()) {
+            let [l, t, r, b] = reach.unwrap_or([p.x, p.y, p.x, p.y]);
+            reach = Some([l.min(p.x - half), t.min(p.y - half), r.max(p.x + half), b.max(p.y + half)]);
+        }
+    }
+    let [l, t, r, b] = reach?;
+    let rect = IRect::new(l.floor() as i32, t.floor() as i32, r.ceil() as i32, b.ceil() as i32)
+        .intersect(IRect::from_size(width, height));
     if rect.is_empty() {
         return None;
     }
-    let to = item.transform.unwrap_or(Affine::IDENTITY);
     let (ox, oy) = (rect.x0 as f32, rect.y0 as f32);
-    let mut path = tiny_skia::PathBuilder::new();
-    let filled = match &item.region {
-        Some(region) => {
-            for outline in &region.outlines {
-                for (i, p) in outline.iter().map(|p| to.apply(*p)).enumerate() {
-                    if i == 0 { path.move_to(p.x - ox, p.y - oy) } else { path.line_to(p.x - ox, p.y - oy) }
-                }
-                path.close();
-            }
-            true
-        }
-        None => {
-            // the stroke and each copy its symmetry makes
-            let own: Vec<Vec2> = item.samples.iter().map(|s| s.pos).collect();
-            let mut paths = vec![own.clone()];
-            if let Some(symmetry) = item.symmetry {
-                let guide = symmetry.guide();
-                let copies: Vec<Vec<Vec2>> =
-                    own.iter().map(|p| guide.copies(*p).into_iter().map(|c| c.0).collect()).collect();
-                for k in 0..copies.first().map_or(0, Vec::len) {
-                    paths.push(copies.iter().filter_map(|c| c.get(k).copied()).collect());
-                }
-            }
-            for copy in &paths {
-                for (i, p) in copy.iter().map(|p| to.apply(*p)).enumerate() {
-                    if i == 0 { path.move_to(p.x - ox, p.y - oy) } else { path.line_to(p.x - ox, p.y - oy) }
-                }
-                if let [only] = copy.as_slice() {
-                    let p = to.apply(*only);
-                    path.line_to(p.x - ox + 0.01, p.y - oy);
-                }
-            }
-            false
-        }
-    };
-    let path = path.finish()?;
     let mut pixmap = tiny_skia::Pixmap::new(rect.width(), rect.height())?;
     let mut paint = tiny_skia::Paint::default();
     paint.set_color_rgba8(255, 255, 255, 255);
     paint.anti_alias = true;
-    if filled {
-        pixmap.fill_path(&path, &paint, tiny_skia::FillRule::EvenOdd, tiny_skia::Transform::identity(), None);
-    } else {
-        let stroke = tiny_skia::Stroke {
-            width: (item.width * to.scale_factor()).max(1.0),
-            line_cap: tiny_skia::LineCap::Round,
-            line_join: tiny_skia::LineJoin::Round,
-            ..tiny_skia::Stroke::default()
-        };
-        pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+    for (paths, filled, line) in &laid {
+        let mut path = tiny_skia::PathBuilder::new();
+        for copy in paths {
+            for (i, p) in copy.iter().enumerate() {
+                if i == 0 { path.move_to(p.x - ox, p.y - oy) } else { path.line_to(p.x - ox, p.y - oy) }
+            }
+            if *filled {
+                path.close();
+            } else if let [only] = copy.as_slice() {
+                path.line_to(only.x - ox + 0.01, only.y - oy);
+            }
+        }
+        let Some(path) = path.finish() else { continue };
+        if *filled {
+            pixmap.fill_path(&path, &paint, tiny_skia::FillRule::EvenOdd, tiny_skia::Transform::identity(), None);
+        }
+        if !*filled || *line > 0.0 {
+            let stroke = tiny_skia::Stroke {
+                width: *line,
+                line_cap: tiny_skia::LineCap::Round,
+                line_join: tiny_skia::LineJoin::Round,
+                ..tiny_skia::Stroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
+        }
     }
     let mut mask = Mask::empty(width, height);
     for (row, line) in pixmap.data().as_chunks::<4>().0.chunks(rect.width() as usize).enumerate() {
@@ -2220,7 +2359,7 @@ fn item_mask(item: &Item, width: u32, height: u32) -> Option<Mask> {
             }
         }
     }
-    Some(mask)
+    (!mask.is_empty()).then_some(mask)
 }
 
 /// What a selection's items reach: left, top, right and bottom, canvas pixels, their brushes'
