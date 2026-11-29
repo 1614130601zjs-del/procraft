@@ -23527,6 +23527,146 @@ fn a_stroke_laid_a_frames_share_at_a_time_shows_each_piece_as_it_is_laid() {
     assert!(checked > 0, "no brush checked");
 }
 
+/// #465: the solid stock brushes lay solid. The Hard Airbrush, and Monoline, Hard Brush and Studio
+/// Pen beside it, drawn across a clear layer on a slant (so its edge crosses the pixels at every
+/// share of one) as the app's frames lay a stroke (two pen samples a frame, its pictures made
+/// aside), at sizes from 10 to 200 pixels across, at full and half opacity and with the pen
+/// pressing fully and half as hard:
+/// - inside the stroke, across the middle two fifths of its width, no pixel falls under nine
+///   tenths of the stroke's strongest (a hole);
+/// - at full opacity and pressure the stroke is full (250 of 255 at least);
+/// - its edge is crisp: from a tenth to nine tenths of the strongest within 4 pixels (1 to 3
+///   measured);
+/// - and anti-aliased, not stepped: in a fifth of the columns at least, the edge's pixel is
+///   partly covered, between a tenth and nine tenths of the strongest (81% to all of them
+///   measured).
+///
+/// The same strokes came out solid on v0.0.7 and v0.0.8 too (the hard tip drawn by the shader,
+/// then as a picture), on Vulkan, Direct3D 12 (WARP too) and OpenGL alike.
+#[test]
+fn the_solid_stock_brushes_lay_solid_with_smooth_edges() {
+    use procraft_gpu::wgpu;
+    let side = 1024u32;
+    let Some(s) = session(side, side) else { return };
+    crate::big_pictures::ASIDE.with(|a| a.set(true));
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let window = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("window"),
+        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = window.create_view(&Default::default());
+    let started = std::time::Instant::now();
+    // a frame that shows the canvas; whether another is wanted
+    let frame = || {
+        let mut st = s.shared.lock();
+        st.draw_frame(&view, format, (side, side), procraft_engine::profile::Profile::Srgb, started);
+        let more = st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames());
+        drop(st);
+        gpu.flush();
+        more
+    };
+    // the stroke: from (100, 400) to (924, 624), 240 samples 8 ms apart
+    let slope = 224.0 / 824.0;
+    let (mut checked, mut wrong) = (0, Vec::new());
+    for name in ["Hard Airbrush", "Monoline", "Hard Brush", "Studio Pen"] {
+        let Some((set, index)) = library_brush(&s, |b| b.name == name) else { panic!("{name} isn't in the library") };
+        assert!(s.select_brush(set, index));
+        let brush = s.shared.lock().brush(ToolKind::Paint).clone();
+        let sizes: Vec<f32> = [0.15, 0.3, 0.45, 0.6, 0.8, 1.0]
+            .into_iter()
+            .filter(|&size| (10.0..=200.0).contains(&brush.diameter(size)))
+            .collect();
+        assert!(!sizes.is_empty(), "{name}: no size drawn");
+        for size in sizes {
+            for (opacity, pressure) in [(1.0, 1.0), (0.5, 1.0), (1.0, 0.5)] {
+                let layer = s.add_layer();
+                assert!(s.select_brush(set, index));
+                s.set_color(0.0, 0.0, 0.0);
+                s.set_brush_size(size);
+                s.set_brush_opacity(opacity);
+                let at = |i: usize| {
+                    let along = i as f32 * 824.0 / 240.0;
+                    PenSample { pressure, ..sample(100.0 + along, 400.0 + along * slope, i as f64 * 8.0) }
+                };
+                s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+                for i in (1..240).step_by(2) {
+                    s.stroke_add(vec![at(i), at(i + 1)]);
+                    frame();
+                }
+                s.stroke_end(vec![at(241)]);
+                for _ in 0..600 {
+                    if !frame() {
+                        break;
+                    }
+                }
+                let rgba = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(layer)).unwrap();
+                let alpha = |x: u32, y: u32| f32::from(rgba[((y * side + x) * 4 + 3) as usize]);
+                // columns away from the stroke's ends, each read 130 pixels either side of its line
+                let columns = 300..724u32;
+                let rows = |x: u32| {
+                    let y = 400.0 + (x as f32 - 100.0) * slope;
+                    (y as u32 - 130)..(y as u32 + 130)
+                };
+                let peak = columns.clone().flat_map(|x| rows(x).map(move |y| (x, y))).map(|(x, y)| alpha(x, y));
+                let peak = peak.fold(0.0f32, f32::max);
+                let (mut holes, mut core, mut counted, mut partly, mut widest) = (0, 0, 0, 0, 0);
+                for x in columns {
+                    let over: Vec<u32> = rows(x).filter(|&y| alpha(x, y) * 2.0 > peak).collect();
+                    let (Some(&first), Some(&last)) = (over.first(), over.last()) else { continue };
+                    counted += 1;
+                    let (mid, half) = ((first + last) as f32 / 2.0, (last - first + 1) as f32 / 2.0);
+                    for y in rows(x) {
+                        if (y as f32 - mid).abs() <= 0.4 * half {
+                            core += 1;
+                            holes += usize::from(alpha(x, y) < 0.9 * peak);
+                        }
+                    }
+                    // the top edge: the pixels from a tenth to nine tenths of the strongest
+                    let edge: Vec<u32> = rows(x)
+                        .take_while(|&y| y <= first)
+                        .filter(|&y| alpha(x, y) > 0.1 * peak && alpha(x, y) < 0.9 * peak)
+                        .collect();
+                    partly += usize::from(!edge.is_empty());
+                    widest = widest.max(edge.len());
+                }
+                let partly = partly as f32 / counted.max(1) as f32;
+                println!(
+                    "{name} at {size} ({:.0} px), opacity {opacity}, pressure {pressure}: strongest {peak}, {holes} of {core} inside under 0.9 of it, edge {widest} px at most, partly covered in {:.0}% of the columns",
+                    brush.diameter(size),
+                    partly * 100.0
+                );
+                let case = format!("{name} at {size}, opacity {opacity}, pressure {pressure}");
+                if counted <= 400 {
+                    wrong.push(format!("{case}: the stroke doesn't cross the middle ({counted} columns)"));
+                }
+                if holes > 0 {
+                    wrong.push(format!("{case}: {holes} holes inside the stroke"));
+                }
+                if opacity == 1.0 && pressure == 1.0 && peak < 250.0 {
+                    wrong.push(format!("{case}: not full ({peak})"));
+                }
+                if widest > 4 {
+                    wrong.push(format!("{case}: an edge {widest} px wide"));
+                }
+                if partly < 0.2 {
+                    wrong.push(format!("{case}: a stepped edge ({partly})"));
+                }
+                assert!(s.delete_layer(layer));
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 12, "only {checked} strokes checked");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// On a GPU taken to be slow, a fast stroke of a big dual brush stays under the pen: each frame
 /// lays what came since the last (see `PACED_MOST_MS`), so nothing waits for a later frame, and no
 /// frame lays more than the GPU gets through in 150 ms at that rate. The GPU here is taken to lay
