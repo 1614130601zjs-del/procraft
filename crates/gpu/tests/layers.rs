@@ -917,6 +917,81 @@ fn a_layer_s_settings_dragged_composite_around_caches_kept_for_the_drag() {
     }
 }
 
+/// Discord (an imported PSD lagging): an artwork of more layers than fit on the GPU, the layer
+/// drawn on in a group, with nothing above it but plain layers (the group's own layers just fit)
+/// and with blended layers above it too (more worked on than fit). Each frame of a stroke redraws
+/// only where the stroke goes, around the caches as they are: no remake begins and the picture is
+/// the full composite's. Before, a remake of nothing began at each render (the group counted as a
+/// layer to bring back, and so did what was worked on past the budget) and every frame of the
+/// stroke composited the whole canvas again: a 3475 x 3072 artwork of 41 layers drew at about 7
+/// frames a second on its tablet.
+#[test]
+fn a_stroke_over_more_layers_than_fit_redraws_only_where_it_goes() {
+    let Some((gpu, _, _)) = setup() else { return };
+    for blended_above in [false, true] {
+        let what = if blended_above { "blended layers above" } else { "plain layers above" };
+        let docs = [Document::new(W, W), Document::new(W, W)];
+        let canvases = [Canvas::new(&gpu, &docs[0]).unwrap(), Canvas::new(&gpu, &docs[1]).unwrap()];
+        let mut t = Twins { docs, canvases };
+        // room for three layers' textures only: the rest are parked
+        t.canvases[0].set_resident_budget(3 * u64::from(W * W * 4));
+        t.each(|doc, canvas| {
+            let base = doc.current();
+            fill(canvas, doc, base, [180, 180, 180]);
+            for i in 0..4u8 {
+                let id = doc.add_layer();
+                let at = Vec2::new(f32::from(i) * 4.0 + 2.0, 3.0);
+                paint(canvas, doc, id, [i * 50, 200 - i * 40, 90], at, 3.0, StrokeTool::Paint);
+            }
+            // a group of three, its top one multiplied
+            let a = doc.add_layer();
+            paint(canvas, doc, a, [200, 60, 60], Vec2::new(5.0, 9.0), 3.0, StrokeTool::Paint);
+            let b = doc.add_layer();
+            paint(canvas, doc, b, [60, 200, 60], Vec2::new(9.0, 9.0), 3.0, StrokeTool::Paint);
+            let c = doc.add_layer();
+            doc.set_blend(c, BlendMode::Multiply);
+            paint(canvas, doc, c, [60, 60, 200], Vec2::new(12.0, 10.0), 3.0, StrokeTool::Paint);
+            doc.set_current(a);
+            doc.toggle_pick(b);
+            doc.toggle_pick(c);
+            let group = doc.group_chosen().unwrap();
+            doc.set_current(group);
+            for i in 0..2u8 {
+                let id = doc.add_layer();
+                if blended_above {
+                    doc.set_blend(id, BlendMode::Multiply);
+                }
+                let at = Vec2::new(f32::from(i) * 6.0 + 4.0, 13.0);
+                paint(canvas, doc, id, [230, 200 - i * 60, 40], at, 2.5, StrokeTool::Paint);
+            }
+            doc.set_current(b);
+            canvas.invalidate();
+        });
+        t.same(&gpu, 2, &format!("{what}: made"));
+        t.same(&gpu, 2, &format!("{what}: made, parked"));
+        assert!(t.canvases[0].composites_cached(), "{what}: made around caches");
+        let b = t.docs[0].current();
+        t.each(|_, canvas| canvas.begin_stroke(b, StrokeStyle::new(StrokeTool::Paint, [0.9, 0.1, 0.6], 1.0)));
+        for k in 0..6u8 {
+            let at = Vec2::new(4.0 + f32::from(k), 8.0 + f32::from(k % 2));
+            t.each(|_, canvas| canvas.add_stamps(&[Stamp::round(at, 1.0, 1.0)]));
+            let (doc, canvas) = (&mut t.docs[0], &mut t.canvases[0]);
+            let composites = canvas.composites();
+            canvas.render(&gpu, doc, None);
+            assert_eq!(gpu.errors(), 0, "GPU validation errors");
+            assert!(!canvas.busy(), "{what}, frame {k}: a remake began");
+            assert!(canvas.composites_cached(), "{what}, frame {k}: the caches let go");
+            assert_eq!(canvas.composites(), composites + 1, "{what}, frame {k}: the stroke not shown");
+            let drawn = canvas.last_composited();
+            let area = drawn.width() * drawn.height();
+            assert!(area <= W * W / 4, "{what}, frame {k}: {drawn:?} redrawn ({area} of {} pixels)", W * W);
+        }
+        t.each(|_, canvas| canvas.end_stroke());
+        t.same(&gpu, 2, &format!("{what}: drawn"));
+        assert!(t.canvases[0].composites_cached(), "{what}: made around caches still");
+    }
+}
+
 #[test]
 fn parked_layers_come_back_as_they_were() {
     let Some((gpu, _, _)) = setup() else { return };
