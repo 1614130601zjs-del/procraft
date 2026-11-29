@@ -3658,6 +3658,104 @@ fn an_old_gpu_paints_smudges_and_liquifies_as_others_do() {
     );
 }
 
+/// #444: on a GPU held to a PowerVR Rogue GE8320's limits (as a Galaxy A04e's log gave them:
+/// textures of 8192 pixels, buffers of 2047 MB, storage bindings of 128 MB, 8 storage buffers a
+/// stage, workgroups of 512 with 16 KB shared), its texture copies drawn as on its OpenGL ES and its
+/// 32-bit float textures reading back as nothing as they did there (see the GPU crate's
+/// `float_reads.rs`), Liquify opens on a painted layer, and a finger's stroke in each of its ways
+/// (crystals' pieces thrown off as it lifts) changes the picture, as on a full GPU (within a few
+/// steps of 8 bits where an edge is pushed); kept, it stays so. No GPU error anywhere.
+#[test]
+fn liquify_moves_paint_on_a_powervr_s_limits_where_full_floats_read_as_nothing() {
+    use crate::adjust::{LiquifyBrush, LiquifyKind};
+    let limits = procraft_gpu::wgpu::Limits {
+        max_texture_dimension_1d: 8192,
+        max_texture_dimension_2d: 8192,
+        max_buffer_size: 2047 << 20,
+        max_storage_buffer_binding_size: 128 << 20,
+        max_storage_buffers_per_shader_stage: 8,
+        max_compute_invocations_per_workgroup: 512,
+        max_compute_workgroup_storage_size: 16 << 10,
+        ..procraft_gpu::wgpu::Limits::downlevel_defaults()
+    };
+    let (Ok(full), Ok(weak)) = (Gpu::headless(), Gpu::headless_limited(limits)) else {
+        return eprintln!("skipped: no GPU");
+    };
+    let (full_floats, half_floats) =
+        (procraft_gpu::wgpu::TextureFormat::Rg32Float, procraft_gpu::wgpu::TextureFormat::Rg16Float);
+    if !full.liquifies_in_floats() {
+        return eprintln!("skipped: no GPU liquifying in floats to hold it to");
+    }
+    weak.settle_float_reads(full_floats, false);
+    weak.settle_float_reads(half_floats, false);
+    weak.draw_copies(true);
+    let kinds = [
+        LiquifyKind::Push,
+        LiquifyKind::TwirlRight,
+        LiquifyKind::TwirlLeft,
+        LiquifyKind::Pinch,
+        LiquifyKind::Expand,
+        LiquifyKind::Crystals,
+        LiquifyKind::Edge,
+        LiquifyKind::Reconstruct,
+    ];
+    let pictures = [full, weak].map(|gpu| {
+        let s = session_on(gpu, 120, 120);
+        assert!(s.info().error.is_none());
+        s.set_color(0.1, 0.2, 0.9);
+        s.set_brush_size(0.3);
+        for y in [30.0, 60.0, 90.0] {
+            s.stroke_begin(PointerKind::Finger, vec![sample(15.0, y, 0.0)]);
+            s.stroke_add((1..20).map(|i| sample(15.0 + i as f32 * 5.0, y, i as f64 * 8.0)).collect());
+            s.stroke_end(vec![]);
+        }
+        let mut shown = vec![picture(&s)];
+        assert!(s.liquify_begin(), "Liquify opens");
+        for (k, kind) in kinds.into_iter().enumerate() {
+            // (crystals' pieces are a sixteenth of the brush at most: a big one throws some that move
+            // whole pixels)
+            let crystals = kind == LiquifyKind::Crystals;
+            let (size, distortion) = if crystals { (0.45, 1.0) } else { (0.15, 0.5) };
+            let brush = LiquifyBrush { kind, size, pressure: 1.0, distortion };
+            let y = 25.0 + 10.0 * k as f32;
+            s.liquify_stroke((0..=20).flat_map(|i| [30.0 + i as f32 * 2.0, y, 1.0, 8.0]).collect(), true, false, brush);
+            // lifted, what it threw off (crystals' pieces) goes on by the touch timer until it stops
+            let mut going = s.liquify_lift(0.0, brush);
+            for _ in 0..60 {
+                if !going {
+                    break;
+                }
+                going = s.liquify_tick(1.0 / 60.0, brush);
+            }
+            shown.push(picture(&s));
+        }
+        s.adjust_end(true);
+        assert_eq!(s.take_failure(), None);
+        shown.push(picture(&s));
+        shown
+    });
+    let [on_full, on_weak] = pictures;
+    let names = ["push", "twirl right", "twirl left", "pinch", "expand", "crystals", "edge", "reconstruct", "kept"];
+    for (k, name) in names.into_iter().enumerate() {
+        let (shown, full_shown) = (&on_weak[k + 1], &on_full[k + 1]);
+        let (moved_most, moved) = differ(&on_weak[k], shown);
+        let (most, n) = differ(full_shown, shown);
+        let mean =
+            full_shown.iter().zip(shown).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / shown.len() as f64;
+        eprintln!(
+            "{name}: {moved} channels changed (by {moved_most} at most); against a full GPU {most} at most, {n} \
+             differ, {mean:.3} on average"
+        );
+        if k < kinds.len() {
+            assert!(moved > 0, "{name} moved nothing");
+        }
+        // (the many small pushes crystals' pieces make add up the half floats' rounding of the sums
+        // a little apart, here and there a pushed edge a fraction of a pixel; a step that moved
+        // nothing would be its whole change apart)
+        assert!(most <= 16 && mean < 0.1, "{name}: {most} {n} {mean}");
+    }
+}
+
 #[test]
 fn prediction_is_drawn_but_never_kept() {
     let Some(s) = session(100, 100) else { return };

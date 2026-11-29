@@ -3361,8 +3361,8 @@ pub(crate) struct Abilities {
     /// What strokes build up in: half floats, or where the GPU can't draw into them 8 bits a
     /// channel (faint stamps building up band, and the faintest lay nothing).
     pub(crate) stroke_format: wgpu::TextureFormat,
-    /// The format liquify's field takes here, where liquify can run (it adds its stamps up in half
-    /// floats, and the field's offsets are floats).
+    /// The format liquify's field takes here, where liquify can run in floats (it adds its stamps
+    /// up in half floats, and the field's offsets are floats); else it runs in integers.
     pub(crate) liquify_format: Option<wgpu::TextureFormat>,
     /// Whether the compute passes run (see [`Gpu::computes`]): without them nothing smudges, wet
     /// paint and paint laid in place are laid dry, and no stroke is laid by its rule.
@@ -3376,7 +3376,7 @@ impl Abilities {
         let floats = gpu.draws_half_floats();
         Abilities {
             stroke_format: if floats { STROKE_FORMAT } else { LAYER_FORMAT },
-            liquify_format: floats.then(|| liquify_format(&gpu.adapter)),
+            liquify_format: if floats { liquify_format(gpu) } else { None },
             computes: gpu.computes(),
             miscompiled_carry: gpu.carry_fault() == CarryFault::Miscompiled,
         }
@@ -3476,8 +3476,11 @@ pub(crate) struct Pipelines {
     filters: HashMap<&'static str, wgpu::RenderPipeline>,
     /// What every adjustment's passes are laid out by, a plugin's filter too.
     filter_layout: wgpu::PipelineLayout,
-    /// Liquify's, where the GPU draws into floats.
+    /// Liquify's, where the GPU draws into floats and reads them back as drawn (see
+    /// `float_reads.rs`); else its passes in integers (see `fragments.rs`); neither where those
+    /// couldn't be made either.
     liquify: Option<LiquifyPipelines>,
+    liquify_bits: Option<fragments::LiquifyBits>,
     selection_module: wgpu::ShaderModule,
     display_module: wgpu::ShaderModule,
     display_pipeline_layout: wgpu::PipelineLayout,
@@ -10854,7 +10857,7 @@ impl Canvas {
             _ => None,
         };
         // liquify in integers shows the layer through its field's bits
-        let bits = self.pipelines.fragments.as_ref().and_then(|f| f.liquify.as_ref()).map(|l| &l.shown);
+        let bits = self.pipelines.liquify_bits.as_ref().map(|l| &l.shown);
         let pipeline = match (filter, bits) {
             (Filter::Liquify { .. }, Some(shown)) if self.liquifies_in_integers() => Some(shown),
             _ => self.pipelines.filters.get(pass),
@@ -14538,33 +14541,37 @@ impl Pipelines {
                 (fs, pipeline)
             })
             .collect();
-        let liquify = abilities.liquify_format.map(|format| {
-            let liquify_module = module("liquify", include_str!("shaders/liquify.wgsl"));
-            let stamp = blended_pipeline(
-                device,
-                kept,
-                &layout("liquify stamps", &[Some(&uniform_layout)]),
-                &liquify_module,
-                "liquify stamps",
-                ("vs_stamp", "fs_stamp"),
-                LIQUIFY_SUMS_FORMAT,
-                Some(ADD),
-            );
-            let liquify_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("liquify step"),
-                entries: &[tex_entry(0), tex_entry(1), tex_entry(2)],
-            });
-            let step = blended_pipeline(
-                device,
-                kept,
-                &layout("liquify step", &[Some(&uniform_layout), Some(&liquify_layout)]),
-                &liquify_module,
-                "liquify step",
-                ("vs_step", "fs_step"),
-                format,
-                None,
-            );
-            LiquifyPipelines { stamp, step, format, layout: liquify_layout }
+        // liquify's passes in floats, where it runs in them (else, or where they can't be made, in
+        // integers: below)
+        let liquify = abilities.liquify_format.and_then(|format| {
+            liquify_passes(device, "in floats", || {
+                let liquify_module = module("liquify", include_str!("shaders/liquify.wgsl"));
+                let stamp = blended_pipeline(
+                    device,
+                    kept,
+                    &layout("liquify stamps", &[Some(&uniform_layout)]),
+                    &liquify_module,
+                    "liquify stamps",
+                    ("vs_stamp", "fs_stamp"),
+                    LIQUIFY_SUMS_FORMAT,
+                    Some(ADD),
+                );
+                let liquify_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("liquify step"),
+                    entries: &[tex_entry(0), tex_entry(1), tex_entry(2)],
+                });
+                let step = blended_pipeline(
+                    device,
+                    kept,
+                    &layout("liquify step", &[Some(&uniform_layout), Some(&liquify_layout)]),
+                    &liquify_module,
+                    "liquify step",
+                    ("vs_step", "fs_step"),
+                    format,
+                    None,
+                );
+                LiquifyPipelines { stamp, step, format, layout: liquify_layout }
+            })
         });
         let surround_pipeline_layout = layout("surround", &[Some(&uniform_layout)]);
         // the compute passes, where the GPU runs them (none where it has no storage buffers, or
@@ -14774,10 +14781,26 @@ impl Pipelines {
         };
 
         // in place of the compute passes or half floats where the GPU lacks either
-        let fragments = (compute.is_none() || liquify.is_none()).then(|| {
-            let liquify_with = liquify.is_none().then_some((&uniform_layout, &transform_layout, &filter_module));
-            fragments::FragmentPipelines::new(device, kept, &brush_layout, abilities.stroke_format, liquify_with)
-        });
+        let half_floats = abilities.stroke_format != LAYER_FORMAT;
+        let fragments = (compute.is_none() || !half_floats)
+            .then(|| fragments::FragmentPipelines::new(device, kept, &brush_layout, abilities.stroke_format));
+        // and liquify's passes in integers, where it doesn't run in floats: the GPU can't draw into
+        // them, reads them back wrong (see `float_reads.rs`), or couldn't make those passes
+        let liquify_bits = if liquify.is_none() {
+            liquify_passes(device, "in integers", || {
+                fragments::LiquifyBits::new(device, kept, &uniform_layout, &transform_layout, &filter_module)
+            })
+        } else {
+            None
+        };
+        // (in the log, for a report that Liquify moves nothing)
+        match (&liquify, &liquify_bits) {
+            (Some(passes), _) => log::info!("Liquify keeps its field in {:?}", passes.format),
+            (None, Some(_)) => log::info!("Liquify keeps its field in integers"),
+            (None, None) => {
+                log::warn!("Liquify can't run on this GPU: neither its passes in floats nor in integers could be made");
+            }
+        }
         let overlay_module = module("overlay", include_str!("shaders/overlay.wgsl"));
         let stamp_pipeline = |label, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -14887,6 +14910,7 @@ impl Pipelines {
             filters,
             filter_layout: filter_pipeline_layout,
             liquify,
+            liquify_bits,
             mesh: device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("warp"),
                 layout: Some(&transform_pipeline_layout),
@@ -14999,6 +15023,33 @@ fn liquify_reach(stamps: &[LiquifyStamp], (width, height): (u32, u32), [across, 
     [low(left * across, width), low(top * down, height), high(right * across, width), high(bottom * down, height)]
 }
 
+impl Gpu {
+    /// Whether Liquify keeps its field in floats on this device's canvases (else in integers: see
+    /// `liquify_format`). For tests.
+    #[doc(hidden)]
+    pub fn liquifies_in_floats(&self) -> bool {
+        self.draws_half_floats() && liquify_format(self).is_some()
+    }
+}
+
+/// What `make` makes, in error scopes of its own: none where the device found it wrong or its
+/// driver couldn't make it (a shader its compiler fails on), told in the log as Liquify's passes
+/// `what`, rather than a GPU error that would send the app to another backend.
+fn liquify_passes<T>(device: &wgpu::Device, what: &str, make: impl FnOnce() -> T) -> Option<T> {
+    let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let made = make();
+    let internal = pollster::block_on(internal.pop());
+    let invalid = pollster::block_on(invalid.pop());
+    match internal.or(invalid) {
+        Some(e) => {
+            log::warn!("Liquify's passes {what} couldn't be made on this GPU ({e})");
+            None
+        }
+        None => Some(made),
+    }
+}
+
 /// The smallest a liquify stamp can be, canvas pixels.
 const LIQUIFY_LEAST_RADIUS: f32 = 0.25;
 
@@ -15006,12 +15057,15 @@ const LIQUIFY_LEAST_RADIUS: f32 = 0.25;
 const LIQUIFY_SUMS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// The liquify field: two floats of offset a pixel, as many bits as can be drawn into here. Each
-/// step redraws the field from itself, so half floats would drift.
-pub(crate) fn liquify_format(adapter: &wgpu::Adapter) -> wgpu::TextureFormat {
+/// step redraws the field from itself, so half floats would drift. None where what is drawn into
+/// that format reads back as nothing, or wrong (see `float_reads.rs`): the field is kept in
+/// integers.
+pub(crate) fn liquify_format(gpu: &Gpu) -> Option<wgpu::TextureFormat> {
     let wanted = wgpu::TextureFormat::Rg32Float;
     let needed = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
-    let can = adapter.get_texture_format_features(wanted).allowed_usages.contains(needed);
-    if can { wanted } else { wgpu::TextureFormat::Rg16Float }
+    let can = gpu.adapter.get_texture_format_features(wanted).allowed_usages.contains(needed);
+    let format = if can { wanted } else { wgpu::TextureFormat::Rg16Float };
+    gpu.reads_floats_back(format).then_some(format)
 }
 
 /// Added to what is there (liquify stamps into the field).
@@ -17995,6 +18049,112 @@ mod tests {
         plain.upload_layer(&old, doc.current(), &patches(150, 110)).unwrap();
         plain.render(&old, &mut doc, None);
         assert_ne!(plain.read_composite(&old).unwrap(), on_old);
+    }
+
+    /// What a PowerVR Rogue GE8320 gives wgpu on OpenGL ES, as a Galaxy A04e's log told it (#444):
+    /// textures of 8192 pixels, buffers of 2047 MB and storage bindings of 128 MB, 8 storage buffers a
+    /// stage, workgroups of 512 with 16 KB shared; the rest at wgpu's downlevel least.
+    fn ge8320_limits() -> wgpu::Limits {
+        wgpu::Limits {
+            max_texture_dimension_1d: 8192,
+            max_texture_dimension_2d: 8192,
+            max_buffer_size: 2047 << 20,
+            max_storage_buffer_binding_size: 128 << 20,
+            max_storage_buffers_per_shader_stage: 8,
+            max_compute_invocations_per_workgroup: 512,
+            max_compute_workgroup_storage_size: 16 << 10,
+            ..wgpu::Limits::downlevel_defaults()
+        }
+    }
+
+    /// #444: a GPU that draws into half floats and runs the compute passes but reads its 32-bit
+    /// float textures back as nothing (as a PowerVR Rogue GE8320's OpenGL ES did: `float_reads.rs`),
+    /// held to that GPU's limits, its texture copies drawn as there, keeps Liquify's field in
+    /// integers while its strokes keep the compute passes. Every way a stamp moves the layer (push,
+    /// both twirls, pinch, expand, a distorted pinch's lobe, edge, reconstruct), each a step of its
+    /// own, and the whole eased back, moves it at each step, and as on a full GPU: within a few steps
+    /// of 8 bits where an edge is pushed. On any backend (OpenGL with `WGPU_BACKEND=gl`).
+    #[test]
+    fn liquify_where_full_floats_read_as_nothing_moves_paint_as_on_a_full_gpu() {
+        let (Ok(full), Ok(weak)) = (Gpu::headless(), Gpu::headless_limited(ge8320_limits())) else { return };
+        if !(full.computes() && full.liquifies_in_floats()) {
+            return eprintln!("skipped: no full GPU to liquify on in floats");
+        }
+        weak.settle_float_reads(wgpu::TextureFormat::Rg32Float, false);
+        weak.settle_float_reads(wgpu::TextureFormat::Rg16Float, false);
+        weak.draw_copies(true);
+        assert!(weak.draws_half_floats() && weak.computes(), "as on the GE8320");
+        let ways = [
+            (LiquifyMode::Push, 6.0),
+            (LiquifyMode::TwirlRight, 0.25),
+            (LiquifyMode::TwirlLeft, 0.25),
+            (LiquifyMode::Pinch, 0.25),
+            (LiquifyMode::Expand, 0.25),
+            (LiquifyMode::Lobe { narrow: 0.5 }, 0.25),
+            (LiquifyMode::Edge, 6.0),
+            (LiquifyMode::Reconstruct, 0.25),
+        ];
+        let liquified = |gpu: &Gpu, in_integers: bool| {
+            let mut doc = procraft_engine::document::Document::new(150, 110);
+            let mut canvas = Canvas::new(gpu, &doc).unwrap();
+            assert_eq!(canvas.liquifies_in_integers(), in_integers);
+            // (only Liquify gives way: strokes keep the compute passes)
+            assert!(canvas.pipelines.compute.is_some() && canvas.pipelines.fragments.is_none());
+            let id = doc.current();
+            canvas.upload_layer(gpu, id, &patches(150, 110)).unwrap();
+            canvas.render(gpu, &mut doc, None);
+            let mut shown = vec![canvas.read_composite(gpu).unwrap()];
+            canvas.begin_transform(id);
+            canvas.begin_liquify();
+            for (k, (mode, amount)) in ways.into_iter().enumerate() {
+                // a short stroke across a patch's edge, a different one each time
+                let (x, y) = (25.0 + 14.0 * k as f32, 22.0 + 9.0 * (k % 4) as f32);
+                let stamps: Vec<LiquifyStamp> = (0..4)
+                    .map(|i| LiquifyStamp {
+                        centre: [x + 3.0 * i as f32, y + 1.0 * i as f32],
+                        way: [0.6, 0.8],
+                        radius: 24.0,
+                        amount,
+                        mode,
+                    })
+                    .collect();
+                canvas.liquify_stamps(&stamps);
+                canvas.set_filter(Filter::Liquify { amount: 1.0 });
+                canvas.render(gpu, &mut doc, None);
+                shown.push(canvas.read_composite(gpu).unwrap());
+            }
+            canvas.liquify_scale(0.7);
+            canvas.set_filter(Filter::Liquify { amount: 0.9 });
+            canvas.render(gpu, &mut doc, None);
+            shown.push(canvas.read_composite(gpu).unwrap());
+            assert_eq!(gpu.errors(), 0);
+            shown
+        };
+        let (on_full, on_weak) = (liquified(&full, false), liquified(&weak, true));
+        let names = ["push", "twirl right", "twirl left", "pinch", "expand", "lobe", "edge", "reconstruct", "eased"];
+        for (k, name) in names.into_iter().enumerate() {
+            let (before, after) = (&on_weak[k], &on_weak[k + 1]);
+            let (moved_most, moved) = differ(before, after);
+            let (most, n) = differ(&on_full[k + 1], after);
+            let mean = on_full[k + 1].iter().zip(after).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>()
+                / after.len() as f64;
+            eprintln!(
+                "{name}: moved {moved} channels (by {moved_most} at most); against a full GPU {most} at most, {n} \
+                 differ, {mean:.3} on average"
+            );
+            assert!(moved > 0, "{name} moved nothing");
+            // (where an edge is pushed, the half floats' rounding of the sums shifts it a fraction
+            // of a pixel; more where the full GPU's field is itself in half floats, as on Mesa's
+            // OpenGL ES; a step that moved nothing would be its whole change apart)
+            assert!(most <= 16 && mean < 0.1, "{name}: {most} {n} {mean}");
+        }
+        eprintln!(
+            "{} copies drawn, {} not ({:?})",
+            weak.copies_drawn_count(),
+            weak.copies_not_drawn_count(),
+            weak.adapter.get_info().backend
+        );
+        assert_eq!(weak.copies_not_drawn_count(), 0);
     }
 
     /// A layer of colour patches, `width` by `height`, to smudge and paint over.

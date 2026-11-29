@@ -8,6 +8,7 @@ mod canvas;
 mod choice;
 #[cfg(windows)]
 mod compiler;
+mod float_reads;
 // (naga's GLSL writer comes with the OpenGL backend, which Apple's systems go without)
 #[cfg(all(test, not(target_vendor = "apple")))]
 mod gles_shaders;
@@ -383,6 +384,9 @@ pub struct Gpu {
     /// Whether a dual brush's parts laid by their rule are carried from lot to lot here: checked
     /// before the first stroke that would carry one (see `canvas/carry_check.rs`).
     carry: Arc<canvas::CarryCheck>,
+    /// Whether what is drawn into its float textures reads back as drawn, by format: checked before
+    /// the canvases' pipelines are made, on OpenGL (ES) (see `float_reads.rs`).
+    float_reads: Arc<float_reads::FloatReads>,
     /// Whether it refuses the canvases made on it, as a test asks (see [`Gpu::refuse_canvases`]).
     refuses: Arc<AtomicBool>,
 }
@@ -753,6 +757,7 @@ impl Gpu {
             placed: Arc::default(),
             stale: Arc::new(stale::Stale::new(stale, drawn)),
             carry: Arc::default(),
+            float_reads: Arc::default(),
             refuses: Arc::default(),
         };
         // what an old GPU can't do, and what the canvas does without it (in the shared log)

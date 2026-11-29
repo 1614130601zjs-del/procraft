@@ -10,7 +10,8 @@
 //! - Smudges, wet paint and paint laid in place: the compute passes' work done a fragment a cell,
 //!   plot texel or pixel ([`Canvas::lay_window_in_fragments`]), in a window of textures as the
 //!   compute passes' is of buffers, and what the brush carries in integer textures ([`Held`]).
-//! - Liquify: its stamps' sums and its field in integers ([`LiquifyBits`]).
+//! - Liquify: its stamps' sums and its field in integers ([`LiquifyBits`]); also where the GPU draws
+//!   into floats but reads them back wrong (see `float_reads.rs`).
 
 use procraft_engine::geom::IRect;
 
@@ -30,9 +31,10 @@ pub(super) const BUILT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Ui
 /// passes: see `smudge.rs`): past it, the work goes in windows of its own.
 pub(super) const WINDOW_MOST: u64 = 16 << 20;
 
-/// Liquify on a GPU that can't draw into floats (see `liquify.wgsl`): its stamps' sums, a lot of
-/// stamps at a time, and the field carried along by them, both kept in integers holding each
-/// float's bits; and the adjustment's last pass showing the layer through that field.
+/// Liquify on a GPU that can't draw into floats, or can't read back 32-bit floats (see
+/// `liquify.wgsl`): its stamps' sums, a lot of stamps at a time, and the field carried along by
+/// them, both kept in integers holding each float's bits; and the adjustment's last pass showing
+/// the layer through that field.
 pub(super) struct LiquifyBits {
     sums: wgpu::RenderPipeline,
     sums_layout: wgpu::BindGroupLayout,
@@ -68,8 +70,6 @@ pub(crate) struct FragmentPipelines {
     rule_layout: wgpu::BindGroupLayout,
     /// What strokes are in: 8 bits a channel (their half floats kept beside them), or half floats.
     stroke_format: wgpu::TextureFormat,
-    /// Liquify's, where the GPU can't draw into floats.
-    pub(super) liquify: Option<LiquifyBits>,
     pub(super) smudge_layout: wgpu::BindGroupLayout,
     pub(super) smudge_carry_layout: wgpu::BindGroupLayout,
     pub(super) carry: wgpu::RenderPipeline,
@@ -141,15 +141,12 @@ pub(super) const CARRY_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32
 pub(super) const AMOUNT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 impl FragmentPipelines {
-    /// The pipelines for strokes in `stroke_format`, liquify's too where it can't run in floats
-    /// (`liquify`: the layouts and module its passes take besides their own: the uniforms', the
-    /// adjustments' first group, and their shaders).
+    /// The pipelines for strokes in `stroke_format`.
     pub(super) fn new(
         device: &wgpu::Device,
         kept: Option<&wgpu::PipelineCache>,
         brush_layout: &wgpu::BindGroupLayout,
         stroke_format: wgpu::TextureFormat,
-        liquify: Option<(&wgpu::BindGroupLayout, &wgpu::BindGroupLayout, &wgpu::ShaderModule)>,
     ) -> FragmentPipelines {
         let module = |label, source: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -268,62 +265,10 @@ impl FragmentPipelines {
         };
         let deposit = |amount, shown| deposit_by("fs_deposit", amount, shown);
         let deposit_run = |amount, shown| deposit_by("fs_deposit_run", amount, shown);
-        let liquify = liquify.map(|(uniform_layout, transform_layout, filter_module)| {
-            let liquify_module = module("liquify in integers", include_str!("../shaders/liquify.wgsl"));
-            let sums_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("liquify sums in integers"),
-                entries: &[uniform_entry(3, LIQUIFY_LOT_BYTES, false), loaded(4, UINT)],
-            });
-            let step_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("liquify step in integers"),
-                entries: &[loaded(2, FLOAT), loaded(4, UINT), loaded(5, UINT)],
-            });
-            let shown_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("liquified in integers"),
-                entries: &[loaded(0, FLOAT), loaded(2, UINT)],
-            });
-            let sums_pipeline_layout = layout("liquify sums in integers", &[Some(uniform_layout), Some(&sums_layout)]);
-            let step_pipeline_layout = layout("liquify step in integers", &[Some(uniform_layout), Some(&step_layout)]);
-            let shown_pipeline_layout =
-                layout("liquified in integers", &[Some(transform_layout), Some(uniform_layout), Some(&shown_layout)]);
-            let sums = ("vs_step", "fs_sums_bits");
-            let step = ("vs_step", "fs_step_bits");
-            let shown = ("vs_filter", "fs_liquified_bits");
-            LiquifyBits {
-                sums: pipeline_with(
-                    "liquify sums in integers",
-                    &sums_pipeline_layout,
-                    &liquify_module,
-                    sums,
-                    &[target(LIQUIFY_SUMS_FORMAT)],
-                    &[],
-                ),
-                step: pipeline_with(
-                    "liquify step in integers",
-                    &step_pipeline_layout,
-                    &liquify_module,
-                    step,
-                    &[target(LIQUIFY_FIELD_FORMAT)],
-                    &[],
-                ),
-                shown: pipeline_with(
-                    "liquified in integers",
-                    &shown_pipeline_layout,
-                    filter_module,
-                    shown,
-                    &[target(LAYER_FORMAT)],
-                    &[],
-                ),
-                sums_layout,
-                step_layout,
-                shown_layout,
-            }
-        });
         FragmentPipelines {
             rule,
             rule_layout,
             stroke_format,
-            liquify,
             carry: pass("smudge carry", "fs_carry", &carried),
             dull_part: pass("smudge dull part", "fs_dull_part", &carried),
             dull: pass("smudge dull", "fs_dull", &carried),
@@ -339,6 +284,100 @@ impl FragmentPipelines {
             wet_carried: pass("smudge wet carried", "fs_wet_carried", &carried),
             smudge_layout,
             smudge_carry_layout,
+        }
+    }
+}
+
+impl LiquifyBits {
+    /// Liquify's passes in integers: its own, and the adjustment's last pass from `filter_module`,
+    /// laid out with the uniforms' group and the adjustments' first (`uniform_layout`,
+    /// `transform_layout`).
+    pub(super) fn new(
+        device: &wgpu::Device,
+        kept: Option<&wgpu::PipelineCache>,
+        uniform_layout: &wgpu::BindGroupLayout,
+        transform_layout: &wgpu::BindGroupLayout,
+        filter_module: &wgpu::ShaderModule,
+    ) -> LiquifyBits {
+        let layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: groups,
+                immediate_size: 0,
+            })
+        };
+        let pipeline = |label: &str,
+                        layout: &wgpu::PipelineLayout,
+                        module: &wgpu::ShaderModule,
+                        (vs, fs): (&str, &str),
+                        format: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[target(format)],
+                }),
+                multiview_mask: None,
+                cache: kept,
+            })
+        };
+        let liquify_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("liquify in integers"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/liquify.wgsl").into()),
+        });
+        let sums_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("liquify sums in integers"),
+            entries: &[uniform_entry(3, LIQUIFY_LOT_BYTES, false), loaded(4, UINT)],
+        });
+        let step_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("liquify step in integers"),
+            entries: &[loaded(2, FLOAT), loaded(4, UINT), loaded(5, UINT)],
+        });
+        let shown_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("liquified in integers"),
+            entries: &[loaded(0, FLOAT), loaded(2, UINT)],
+        });
+        let sums_pipeline_layout = layout("liquify sums in integers", &[Some(uniform_layout), Some(&sums_layout)]);
+        let step_pipeline_layout = layout("liquify step in integers", &[Some(uniform_layout), Some(&step_layout)]);
+        let shown_pipeline_layout =
+            layout("liquified in integers", &[Some(transform_layout), Some(uniform_layout), Some(&shown_layout)]);
+        LiquifyBits {
+            sums: pipeline(
+                "liquify sums in integers",
+                &sums_pipeline_layout,
+                &liquify_module,
+                ("vs_step", "fs_sums_bits"),
+                LIQUIFY_SUMS_FORMAT,
+            ),
+            step: pipeline(
+                "liquify step in integers",
+                &step_pipeline_layout,
+                &liquify_module,
+                ("vs_step", "fs_step_bits"),
+                LIQUIFY_FIELD_FORMAT,
+            ),
+            shown: pipeline(
+                "liquified in integers",
+                &shown_pipeline_layout,
+                filter_module,
+                ("vs_filter", "fs_liquified_bits"),
+                LAYER_FORMAT,
+            ),
+            sums_layout,
+            step_layout,
+            shown_layout,
         }
     }
 }
@@ -1377,7 +1416,7 @@ pub(super) struct LiquifyBitsScratch {
 impl Canvas {
     /// Whether liquify works in integers here (see [`LiquifyBits`]).
     pub(super) fn liquifies_in_integers(&self) -> bool {
-        self.pipelines.liquify.is_none() && self.pipelines.fragments.as_ref().is_some_and(|f| f.liquify.is_some())
+        self.pipelines.liquify.is_none() && self.pipelines.liquify_bits.is_some()
     }
 
     /// The edit's copy and liquify's field `field` (in integers) bound as the adjustment's last
@@ -1387,7 +1426,7 @@ impl Canvas {
         device: &wgpu::Device,
         field: &wgpu::TextureView,
     ) -> Option<wgpu::BindGroup> {
-        let bits = self.pipelines.fragments.as_ref()?.liquify.as_ref()?;
+        let bits = self.pipelines.liquify_bits.as_ref()?;
         let fallback;
         let copy = match &self.transforming {
             Some(t) => {
@@ -1423,7 +1462,7 @@ impl Canvas {
         let chosen = self.selection.as_ref().map_or_else(|| self.everything.clone(), |s| s.view.clone());
         let selected = self.selection.is_some();
         let pipelines = std::sync::Arc::clone(&self.pipelines);
-        let Some(bits) = pipelines.fragments.as_ref().and_then(|f| f.liquify.as_ref()) else { return };
+        let Some(bits) = pipelines.liquify_bits.as_ref() else { return };
         let uniform_bind = self.uniform_bind.clone();
         let Some(field) = self.liquify.as_mut() else { return };
         let (width, height) = (field.texture.width(), field.texture.height());
