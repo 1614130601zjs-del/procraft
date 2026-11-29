@@ -520,10 +520,20 @@ extension CanvasModel {
         return ThumbnailImage(width: UInt32(width), height: UInt32(height), rgba: Data(pixels))
     }
 
-    /// A file from the picker, read with the access it gave: a video's frames, or a picture.
+    /// A file from the picker, read with the access it gave: a video's frames, or a picture. The
+    /// picker's copy goes once it is read; one that can't be read says why.
     func insertFile(_ url: URL, isPrivate: Bool) {
         guard url.isMovie else {
-            insertPicture(url.readPicked(), name: url.lastPathComponent, isPrivate: isPrivate)
+            let bytes: Data
+            do {
+                bytes = try url.readPickedOrWhy()
+            } catch {
+                url.dropPickedCopy()
+                ImportProblem.tell("\(url.lastPathComponent): this file couldn't be read.", reason: ImportProblem.reason(error))
+                return
+            }
+            url.dropPickedCopy()
+            insertPicture(bytes, name: url.lastPathComponent, isPrivate: isPrivate)
             return
         }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -531,6 +541,7 @@ extension CanvasModel {
             if scoped {
                 url.stopAccessingSecurityScopedResource()
             }
+            url.dropPickedCopy()
         }
     }
 

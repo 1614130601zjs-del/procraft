@@ -480,10 +480,18 @@ struct CanvasInfoPage: View {
                 }
             }
         }
-        .fileImporter(isPresented: $profileAsked, allowedContentTypes: [.item]) { result in
+        .filePicker(isPresented: $profileAsked, types: [.item]) { urls in
             // a profile of the canvas's kind is picked to change to
-            if case let .success(url) = result, let bytes = url.readPicked(), let imported = importProfile(bytes: bytes),
-               isCmykProfile(name: imported) == model.session.isCmyk() {
+            guard let url = urls.first, let bytes = url.readPicked() else {
+                ImportProblem.tell("This file couldn't be read.")
+                return
+            }
+            url.dropPickedCopy()
+            guard let imported = importProfile(bytes: bytes) else {
+                ImportProblem.tell("This file isn't a colour profile that can be used.")
+                return
+            }
+            if isCmykProfile(name: imported) == model.session.isCmyk() {
                 profile = imported
             }
         }

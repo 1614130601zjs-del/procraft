@@ -676,10 +676,8 @@ struct GalleryView: View {
             } message: {
                 Text(verbatim: failure ?? "")
             }
-            .fileImporter(isPresented: $importAsked, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-                if case let .success(urls) = result {
-                    model.importFiles(urls)
-                }
+            .filePicker(isPresented: $importAsked, types: [.item], multiple: true) { urls in
+                model.importFiles(urls, picked: true)
             }
             .photosPicker(isPresented: $photoAsked, selection: $photo, matching: .images)
             .onChange(of: photo) { _, item in

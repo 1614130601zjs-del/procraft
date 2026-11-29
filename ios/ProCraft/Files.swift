@@ -76,21 +76,42 @@ private final class OneFile: NSObject, QLPreviewControllerDataSource {
 }
 
 extension URL {
-    /// The bytes of a file the system's picker gave, read with the access it gave.
+    /// The bytes of a file the system's picker gave, read with the access it gave; none if they
+    /// can't be read (why is in the log).
     func readPicked() -> Data? {
+        do {
+            return try readPickedOrWhy()
+        } catch {
+            AppLog.error("import", "a picked .\(pathExtension.lowercased()) file couldn't be read: \(ImportProblem.reason(error))")
+            return nil
+        }
+    }
+
+    /// [`readPicked`], throwing why it couldn't be read.
+    func readPickedOrWhy() throws -> Data {
         let scoped = startAccessingSecurityScopedResource()
         defer {
             if scoped {
                 stopAccessingSecurityScopedResource()
             }
         }
-        return try? Data(contentsOf: self)
+        return try Data(contentsOf: self)
     }
 
     /// A copy of a file the system's picker gave, in the app's temporary folder, made with the
     /// access it gave: the system copies it, so a file of gigabytes is never held in memory. None if
-    /// it couldn't be copied.
+    /// it couldn't be copied (why is in the log).
     func copyPicked() -> URL? {
+        do {
+            return try copyPickedOrWhy()
+        } catch {
+            AppLog.error("import", "a picked .\(pathExtension.lowercased()) file couldn't be copied: \(ImportProblem.reason(error))")
+            return nil
+        }
+    }
+
+    /// [`copyPicked`], throwing why it couldn't be copied.
+    func copyPickedOrWhy() throws -> URL {
         let scoped = startAccessingSecurityScopedResource()
         defer {
             if scoped {
@@ -98,7 +119,18 @@ extension URL {
             }
         }
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("picked-\(UUID().uuidString)-\(lastPathComponent)")
-        return (try? FileManager.default.copyItem(at: self, to: copy)) != nil ? copy : nil
+        try FileManager.default.copyItem(at: self, to: copy)
+        return copy
+    }
+
+    /// Removes the copy the system's picker made of a file in the app's temporary folder, once it
+    /// has been brought in (a file of gigabytes would wait there until the system clears it); a
+    /// file anywhere else is left as it is.
+    func dropPickedCopy() {
+        let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let here = resolvingSymlinksInPath().standardizedFileURL.path
+        guard here.hasPrefix(temporary + "/") else { return }
+        try? FileManager.default.removeItem(at: self)
     }
 }
 

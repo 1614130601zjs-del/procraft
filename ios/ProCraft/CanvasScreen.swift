@@ -445,8 +445,8 @@ struct CanvasScreen: View {
         }
         .ignoresSafeArea()
         // a video's frames come in too, but not on a model, where a picture is placed on the surface
-        .fileImporter(isPresented: asked(.file), allowedContentTypes: model.scene.open ? [UTType.image] : [UTType.image, UTType.movie]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: asked(.file), types: model.scene.open ? [UTType.image] : [UTType.image, UTType.movie]) { urls in
+            if let url = urls.first {
                 model.insertFile(url, isPrivate: model.insertPrivate)
             }
         }

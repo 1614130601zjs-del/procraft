@@ -300,8 +300,8 @@ struct TextureLibrary: View {
                 return made
             }.value
         }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.image]) { result in
-            guard case let .success(url) = result, let now = self.control, let at = firstFree(now) else { return }
+        .filePicker(isPresented: $picking, types: [.image]) { urls in
+            guard let url = urls.first, let now = self.control, let at = firstFree(now) else { return }
             plugins.pickTexture(now.key, file: now.own[at], value: Int32(-1 - at), from: url, told: ask.told)
             close()
         }

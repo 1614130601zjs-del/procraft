@@ -333,8 +333,8 @@ struct ColorPanel: View {
                 model.paletteFromPicture(data.flatMap { UIImage(data: $0) })
             }
         }
-        .fileImporter(isPresented: fileAsked, allowedContentTypes: [.item]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: fileAsked, types: [.item]) { urls in
+            if let url = urls.first {
                 model.paletteFromFile(url)
             }
         }

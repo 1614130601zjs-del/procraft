@@ -139,8 +139,8 @@ struct LibrariesPanel: View {
         .coordinateSpace(.named(librariesSpace))
         .onPreferenceChange(CardFrames.self) { ui.cardFrames = $0 }
         .overlay(alignment: .topLeading) { LibrariesMenus(model: model, ui: ui, origin: origin, screen: screen) }
-        .fileImporter(isPresented: $ui.importing, allowedContentTypes: [.item]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: $ui.importing, types: [.item]) { urls in
+            if let url = urls.first {
                 model.importBrushes(from: url)
             }
         }

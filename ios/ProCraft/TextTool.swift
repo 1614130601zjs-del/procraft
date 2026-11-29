@@ -329,7 +329,19 @@ final class TextTool {
 
     /// Keeps a font file and offers it; the text being edited takes it.
     func importFont(_ url: URL) {
-        guard let bytes = url.readPicked(), let typeface = importTextFont(bytes: bytes, fileName: url.lastPathComponent) else { return }
+        let bytes: Data
+        do {
+            bytes = try url.readPickedOrWhy()
+        } catch {
+            url.dropPickedCopy()
+            ImportProblem.tell("\(url.lastPathComponent): this file couldn't be read.", reason: ImportProblem.reason(error))
+            return
+        }
+        url.dropPickedCopy()
+        guard let typeface = importTextFont(bytes: bytes, fileName: url.lastPathComponent) else {
+            ImportProblem.tell("\(url.lastPathComponent): this isn't a font that can be used.")
+            return
+        }
         families = textTypefaces()
         restyle(.font(family: typeface.family))
         model.showDone("Font imported")
@@ -1123,8 +1135,8 @@ private struct TextStyleSheet: View {
         // a touch on the sheet between its controls stays in it: it doesn't end the editing
         .contentShape(Rectangle())
         .onTapGesture {}
-        .fileImporter(isPresented: $fontAsked, allowedContentTypes: [.font]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: $fontAsked, types: [.font]) { urls in
+            if let url = urls.first {
                 tool.importFont(url)
             }
         }

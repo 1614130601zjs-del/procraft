@@ -201,10 +201,15 @@ extension CanvasModel {
     /// A palette file (ours, or another program's swatches) or a picture to take colours from, picked
     /// from Files.
     func paletteFromFile(_ url: URL) {
-        guard let bytes = url.readPicked() else {
-            showNotice("This file could not be read.", warning: true)
+        let bytes: Data
+        do {
+            bytes = try url.readPickedOrWhy()
+        } catch {
+            url.dropPickedCopy()
+            ImportProblem.tell("\(url.lastPathComponent): this file couldn't be read.", reason: ImportProblem.reason(error))
             return
         }
+        url.dropPickedCopy()
         if Self.paletteStore.importFile(bytes: bytes, fileName: url.lastPathComponent) {
             refreshPalettes()
         } else {

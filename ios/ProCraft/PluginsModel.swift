@@ -241,6 +241,7 @@ final class PluginsModel {
         let name = url.deletingPathExtension().lastPathComponent
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let wav = Self.wav(of: url)
+            url.dropPickedCopy()
             DispatchQueue.main.async {
                 guard let self else { return }
                 if let wav, self.store.setSoundFile(key: key, name: name.isEmpty ? "Recording" : name, wav: wav) {
@@ -307,6 +308,7 @@ final class PluginsModel {
             let done = url.readPicked().map {
                 store.setPictureFile(key: key, name: name.isEmpty ? "Picture" : name, bytes: $0)
             } ?? false
+            url.dropPickedCopy()
             DispatchQueue.main.async {
                 if done {
                     kept()
@@ -384,34 +386,41 @@ final class PluginsModel {
         return true
     }
 
-    /// No further than a file that can be taken, whatever it is.
-    private static func read(_ url: URL, most: Int) -> Data? {
+    /// No further than a file that can be taken, whatever it is; why not, if it can't be read.
+    private static func read(_ url: URL, most: Int) throws -> Data {
         let scoped = url.startAccessingSecurityScopedResource()
         defer {
             if scoped {
                 url.stopAccessingSecurityScopedResource()
             }
         }
-        guard let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
-        guard let read = try? file.read(upToCount: most) else { return nil }
-        return read
+        return try file.read(upToCount: most) ?? Data()
     }
 
     /// Asks about the plugin file at `url`: nothing in it runs, and nothing is kept until it is
-    /// accepted. What can't be imported says why, through `told`.
+    /// accepted. What can't be imported says why: a file that can't be read in an alert (and the
+    /// log), one refused through `told`. The picker's copy goes once it is read.
     func offer(_ url: URL, told: @escaping (String) -> Void) {
         let most = Int(pluginFileMostBytes()) + 1
+        AppLog.info("import", "a plugin file offered (.\(url.pathExtension.lowercased()))")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let bytes = Self.read(url, most: most)
+            let read = Result { try Self.read(url, most: most) }
+            url.dropPickedCopy()
             DispatchQueue.main.async {
                 guard let self else { return }
-                guard let bytes else {
-                    told("This file can't be read.")
+                let bytes: Data
+                switch read {
+                case let .success(data):
+                    bytes = data
+                case let .failure(error):
+                    ImportProblem.tell("This plugin file couldn't be read.", reason: ImportProblem.reason(error))
                     return
                 }
                 let offer = self.store.inspect(bytes: bytes)
                 if let refused = offer.refused {
+                    AppLog.warn("import", "a plugin file refused: \(refused)")
                     told(refused)
                     return
                 }

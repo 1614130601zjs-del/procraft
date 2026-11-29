@@ -1013,8 +1013,11 @@ final class CanvasModel {
         }
         let session = session
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // copied first and read from the copy, so a set of gigabytes is never held whole
-            let copy = url.copyPicked()
+            // copied first and read from the copy, so a set of gigabytes is never held whole (the
+            // picker's own copy going once it is copied)
+            let copied = Result { try url.copyPickedOrWhy() }
+            url.dropPickedCopy()
+            let copy = try? copied.get()
             let read = copy.flatMap { readBrushesFile(path: $0.path, fileName: name, reading: reading) }
             // plugins' brush engines make theirs of the file here too, off the main thread, with what
             // the app may still take
@@ -1039,8 +1042,8 @@ final class CanvasModel {
                 } else {
                     self.importShown = nil
                 }
-                if copy == nil {
-                    self.showNotice("This file could not be read.", warning: true)
+                if case let .failure(error) = copied {
+                    ImportProblem.tell("\(name): this file couldn't be read.", reason: ImportProblem.reason(error))
                 } else if let read {
                     self.brushesRead.append(read)
                     self.addBrushesRead()

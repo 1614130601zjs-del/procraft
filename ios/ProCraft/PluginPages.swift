@@ -57,8 +57,8 @@ struct PluginsPage: View {
             .frame(maxHeight: max(most, 88))
             .fixedSize(horizontal: false, vertical: true)
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: $importing, types: [.item]) { urls in
+            if let url = urls.first {
                 plugins.offer(url) { model.showNotice($0, warning: true) }
             }
         }
@@ -231,8 +231,8 @@ struct PluginFileRow: View {
         .frame(height: 44)
         .contentShape(Rectangle())
         .onTapGesture { picking = true }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [picture ? UTType.image : UTType.audio]) { result in
-            guard case let .success(url) = result else { return }
+        .filePicker(isPresented: $picking, types: [picture ? UTType.image : UTType.audio]) { urls in
+            guard let url = urls.first else { return }
             if picture {
                 PluginsModel.shared.pickPicture(file.key, from: url, told: told)
             } else {
@@ -282,8 +282,9 @@ struct PluginFolderRow: View {
         .frame(height: 44)
         .contentShape(Rectangle())
         .onTapGesture { picking = true }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [UTType.folder]) { result in
-            guard case let .success(url) = result else { return }
+        // the folder itself, kept to be reached later: not a copy
+        .filePicker(isPresented: $picking, types: [UTType.folder], copies: false) { urls in
+            guard let url = urls.first else { return }
             PluginsModel.shared.pickFolder(folder.key, from: url, told: told)
         }
     }

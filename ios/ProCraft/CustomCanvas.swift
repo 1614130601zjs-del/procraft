@@ -535,11 +535,18 @@ struct CustomCanvas: View {
             }
         }
         #endif
-        .fileImporter(isPresented: $profileAsked, allowedContentTypes: [.item]) { result in
-            if case let .success(url) = result, let bytes = url.readPicked(), let imported = importProfile(bytes: bytes) {
-                profile = imported
-                cmyk = isCmykProfile(name: imported)
+        .filePicker(isPresented: $profileAsked, types: [.item]) { urls in
+            guard let url = urls.first, let bytes = url.readPicked() else {
+                ImportProblem.tell("This file couldn't be read.")
+                return
             }
+            url.dropPickedCopy()
+            guard let imported = importProfile(bytes: bytes) else {
+                ImportProblem.tell("This file isn't a colour profile that can be used.")
+                return
+            }
+            profile = imported
+            cmyk = isCmykProfile(name: imported)
         }
     }
 }

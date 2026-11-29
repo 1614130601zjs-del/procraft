@@ -292,9 +292,10 @@ struct SourceEditor: View {
                 take(studio.source(fromPicture: data))
             }
         }
-        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.image]) { result in
-            if case let .success(url) = result {
+        .filePicker(isPresented: $choosingFile, types: [.image]) { urls in
+            if let url = urls.first {
                 take(studio.source(fromPicture: url.readPicked()))
+                url.dropPickedCopy()
             }
         }
     }
