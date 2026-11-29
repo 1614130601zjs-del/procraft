@@ -125,6 +125,12 @@ const LAID_KEPT_MOST: usize = 1 << 17;
 /// redraws all of it, and its millions of stamps in one buffer could pass the most the GPU makes,
 /// leaving no buffer to draw this or any later stroke with. 1M stamps take about 100 MB.
 const STAMPS_AT_ONCE: u64 = 1 << 20;
+/// The most stamps painting in place (wet paint, a smudge) one render lays, the rest in renders
+/// after it, as any work held back: the buffer of wet passes' uniforms is made for as many passes
+/// as stamps (8 KB a pass), and the brush studio's pad, its wet strokes all laid again at once,
+/// asked for one of 512 MB, past what a GPU makes: it wasn't made, and every pass of wet paint
+/// after it failed (the pad showed nothing more). This many take 16 MB.
+const IN_PLACE_STAMPS_AT_ONCE: u64 = 1920;
 /// How long a render that shows the canvas spends laying a stroke laid again whole as it ends
 /// (its end taper reaching back over paint laid in place) before leaving the rest to the next, the
 /// picture shown as it was until it is all laid: laid in one render, a long stroke of wet paint
@@ -1111,6 +1117,17 @@ const RULE_LISTS_KEPT: usize = 8;
 /// each, 754 MB of them for 4000 pieces of a stroke on a 2048 canvas and twice that with what their
 /// writes were staged in, and a tablet whose GPU shares its memory was closed short of it.
 const RULE_LISTS_AT_ONCE: u64 = 32 << 20;
+
+/// The most strokes (and pictures laid over a layer) one piece of a render's work lays: past them
+/// what is recorded is sent, and the render goes on in a new piece. A tablet's Vulkan driver
+/// (Adreno 750) keeps what the most work recorded in a command pool took (some forty small
+/// mappings of the GPU's memory a stroke), and wgpu keeps every pool for good: a vector layer of
+/// 384 strokes laid again whole went as one piece, each relay left 16,000 mappings behind in
+/// another pool, and the fourth went past the 65,530 a process may have (the driver's next
+/// allocation failed and it crashed beginning a render pass). Small stamps' work never cut those
+/// pieces (see [`WORK_AT_ONCE`]). Four at a time, thirty relays left 8,400 in all, and each took
+/// 130 ms rather than 350; sixteen at a time, 15,100.
+pub const STROKES_AT_ONCE: u32 = 4;
 
 /// How many stamps, uniform slots, smudge stamps' slots and wet passes a canvas's buffers for them
 /// hold as it is made: each grows as a render wants more (see [`Canvas::let_go_of_work_past`]).
@@ -3696,12 +3713,17 @@ pub struct Canvas {
     stamp_capacity: u64,
     /// The most stamps' work sent to the GPU as one piece (see [`WORK_AT_ONCE`]).
     work_at_once: u64,
+    /// The most strokes one piece of a render's work lays (see [`STROKES_AT_ONCE`]).
+    strokes_at_once: u32,
     /// The most stamps one render uploads (see [`STAMPS_AT_ONCE`]).
     stamps_at_once: u64,
     /// Bytes of the selection's coverage sent to the GPU.
     selection_sent: u64,
     /// Pieces of work sent early, there being too much for one.
     pieces_sent: u64,
+    /// The most strokes a piece of work laid since last asked (see
+    /// [`Canvas::take_strokes_in_a_piece`]).
+    strokes_in_a_piece: u32,
     /// The most bytes of the rule's lists a render takes before sending what it has recorded (see
     /// [`RULE_LISTS_AT_ONCE`]), and how many times a render has waited for the GPU to get through
     /// pieces it sent before, their lists and staged writes past twice that.
@@ -3807,6 +3829,8 @@ pub struct Canvas {
     filter_run: Option<plugin_filter::FilterRun>,
     /// How many times the composite has been redrawn.
     composites: u64,
+    /// The part of the composite last redrawn.
+    last_composited: IRect,
     active: Option<ActiveStroke>,
     smudge: Option<Smudge>,
     /// The open smudge stroke couldn't be begun (what it takes couldn't be made): it does nothing
@@ -3932,6 +3956,8 @@ pub struct Canvas {
     packer: Option<mpsc::Sender<PackLot>>,
     /// The bytes of newest steps kept on the GPU, set by tests (else see [`RECENT_HISTORY_SHARE`]).
     recent_history: Option<u64>,
+    /// The most undo steps kept: [`MAX_UNDO`], or fewer where [`Canvas::keep_steps`] says.
+    steps_most: usize,
     transforming: Option<Transforming>,
     /// Other layers transformed along with it (layers picked together, the planes of their stores).
     transform_more: Vec<Transforming>,
@@ -4239,8 +4265,10 @@ impl Canvas {
             stamp_buffer,
             stamp_capacity,
             work_at_once: WORK_AT_ONCE,
+            strokes_at_once: STROKES_AT_ONCE,
             stamps_at_once: STAMPS_AT_ONCE,
             pieces_sent: 0,
+            strokes_in_a_piece: 0,
             rule_lists_at_once: RULE_LISTS_AT_ONCE,
             lists_waits: 0,
             lists_held_most: 0,
@@ -4296,6 +4324,7 @@ impl Canvas {
             region_laid: 0,
             filter_run: None,
             composites: 0,
+            last_composited: IRect::EMPTY,
             active: None,
             smudge: None,
             smudge_refused: false,
@@ -4357,6 +4386,7 @@ impl Canvas {
             history_generation: 0,
             packer: None,
             recent_history: None,
+            steps_most: MAX_UNDO,
             transforming: None,
             transform_more: Vec::new(),
             stores: HashMap::new(),
@@ -4928,6 +4958,11 @@ impl Canvas {
     /// How many times the composite has been redrawn: it changes whenever the picture does.
     pub fn composites(&self) -> u64 {
         self.composites
+    }
+
+    /// The part of the composite redrawn last time it was (see [`Canvas::composites`]).
+    pub fn last_composited(&self) -> IRect {
+        self.last_composited
     }
 
     /// How many times the glass's scene has been drawn and blurred (see [`Canvas::frost_ready`]).
@@ -5797,6 +5832,21 @@ impl Canvas {
     #[doc(hidden)]
     pub fn set_work_at_once(&mut self, work: u64) {
         self.work_at_once = work;
+    }
+
+    /// Sends at most this many strokes to the GPU as one piece of a render's work, in place of
+    /// [`STROKES_AT_ONCE`] (`u32::MAX`: as many as a render lays, as before there was a most): for
+    /// tests.
+    #[doc(hidden)]
+    pub fn set_strokes_at_once(&mut self, strokes: u32) {
+        self.strokes_at_once = strokes.max(1);
+    }
+
+    /// The most strokes (and pictures laid over a layer) one piece of a render's work has laid
+    /// since last asked (see [`STROKES_AT_ONCE`]): for tests.
+    #[doc(hidden)]
+    pub fn take_strokes_in_a_piece(&mut self) -> u32 {
+        std::mem::take(&mut self.strokes_in_a_piece)
     }
 
     /// Uploads at most this many stamps in a render, in place of [`STAMPS_AT_ONCE`]: for tests.
@@ -7985,6 +8035,7 @@ impl Canvas {
         let (ops, held_back) = {
             let (mut taken, mut count) = (Vec::with_capacity(ops.len()), 0u64);
             let (mut in_place_taken, mut dry_taken) = (0u64, 0u64);
+            let mut in_place_stamps = 0u64;
             let mut ops = ops.into_iter();
             let mut op_slots = op_slots.into_iter();
             let mut worked = fixed;
@@ -8001,6 +8052,13 @@ impl Canvas {
                          laid by the renders after"
                     ));
                 }
+                // (no more stamps painting in place than their passes' buffers may hold)
+                let in_place_n = match &op {
+                    Op::Stamps { style, second: false, .. } if style.in_place() => n,
+                    _ => 0,
+                };
+                let past_in_place =
+                    in_place_stamps > 0 && in_place_stamps.saturating_add(in_place_n) > IN_PLACE_STAMPS_AT_ONCE;
                 let past_share = match &op {
                     Op::Stamps { instances, style, second: false, pencil: false, .. } if style.in_place() => {
                         let work = stamps_work(instances, full, true);
@@ -8016,7 +8074,7 @@ impl Canvas {
                     }
                     _ => false,
                 };
-                if past_share || past_slots || (count > 0 && count.saturating_add(n) > most_stamps) {
+                if past_share || past_slots || past_in_place || (count > 0 && count.saturating_add(n) > most_stamps) {
                     let rest: Vec<Op> = std::iter::once(op).chain(ops.by_ref()).collect();
                     self.ops.splice(0..0, rest);
                     held_back = true;
@@ -8024,6 +8082,7 @@ impl Canvas {
                 }
                 count = count.saturating_add(n);
                 worked = worked.saturating_add(slots);
+                in_place_stamps = in_place_stamps.saturating_add(in_place_n);
                 taken.push(op);
             }
             (taken, held_back)
@@ -8107,8 +8166,10 @@ impl Canvas {
         // the work waits for a render of its own
         let mut committed: Vec<LayerId> = Vec::new();
         let mut deferred = held_back;
-        // stamps' work recorded and not sent yet
+        // stamps' work recorded and not sent yet, and strokes and pictures laid over (see
+        // `STROKES_AT_ONCE`)
         let mut recorded = 0u64;
+        let mut ended = 0u32;
         let mut relay_until = relays.then(|| started + self.relay_at_once);
         let mut relaid = false;
         let mut relay_laid = 0u64;
@@ -8223,6 +8284,18 @@ impl Canvas {
                 deferred = true;
                 break;
             }
+            // what is recorded goes first once it lays as many strokes as a piece may (as a stroke
+            // begins or ends, or a picture is laid over)
+            if ended >= self.strokes_at_once && matches!(op, Op::Stamps { .. } | Op::Commit(_) | Op::Over { .. }) {
+                self.strokes_in_a_piece = self.strokes_in_a_piece.max(ended);
+                let uniforms = (&mut uniforms, &mut smudge_uniforms, &mut wet_uniforms);
+                self.send_piece(gpu, &mut encoder, uniforms, &mut lists_in_flight);
+                (recorded, ended) = (0, 0);
+                relay_sent_at = std::time::Instant::now();
+            }
+            if matches!(op, Op::Commit(_) | Op::Over { .. }) {
+                ended = ended.saturating_add(1);
+            }
             // what is recorded goes first if this would make it too much for one piece, or (laying
             // a stroke again) once it has taken a while to record, so the GPU starts on it
             if let Op::Stamps { instances, style, second, .. } = &op {
@@ -8231,9 +8304,10 @@ impl Canvas {
                 // (and once the lists it took come to the most a render takes before sending)
                 let lists = self.rule_lists.taken.saturating_add(self.fragments.rule_taken) >= self.rule_lists_at_once;
                 if recorded > 0 && (recorded.saturating_add(work) > self.work_at_once || due || lists) {
+                    self.strokes_in_a_piece = self.strokes_in_a_piece.max(ended);
                     let uniforms = (&mut uniforms, &mut smudge_uniforms, &mut wet_uniforms);
                     self.send_piece(gpu, &mut encoder, uniforms, &mut lists_in_flight);
-                    recorded = 0;
+                    (recorded, ended) = (0, 0);
                     relay_sent_at = std::time::Instant::now();
                 }
                 recorded = recorded.saturating_add(work);
@@ -8241,9 +8315,11 @@ impl Canvas {
             // a paced canvas sends a stroke's end as a piece of its own: no stamps' work, and on a
             // slow GPU among its slowest
             if self.paced && recorded > 0 && matches!(op, Op::Commit(_)) {
+                self.strokes_in_a_piece = self.strokes_in_a_piece.max(ended.saturating_sub(1));
                 let uniforms = (&mut uniforms, &mut smudge_uniforms, &mut wet_uniforms);
                 self.send_piece(gpu, &mut encoder, uniforms, &mut lists_in_flight);
-                recorded = 0;
+                // (this stroke's end goes in the next piece, and counts there)
+                (recorded, ended) = (0, 1);
             }
             if let Op::Commit(stroke) = &op {
                 committed.push(stroke.layer);
@@ -9403,6 +9479,7 @@ impl Canvas {
             if !dirty.is_empty() {
                 self.composite(gpu, doc, &mut encoder, &mut uniforms, dirty);
                 self.composites = self.composites.wrapping_add(1);
+                self.last_composited = dirty;
                 self.frost_stale = self.frost_stale.union(dirty);
             }
             self.dirty = IRect::EMPTY;
@@ -9448,6 +9525,7 @@ impl Canvas {
         self.write_uniforms(gpu, &uniforms);
         let at = std::time::Instant::now();
         let sent = gpu.queue.submit([encoder.finish()]);
+        self.strokes_in_a_piece = self.strokes_in_a_piece.max(ended);
         for buffer in uploaded {
             self.uploads.give_back(buffer);
         }
@@ -11425,11 +11503,28 @@ impl Canvas {
         let held = |s: &Step| s.bytes() + s.packed_bytes();
         let mut bytes: u64 = self.undo.iter().map(held).sum();
         let most = self.history_most();
-        while self.undo.len() > MAX_UNDO || (bytes > most && self.undo.len() > 1) {
+        while self.undo.len() > self.steps_most || (bytes > most && self.undo.len() > 1) {
             let dropped = self.undo.remove(0);
             bytes = bytes.saturating_sub(held(&dropped));
             self.keep_spare_snapshot(dropped);
         }
+    }
+
+    /// Keeps at most `most` undo steps from now on (one at least, [`MAX_UNDO`] at most), the oldest
+    /// let go now past that: for a canvas nobody undoes on. The brush studio's drawing pad, its
+    /// strokes drawn again at each change of the brush, held a step for each of them, a hundred
+    /// deep, each with its pixels on the GPU.
+    pub fn keep_steps(&mut self, most: usize) {
+        self.steps_most = most.clamp(1, MAX_UNDO);
+        while self.undo.len() > self.steps_most {
+            let dropped = self.undo.remove(0);
+            self.keep_spare_snapshot(dropped);
+        }
+    }
+
+    /// How many undo steps the canvas holds.
+    pub fn undo_steps(&self) -> usize {
+        self.undo.len()
     }
 
     /// A step let go: its textures the canvas's size kept as spares.
@@ -11688,8 +11783,16 @@ impl Canvas {
             needed.extend(above_items.iter().flat_map(|t| item_layers(doc, *t)));
         }
         let most = self.most_resident();
-        let missing = needed.iter().filter(|id| !self.layers.contains_key(*id)).count();
-        if self.layers.len().saturating_add(missing) > most {
+        // (a group has no texture of its own to bring back: only its layers do)
+        let missing = needed
+            .iter()
+            .filter(|id| !self.layers.contains_key(*id) && doc.layer(**id).is_some_and(|l| l.kind != LayerKind::Group))
+            .count();
+        // caches as they were need no remake, however many layers there are: what is worked on
+        // is brought back below and composited around them (a remake of nothing began at each
+        // render over more layers than fit, or with a group among those worked on, and every
+        // frame of a stroke composited the whole canvas again)
+        if (remake_below || remake_above) && self.layers.len().saturating_add(missing) > most {
             // more than fit: remade a part at a time, a little each render, each part's layers let
             // go before the next comes back; the composite waits for it
             let mut keep: HashSet<LayerId> =
@@ -15606,6 +15709,7 @@ fn in_pieces(ops: Vec<Op>, full: IRect, (in_place_most, most, cut_most): (u64, u
             (false, true) => cut_most,
             (false, false) => most,
         };
+        let most_stamps = if in_place { most_stamps.min(IN_PLACE_STAMPS_AT_ONCE) } else { most_stamps };
         // how many stamps go in each
         let mut counts = Vec::new();
         let (mut count, mut work) = (0usize, 0u64);
@@ -18375,6 +18479,50 @@ mod tests {
                 assert!(drawn(style, Some(8 << 10), big_first) == (roomy, undone), "style {k} {big_first}");
             }
         }
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    /// #438, #435: a wet stroke of more stamps than one render lays painting in place, laid at once
+    /// by a render that shows nothing (as a read of the layer, or a Clear, lays what is queued), its
+    /// stamps a display frame apart (a pass each): the work goes as several renders', its passes'
+    /// buffer never past [`IN_PLACE_STAMPS_AT_ONCE`]'s (the studio's pad, its wet strokes laid again
+    /// at once, asked for 512 MB, past what a GPU makes, and every wet pass after it failed), and it
+    /// is all laid, with no GPU error, on a GPU held to the least buffers wgpu allows.
+    #[test]
+    fn a_wet_stroke_laid_at_once_keeps_its_passes_buffer_bounded() {
+        use procraft_engine::geom::Vec2;
+        let Ok(gpu) = Gpu::headless_limited(wgpu::Limits::downlevel_defaults()) else { return };
+        let (mut doc, mut canvas) = patched(&gpu, 300, 200);
+        let id = doc.current();
+        let before = canvas.read_layer(&gpu, id).unwrap();
+        let n = IN_PLACE_STAMPS_AT_ONCE as usize * 3;
+        let stamps: Vec<Stamp> = (0..n)
+            .map(|i| {
+                let (x, y) = (10.0 + (i % 280) as f32, 10.0 + (i / 280) as f32 * 8.0);
+                Stamp { time_ms: 20.0 * i as f64, distance: i as f32, ..Stamp::round(Vec2::new(x, y), 4.0, 0.9) }
+            })
+            .collect();
+        let wet = StrokeStyle {
+            wet_pull: Some(0.6),
+            load: 0.4,
+            dilution: 0.3,
+            rendering: Rendering::Gradual,
+            ..StrokeStyle::new(StrokeTool::Paint, [0.2, 0.3, 0.8], 1.0)
+        };
+        canvas.begin_stroke(id, wet);
+        canvas.add_stamps(&stamps);
+        canvas.end_stroke();
+        let renders = canvas.renders;
+        canvas.render(&gpu, &mut doc, None);
+        let pieces = canvas.renders - renders;
+        let laid = canvas.read_layer(&gpu, id).unwrap();
+        let slot = WET_PASS_SIZE.div_ceil(SLOT) * SLOT;
+        let most = (IN_PLACE_STAMPS_AT_ONCE + 128).next_power_of_two() * slot;
+        println!("{n} wet stamps laid in {pieces} renders; the passes' buffer {} KB", canvas.wet_params.size() >> 10);
+        assert!(canvas.wet_params.size() <= most, "{} bytes", canvas.wet_params.size());
+        assert!(pieces >= 3, "{pieces} renders");
+        assert_ne!(laid, before, "laid");
+        assert!(!canvas.lays_over_frames(), "all of it laid");
         assert_eq!(gpu.errors(), 0);
     }
 
