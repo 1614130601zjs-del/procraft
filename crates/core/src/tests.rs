@@ -28038,13 +28038,19 @@ fn time_lapse_hold_back_to_back() {
 /// what its smoothing has settled. And whether the canvas shows such a stroke's tip (not one
 /// painting in place where the GPU runs no compute passes).
 fn tip_drawn(name: &str, tips: bool) -> Option<(f32, Vec<u8>, bool)> {
+    tip_drawn_with(name, tips, 0.3)
+}
+
+/// As [`tip_drawn`], with the app's motion filtering at `motion_filtering` (0: the brush's own
+/// smoothing alone).
+fn tip_drawn_with(name: &str, tips: bool, motion_filtering: f32) -> Option<(f32, Vec<u8>, bool)> {
     let side = 900u32;
     let (speed, rate, samples) = (2000.0f32, 240.0f64, 90usize);
     let s = session(side, side)?;
     let (set, index) = library_brush(&s, |b| b.name == name)?;
     assert!(s.select_brush(set, index));
     s.set_brush_size(0.15);
-    s.set_input_settings(0.0, 0.3, 0.0, 0.0, true, Vec::new());
+    s.set_input_settings(0.0, motion_filtering, 0.0, 0.0, true, Vec::new());
     let zoom = s.shared.lock().view.map_or(1.0, |v| v.zoom());
     let frame = |s: &CanvasSession| {
         let mut guard = s.shared.lock();
@@ -28121,6 +28127,39 @@ fn tips_reach_the_pen(names: &[&str]) {
 #[test]
 fn a_dual_brushs_stroke_shows_its_tip_and_comes_out_as_without_it() {
     tips_reach_the_pen(&["Hamilton", "Pierrot", "Wavecrest", "Griffin", "Garnet Rose"]);
+}
+
+/// Every Lettering brush's stroke, drawn with the brush's own smoothing alone (a pen at 2000 px/s,
+/// pressing 0.6), reaches the pen as it is drawn and comes out pixel for pixel as drawn without its
+/// tip (0 to 1 px behind). Their StreamLine (0.31 to 0.89) holds the input back: the dual brushes
+/// (seven of the ten) showed only what it had settled, 170 to 430 px behind the pen at that speed
+/// (a tenth to a fifth of a second), the stroke crawling after it (#459). (Cockatiel combines its
+/// two parts by Linear Burn: pressing 0.6 it shows next to nothing anywhere, so how far its ink
+/// reaches says nothing of how far behind it is.)
+#[test]
+fn every_lettering_brush_reaches_the_pen_and_comes_out_as_without_its_tip() {
+    let singles = ["Bedford", "Serendipity", "Bright Eyed"];
+    let duals = ["Bluebird", "Pierrot", "Griffin", "Cockatiel", "Cowslip", "Wavecrest", "Garnet Rose"];
+    for name in singles.iter().chain(&duals) {
+        let (Some((with, a, shows)), Some((without, b, _))) =
+            (tip_drawn_with(name, true, 0.0), tip_drawn_with(name, false, 0.0))
+        else {
+            return;
+        };
+        println!("{name}: {with:.0} px behind the pen with its tip, {without:.0} without");
+        let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert_eq!(differ, 0, "{name}: {differ} bytes of the stroke differ with its tip shown as it was drawn");
+        if *name == "Cockatiel" {
+            continue;
+        }
+        let dual = duals.contains(name);
+        if dual {
+            assert!(without > 150.0, "{name}: {without} px behind without its tip");
+        }
+        if shows || !dual {
+            assert!(with < 40.0, "{name}: {with} px behind with its tip, {without} without");
+        }
+    }
 }
 
 /// A stroke painting its layer as it goes shows its tip laid in place, and taken off again before
