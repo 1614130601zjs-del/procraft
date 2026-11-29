@@ -13,7 +13,7 @@ import java.io.File
 
 /**
  * The folders picked with the system's folder picker (a document tree, its permission kept), as the
- * core reaches them for plugins' folders: their files listed, a file written in whole, a file read
+ * core reaches them for plugins' folders: their files listed, a file written in whole, renamed or read
  * out whole. Nothing here takes a file of the person's away; what goes where is the core's
  * (crates/core folders.rs). A folder whose permission was taken back, or that is gone, is
  * [FolderException.Unreachable].
@@ -70,6 +70,20 @@ class SystemFolders(context: Context) : FolderAccess {
             beside.delete()
             throw failed(e)
         }
+    }
+
+    override fun rename(location: String, from: String, to: String): FolderEntry = reaching(location) { tree ->
+        if (!plainName(from) || !plainName(to)) throw FolderException.Failed("$to isn't a file's name")
+        val before = children(tree)
+        val child = before.firstOrNull { it.name == from } ?: throw FolderException.Failed("$from isn't there")
+        // never over a file there (names alike but for case are one, as most folders take them)
+        if (renameTaken(before.map { it.name }, from, to)) throw FolderException.Failed("$to is there already")
+        if (child.flags and Document.FLAG_SUPPORTS_RENAME == 0) throw FolderException.Failed("the folder can't rename $from")
+        val renamed = DocumentsContract.renameDocument(resolver, child.uri, to) ?: throw FolderException.Failed("$from couldn't be renamed")
+        // (the provider names it, perhaps not quite as asked: the file as it is now)
+        children(tree).firstOrNull { it.uri == renamed }?.let { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified) }
+            ?: children(tree).firstOrNull { it.name == to }?.let { FolderEntry(it.name, it.size.coerceAtLeast(0).toULong(), it.modified) }
+            ?: throw FolderException.Failed("$to wasn't found once renamed")
     }
 
     /**
@@ -154,6 +168,9 @@ class SystemFolders(context: Context) : FolderAccess {
 
         /** Whether [name] is one file's name in a folder: nothing that reaches out of it. */
         fun plainName(name: String) = name.isNotEmpty() && name != "." && name != ".." && name.none { it == '/' || it == '\\' || it == '\u0000' }
+
+        /** Whether renaming [from] to [to] in a folder holding [names] would go over another file (names alike but for case being one). */
+        fun renameTaken(names: List<String>, from: String, to: String) = names.any { it != from && it.equals(to, ignoreCase = true) }
 
         /** The name a picked folder shows by: its own, as the system gives it. */
         fun shownName(context: Context, tree: Uri): String? = runCatching {

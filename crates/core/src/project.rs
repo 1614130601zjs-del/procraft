@@ -180,6 +180,19 @@ struct ArtworkFile {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     plugin_values: std::collections::BTreeMap<String, f32>,
+    /// How many saves have changed what it holds (its layers and their settings, its name),
+    /// counted on from what it opened with: a save that changed nothing of it (the time spent on
+    /// it, the turn it was left at) counts none. Plugins' folders tell by it whether it changed
+    /// since it was last written there or brought in from there (interface 22).
+    #[serde(default, deserialize_with = "procraft_engine::document::or_default")]
+    pub(crate) changes: u64,
+}
+
+/// The count of saves that changed the artwork in `dir` ([`ArtworkFile::changes`]), as its file
+/// says; none without a file, or one from before it was counted.
+pub(crate) fn changes_in(dir: &Path) -> Option<u64> {
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("artwork.json")).ok()?).ok()?;
+    json.get("changes")?.as_u64()
 }
 
 /// A plugin's artwork's data in its folder.
@@ -369,9 +382,29 @@ pub(crate) struct Saved {
     more_pictures: Vec<Option<u64>>,
     /// A hash of each plugin's layer's data as its file in the folder has it.
     pub(crate) layer_data: std::collections::HashMap<LayerId, u64>,
+    /// The folder it was opened from or last saved into, the count of saves that changed it there
+    /// ([`ArtworkFile::changes`]) and the session's edits as of then.
+    changed: Option<(PathBuf, u64, u64)>,
 }
 
 impl Saved {
+    /// The count of saves that changed it ([`ArtworkFile::changes`]) for a save into `dir` with the
+    /// session's edits at `edits`: as it was if nothing changed since it was opened from there or
+    /// last saved there, one more if anything did. A session saving into a folder it didn't open
+    /// or save into (a new artwork, one brought in) counts on from what is there, if anything.
+    fn changes_for(&self, dir: &Path, edits: u64) -> u64 {
+        match &self.changed {
+            Some((at, count, then)) if at == dir => {
+                if *then == edits {
+                    *count
+                } else {
+                    count.saturating_add(1)
+                }
+            }
+            _ => changes_in(dir).map_or(0, |n| n.saturating_add(1)),
+        }
+    }
+
     /// The hashes of the layers the last saves wrote to `dir`; none for another folder.
     pub(crate) fn known(&self, dir: &Path) -> std::collections::HashMap<LayerId, u64> {
         if self.dir == dir { self.layers.clone() } else { Default::default() }
@@ -516,6 +549,8 @@ impl crate::State {
                 .map(|a| a.layer.0)
                 .or_else(|| self.plugin_opened.as_ref().and_then(|o| o.layer)),
             plugin_values: self.plugin_values.clone(),
+            // (counted as it is written: see `write_or_keep_changed`)
+            changes: 0,
         };
         let mut layers = Vec::new();
         let mut reading = Vec::new();
@@ -713,15 +748,22 @@ impl crate::State {
     }
 }
 
-/// Writes a save; if it fails, the layers it had as changed count as changed again.
+/// Writes a save of the session at its edits `edits`; if it fails, the layers it had as changed
+/// count as changed again.
 fn write_or_keep_changed(
     session: &CanvasSession,
     saved: &mut Saved,
     dir: &Path,
-    snapshot: SaveSnapshot,
+    mut snapshot: SaveSnapshot,
+    edits: u64,
 ) -> Result<(), MobileError> {
     let changed = snapshot.changed.clone();
+    let count = saved.changes_for(dir, edits);
+    snapshot.file.changes = count;
     let result = write_artwork(saved, dir, snapshot);
+    if result.is_ok() {
+        saved.changed = Some((dir.to_path_buf(), count, edits));
+    }
     if result.is_err()
         && let Some(canvas) = session.shared.lock().canvas.as_mut()
     {
@@ -942,7 +984,7 @@ impl CanvasSession {
                         Some(snapshot) => {
                             let edits = st.edits();
                             drop(guard);
-                            write_or_keep_changed(self, saved, dir, snapshot)?;
+                            write_or_keep_changed(self, saved, dir, snapshot, edits)?;
                             self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
                             return Ok(true);
                         }
@@ -1406,6 +1448,7 @@ impl CanvasSession {
             }
         }
         let scene = file.model.as_ref().map(|m| crate::scene3d::open_saved_model(&dir, m)).transpose()?;
+        let changes = file.changes;
         let session = CanvasSession::with_document(doc, file.name, Vec::new());
         // its files are as the last save left them: one unchanged since isn't written again
         let reference_picture = fs::read(dir.join(crate::reference_window::REFERENCE_PICTURE)).ok();
@@ -1420,8 +1463,10 @@ impl CanvasSession {
             })
             .collect();
         {
+            let edits = session.edits();
             let mut saving = session.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
             saving.opened(&dir);
+            saving.changed = Some((dir.clone(), changes, edits));
             saving.reference_picture = reference_picture.as_deref().map(pixels_hash);
             saving.more_pictures =
                 more_references.iter().map(|m| m.picture.as_deref().map(|png| pixels_hash(png))).collect();
@@ -1483,7 +1528,7 @@ impl CanvasSession {
             }
             round += 1;
         };
-        write_or_keep_changed(self, &mut saved, dir, snapshot)?;
+        write_or_keep_changed(self, &mut saved, dir, snapshot, edits)?;
         self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
         // saves work again: the autosave's next failure is told
         self.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
@@ -1515,6 +1560,17 @@ impl CanvasSession {
     /// with another start, when the session is let go, or with the GPU's device: what that held
     /// can't be read, the last save stands, and [`CanvasSession::take_failure`] tells it.
     pub fn start_autosave(self: Arc<Self>, dir: String) {
+        // what the app does to an artwork as it opens it, before it is shown (its settings, its
+        // plugins), is no change of what it holds: counted from here, unless it was saved since
+        let edits = self.edits();
+        if self.edits_saved().is_none() {
+            let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, _, then)) = saved.changed.as_mut()
+                && at.as_path() == Path::new(&dir)
+            {
+                *then = edits;
+            }
+        }
         self.keep_saved(dir, AUTOSAVE_EVERY, AUTOSAVE_AGAIN);
     }
 
@@ -2017,7 +2073,13 @@ impl CanvasSession {
         if name.is_empty() {
             return false;
         }
-        self.shared.lock().name = name.chars().take(256).collect();
+        let mut st = self.shared.lock();
+        let name: String = name.chars().take(256).collect();
+        if st.name != name {
+            st.name = name;
+            // a change of it: saved, and counted as one (see `ArtworkFile::changes`)
+            st.revision += 1;
+        }
         true
     }
 }

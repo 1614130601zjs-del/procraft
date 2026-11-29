@@ -7,14 +7,19 @@
 //! - **Artworks kept there** (`artwork_saved`): after its saves, an artwork is written there as one
 //!   package, the file Share makes, once its saves stop for a while (and at most so long after the
 //!   first): from the artwork while it is open and nothing is under way on it, or from its folder
-//!   once it is left. It is named after the artwork. A file there that changed since it was
-//!   written (another device wrote it), or that was never the app's, is never written over: the
-//!   artwork goes under a name of its own beside it.
+//!   once it is left. It is named after the artwork, and renamed with it (the file there renamed,
+//!   never a second written). Whether it changed goes by what it holds (see
+//!   `ArtworkFile::changes`), not by its being saved: one opened and left as it was isn't written
+//!   again. A file there that changed since it was written (another device wrote it) is never
+//!   written over: unchanged here, the artwork waits for it to come in; changed here too, it goes
+//!   under a name of its own beside it. Nor is a file that was never the app's, or one taken away
+//!   from there (or renamed on another device) put back unless the artwork changed here since.
 //! - **Videos put there** (`video_exported`): a time-lapse video exported is copied there too.
 //! - **Packages brought in** (`gallery_opened`): as the gallery opens, a package there that changed
 //!   since the app last wrote or read it comes into the gallery: over the app's copy if that didn't
 //!   change meanwhile (keeping its place), else beside it as a copy; one the app never had, or
-//!   deleted before it changed there, comes in as a new artwork.
+//!   deleted before it changed there, comes in as a new artwork. A file renamed there as it was
+//!   (another device's artwork renamed) is followed, not brought in again.
 //!
 //! Nothing there is ever taken away: the access has no way to. What was written and read is noted
 //! with the plugin ([`Records`]), read leniently and written whole. A folder that can't be reached
@@ -86,6 +91,9 @@ pub trait FolderAccess: Send + Sync {
     fn write_whole(&self, location: String, name: String, from: String) -> Result<FolderEntry, FolderError>;
     /// The folder's file `name` copied whole to the local file `to`.
     fn read_whole(&self, location: String, name: String, to: String) -> Result<(), FolderError>;
+    /// The folder's file `from` named `to`, never over a file there: the file as it is now. A
+    /// folder whose files can't be renamed fails, the file left as it was.
+    fn rename(&self, location: String, from: String, to: String) -> Result<FolderEntry, FolderError>;
 }
 
 /// What bringing a folder's packages into the gallery came to (see [`Plugins::gallery_opened`]).
@@ -138,15 +146,39 @@ impl Stamp {
     }
 }
 
+/// What an artwork in the gallery is, as far as telling whether it changed goes: how many of its
+/// saves changed what it holds (`ArtworkFile::changes`); or, saved by a version before those
+/// were counted, its file's stamp (which every save changes, whatever it changed: one opened and
+/// left as it was counted as changed, so a newer copy from another device came in beside it as a
+/// copy rather than over it, #441).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArtworkKey {
+    Changes(u64),
+    Saved(Stamp),
+}
+
+impl ArtworkKey {
+    /// The artwork in `dir`'s. None while it has no file.
+    fn of(dir: &Path) -> Option<ArtworkKey> {
+        match crate::project::changes_in(dir) {
+            Some(n) => Some(ArtworkKey::Changes(n)),
+            None => Stamp::of_artwork(dir).map(ArtworkKey::Saved),
+        }
+    }
+}
+
 /// What the app last knew of one of a folder's files.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Record {
     /// The file as the app last wrote or read it.
     stamp: Option<Stamp>,
-    /// The artwork it is a copy of, by its folder's name, and that artwork's stamp when the two
+    /// The artwork it is a copy of, by its folder's name, and what that artwork was when the two
     /// were the same: none for a file that is no artwork's now (it comes in again if it changes).
     artwork: Option<String>,
-    artwork_stamp: Option<Stamp>,
+    artwork_key: Option<ArtworkKey>,
+    /// The name (as a file's) of the artwork as it was written there under it or brought in from
+    /// it: the artwork renamed since, the file is renamed with it.
+    named: Option<String>,
     /// A time-lapse video the app put there.
     video: bool,
 }
@@ -181,10 +213,14 @@ impl Records {
                 let size = number(size).and_then(|s| u64::try_from(s).ok())?;
                 Some(Stamp { size, modified: number(modified)? })
             };
+            let changes = entry.get("artwork_changes").and_then(serde_json::Value::as_u64);
             let record = Record {
                 stamp: stamp("size", "modified_ms"),
                 artwork: entry.get("artwork").and_then(serde_json::Value::as_str).map(str::to_owned),
-                artwork_stamp: stamp("artwork_size", "artwork_modified_ns"),
+                artwork_key: changes
+                    .map(ArtworkKey::Changes)
+                    .or_else(|| stamp("artwork_size", "artwork_modified_ns").map(ArtworkKey::Saved)),
+                named: entry.get("named").and_then(serde_json::Value::as_str).map(str::to_owned),
                 video: entry.get("video").and_then(serde_json::Value::as_bool).unwrap_or(false),
             };
             if record.stamp.is_some() || record.artwork.is_some() {
@@ -209,9 +245,18 @@ impl Records {
                 if let Some(a) = &r.artwork {
                     entry.insert("artwork".into(), a.clone().into());
                 }
-                if let Some(s) = r.artwork_stamp {
-                    entry.insert("artwork_size".into(), s.size.into());
-                    entry.insert("artwork_modified_ns".into(), s.modified.into());
+                match r.artwork_key {
+                    Some(ArtworkKey::Changes(n)) => {
+                        entry.insert("artwork_changes".into(), n.into());
+                    }
+                    Some(ArtworkKey::Saved(s)) => {
+                        entry.insert("artwork_size".into(), s.size.into());
+                        entry.insert("artwork_modified_ns".into(), s.modified.into());
+                    }
+                    None => {}
+                }
+                if let Some(n) = &r.named {
+                    entry.insert("named".into(), n.clone().into());
                 }
                 if r.video {
                     entry.insert("video".into(), true.into());
@@ -373,6 +418,18 @@ struct Told {
     told: bool,
     /// Not taken by the app yet.
     untold: Option<String>,
+}
+
+/// What a save of an artwork does in a folder ([`Folders::file_for`]).
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// Nothing: the folder has it as it is.
+    Nothing,
+    /// The package written under this name.
+    Write(String),
+    /// Its file renamed from `from` to `to` (it was written under the name `was`), then the
+    /// package written there.
+    Rename { from: String, to: String, was: String },
 }
 
 /// What a piece of work came to.
@@ -614,13 +671,42 @@ impl Folders {
         let Some((access, work)) = self.ways() else { return Outcome::Failed };
         // what it is as saved, before the package is made: one saved again meanwhile counts as
         // changed here, so it is never taken for the package's
-        let Some(stamp) = Stamp::of_artwork(dir) else { return Outcome::Done };
+        let Some(key) = ArtworkKey::of(dir) else { return Outcome::Done };
         let _working = locked(&self.working);
         let Some(listing) = self.list(&*access, target) else { return Outcome::Failed };
         let mut records = Records::read(target);
         let id = folder_name(dir);
         let base = crate::project::export_file_name(artwork_name(dir), true);
-        let file = Self::file_for(&mut records, &listing, &id, &base);
+        let (file, named) = match Self::file_for(&mut records, &listing, &id, &base, key) {
+            Plan::Nothing => {
+                if records != Records::read(target) {
+                    records.write(target);
+                }
+                return Outcome::Done;
+            }
+            Plan::Write(file) => (file, base.clone()),
+            Plan::Rename { from, to, was } => match access.rename(target.location.clone(), from.clone(), to) {
+                Ok(entry) => {
+                    log::info!("{from} renamed {} in the folder of {}", entry.name, target.key);
+                    if let Some(mut r) = records.files.remove(&from) {
+                        r.stamp = Some(Stamp::of(&entry));
+                        records.files.insert(entry.name.clone(), r);
+                    }
+                    records.write(target);
+                    (entry.name, base.clone())
+                }
+                Err(FolderError::Unreachable { reason }) => {
+                    self.unreachable(&reason);
+                    return Outcome::Failed;
+                }
+                // a folder that can't rename it: written on under the name it has, never as a
+                // second file (and renamed when it next can be)
+                Err(FolderError::Failed { reason }) => {
+                    log::warn!("renaming {from} in a plugin's folder: {reason}");
+                    (from, was)
+                }
+            },
+        };
         let staged = work.join(format!("{id}.{PACKAGE_EXTENSION}"));
         let maker = locked(&self.maker).clone();
         // (made from the artwork open, one that changed as it was read is tried again)
@@ -641,32 +727,73 @@ impl Folders {
         let _ = std::fs::remove_file(&staged);
         let Some(entry) = self.noted(written) else { return Outcome::Failed };
         log::info!("{} kept in the folder of {}", entry.name, target.key);
-        let record =
-            Record { stamp: Some(Stamp::of(&entry)), artwork: Some(id), artwork_stamp: Some(stamp), video: false };
+        let record = Record {
+            stamp: Some(Stamp::of(&entry)),
+            artwork: Some(id),
+            artwork_key: Some(key),
+            named: Some(named),
+            video: false,
+        };
         records.files.insert(entry.name, record);
         records.write(target);
         Outcome::Done
     }
 
-    /// The name the artwork `id` (named `base` for a file) goes under in a folder listed as
-    /// `listing`: its own while it is still named after it and unchanged there since it was
-    /// written, else one no file there or noted has (its own then let go, and what is there now no
-    /// artwork's: never written over, and brought in if it changes).
-    fn file_for(records: &mut Records, listing: &[FolderEntry], id: &str, base: &str) -> String {
-        let mine =
-            records.files.iter().find(|(_, r)| !r.video && r.artwork.as_deref() == Some(id)).map(|(n, _)| n.clone());
-        if let Some(mine) = mine {
-            let there = listing.iter().find(|e| e.name == mine);
-            let unchanged = there.is_none_or(|e| records.unchanged(e));
-            if unchanged && named_after(&mine, base, "_", PACKAGE_EXTENSION) {
-                return mine;
+    /// What a save of the artwork `id` (now `key`, named `base` as a file) does in a folder
+    /// listed as `listing`:
+    /// - its file there as the app left it: written over if the artwork changed since, renamed
+    ///   first if the artwork was, else left as it is (nothing written: a sync app would carry the
+    ///   same picture to every device again, newer by its time);
+    /// - its file there written since (another device): left for the gallery to bring in, unless the
+    ///   artwork changed here too, when it goes under a name of its own beside it;
+    /// - its file gone (taken away, or renamed on another device): not put back, unless the artwork
+    ///   changed here since, when it goes under a name of its own;
+    /// - none yet: under a name of its own (named after it, unless a file there or noted has that).
+    ///
+    /// A file it lets go of is no artwork's from then on: never written over, and brought in if it
+    /// changes.
+    fn file_for(records: &mut Records, listing: &[FolderEntry], id: &str, base: &str, key: ArtworkKey) -> Plan {
+        let fresh = |records: &Records| Plan::Write(records.fresh_name(listing, base, "_", PACKAGE_EXTENSION));
+        let mine = records
+            .files
+            .iter()
+            .find(|(_, r)| !r.video && r.artwork.as_deref() == Some(id))
+            .map(|(n, r)| (n.clone(), r.clone()));
+        let Some((mine, record)) = mine else { return fresh(records) };
+        // nothing changed here since the two were the same
+        let same_here = record.artwork_key == Some(key);
+        match listing.iter().find(|e| e.name == mine) {
+            Some(entry) if records.unchanged(entry) => {
+                let renamed = match &record.named {
+                    Some(named) => named != base,
+                    // (noted before names were)
+                    None => !named_after(&mine, base, "_", PACKAGE_EXTENSION),
+                };
+                if renamed {
+                    let to = records.fresh_name(listing, base, "_", PACKAGE_EXTENSION);
+                    let was = record.named.clone().unwrap_or_else(|| base.to_owned());
+                    if !to.eq_ignore_ascii_case(&mine) {
+                        return Plan::Rename { from: mine, to, was };
+                    }
+                }
+                if same_here { Plan::Nothing } else { Plan::Write(mine) }
             }
-            if let Some(r) = records.files.get_mut(&mine) {
-                r.artwork = None;
-                r.artwork_stamp = None;
+            there => {
+                // nothing changed here: written there since, it comes in over this one; gone, it
+                // isn't put back (nor, kept as its, at the next save as it was)
+                if same_here {
+                    if there.is_none() {
+                        log::info!("{mine} is no longer in a plugin's folder: not put back");
+                    }
+                    return Plan::Nothing;
+                }
+                if let Some(r) = records.files.get_mut(&mine) {
+                    r.artwork = None;
+                    r.artwork_key = None;
+                }
+                fresh(records)
             }
         }
-        records.fresh_name(listing, base, "_", PACKAGE_EXTENSION)
     }
 
     /// The video at `path`, of the artwork named `name`, put in `target`: over the one put there
@@ -688,7 +815,7 @@ impl Folders {
         };
         let written = access.write_whole(target.location.clone(), file, path.to_string_lossy().into_owned());
         if let Some(entry) = self.noted(written) {
-            let record = Record { stamp: Some(Stamp::of(&entry)), artwork: None, artwork_stamp: None, video: true };
+            let record = Record { stamp: Some(Stamp::of(&entry)), video: true, ..Record::default() };
             records.files.insert(entry.name, record);
             records.write(target);
         }
@@ -721,19 +848,24 @@ impl Folders {
         let Some(listing) = self.list(access, target) else { return brought };
         let mut records = Records::read(target);
         let root = PathBuf::from(store.root());
-        let packages = listing.iter().filter(|e| {
-            let ext = Path::new(&e.name).extension().map(|x| x.to_string_lossy().to_lowercase());
-            !e.name.starts_with('.') && ext.is_some_and(|x| BROUGHT_EXTENSIONS.contains(&x.as_str()))
-        });
+        let packages: Vec<&FolderEntry> = listing
+            .iter()
+            .filter(|e| {
+                let ext = Path::new(&e.name).extension().map(|x| x.to_string_lossy().to_lowercase());
+                !e.name.starts_with('.') && ext.is_some_and(|x| BROUGHT_EXTENSIONS.contains(&x.as_str()))
+            })
+            .collect();
+        follow_renames(&mut records, &listing, &packages);
         for entry in packages {
             if records.unchanged(entry) {
                 continue;
             }
             let record = records.files.get(&entry.name).cloned().unwrap_or_default();
             let local = record.artwork.as_deref().and_then(|id| find_artwork(&root, id));
-            // the gallery's copy, if it is as it was when the two were the same, and isn't open
+            // the gallery's copy, if it is as it was when the two were the same (what it holds, not
+            // its being saved since: #441), and isn't open
             let unchanged = local.as_deref().is_some_and(|d| {
-                record.artwork_stamp.is_some() && Stamp::of_artwork(d) == record.artwork_stamp && !is_open(d)
+                record.artwork_key.is_some() && ArtworkKey::of(d) == record.artwork_key && !is_open(d)
             });
             let ext = Path::new(&entry.name).extension().map_or_else(String::new, |x| x.to_string_lossy().into_owned());
             let staged = work.join(format!("incoming.{ext}"));
@@ -759,12 +891,7 @@ impl Folders {
                     store.put_in_place_of(old, &new);
                     let _ = std::fs::remove_dir_all(old);
                     brought.updated += 1;
-                    Record {
-                        stamp: Some(Stamp::of(entry)),
-                        artwork: Some(folder_name(&new)),
-                        artwork_stamp: Stamp::of_artwork(&new),
-                        video: false,
-                    }
+                    brought_record(entry, &new)
                 }),
                 // changed on both sides: kept both, what came as a copy beside the gallery's
                 (Some(_), false) => bring_package(store, &staged, &into, Some(COPY_NAMED)).map(|_| {
@@ -774,12 +901,7 @@ impl Folders {
                 // one the gallery doesn't have
                 (None, _) => bring_package(store, &staged, &root, None).map(|new| {
                     brought.added += 1;
-                    Record {
-                        stamp: Some(Stamp::of(entry)),
-                        artwork: Some(folder_name(&new)),
-                        artwork_stamp: Stamp::of_artwork(&new),
-                        video: false,
-                    }
+                    brought_record(entry, &new)
                 }),
             };
             let _ = std::fs::remove_file(&staged);
@@ -847,6 +969,44 @@ fn work_on(me: &Weak<Folders>) {
         }
         drop(queue);
         folders.ready.notify_all();
+    }
+}
+
+/// What the app knows of the folder's file `entry` once it came into the gallery as the artwork
+/// in `dir`: the two the same as they are now.
+fn brought_record(entry: &FolderEntry, dir: &Path) -> Record {
+    Record {
+        stamp: Some(Stamp::of(entry)),
+        artwork: Some(folder_name(dir)),
+        artwork_key: ArtworkKey::of(dir),
+        named: Some(crate::project::export_file_name(artwork_name(dir), true)),
+        video: false,
+    }
+}
+
+/// Files of an artwork's renamed in the folder as they were, by another device whose artwork was
+/// renamed (a sync app carries a rename across as one, its size and time kept), followed: the
+/// app's note of the file goes with it, and nothing comes in. Only where it can be told for sure:
+/// a file the app noted gone, and one package it never had there just as that one was.
+fn follow_renames(records: &mut Records, listing: &[FolderEntry], packages: &[&FolderEntry]) {
+    let gone: Vec<String> = records
+        .files
+        .iter()
+        .filter(|(name, r)| r.artwork.is_some() && !r.video && !listing.iter().any(|e| &e.name == *name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let new: Vec<&FolderEntry> = packages.iter().copied().filter(|e| !records.files.contains_key(&e.name)).collect();
+    for entry in &new {
+        let stamp = Some(Stamp::of(entry));
+        let was: Vec<String> =
+            gone.iter().filter(|g| records.files.get(*g).is_some_and(|r| r.stamp == stamp)).cloned().collect();
+        let newcomers = new.iter().filter(|e| Some(Stamp::of(e)) == stamp).count();
+        if let ([was], 1) = (was.as_slice(), newcomers)
+            && let Some(record) = records.files.remove(was)
+        {
+            log::info!("{was} renamed {} in a plugin's folder: followed", entry.name);
+            records.files.insert(entry.name.clone(), record);
+        }
     }
 }
 
@@ -991,6 +1151,31 @@ impl FolderAccess for PlainFolderAccess {
             return Err(FolderError::Failed { reason: format!("{name} isn't a file's name") });
         }
         Self::copy_whole(&folder.join(name), Path::new(&to))
+    }
+
+    fn rename(&self, location: String, from: String, to: String) -> Result<FolderEntry, FolderError> {
+        let folder = Self::folder(&location)?;
+        for name in [&from, &to] {
+            if !Self::plain(name) {
+                return Err(FolderError::Failed { reason: format!("{name} isn't a file's name") });
+            }
+        }
+        let old = folder.join(&from);
+        if !old.is_file() {
+            return Err(FolderError::Failed { reason: format!("{from} isn't there") });
+        }
+        // never over a file there (names alike but for case are one, as most folders take them)
+        let entries = std::fs::read_dir(&folder).map_err(|e| FolderError::Unreachable { reason: e.to_string() })?;
+        let taken = entries.filter_map(Result::ok).any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name != from && name.eq_ignore_ascii_case(&to)
+        });
+        if taken {
+            return Err(FolderError::Failed { reason: format!("{to} is there already") });
+        }
+        let new = folder.join(&to);
+        std::fs::rename(&old, &new).map_err(|e| FolderError::Failed { reason: e.to_string() })?;
+        Self::entry(&new).ok_or_else(|| FolderError::Failed { reason: format!("{to} wasn't found once renamed") })
     }
 }
 

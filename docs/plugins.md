@@ -1405,10 +1405,15 @@ All the rest is the app's, the same on every platform:
   thread of its own: from the artwork while it is open and nothing is under way on it (a stroke, a
   transform; never cutting one short), else from its folder. It is written beside its name and put
   in its place only once whole, so a write cut short leaves the last one. It is named after the
-  artwork as Share names it (`Dragon.procraft`, then `Dragon_2.procraft` for another of that name),
-  under its new name once renamed. A file there that changed since the app wrote it (another device
-  wrote it), or that the app never wrote, is never written over: the artwork goes under a name of its
-  own beside it. Its time-lapse goes in as far as it is made into videos.
+  artwork as Share names it (`Dragon.procraft`, then `Dragon_2.procraft` for another of that name);
+  renamed, its file there is renamed with it (a folder that can't rename it keeps it under the name it
+  has: never a second file). Whether it changed goes by what it holds (its layers, their settings, its
+  name), not by its being saved: one opened and left as it was isn't written there again. A file
+  there that changed since the app wrote it (another device wrote it) is never written over: while
+  nothing changed here, the artwork waits for it to come in; changed here too, it goes under a name
+  of its own beside it. Nor is a file the app never wrote ever written over, or one taken out of the
+  folder (or renamed on another device) put back unless the artwork changed here since. Its
+  time-lapse goes in as far as it is made into videos.
 - **`video_exported`**, asked after a time-lapse video is exported: the folder a copy goes into too,
   as `Dragon time-lapse.mp4`, over the one the app put there before if that is as it was, else beside
   it (`Dragon time-lapse 2.mp4`).
@@ -1417,7 +1422,9 @@ All the rest is the app's, the same on every platform:
   wrote or read it comes in over the gallery's copy, in its place, if that copy didn't change here
   meanwhile and isn't open; if both changed, the gallery's stays as it is and what came is added
   beside it as a copy, `Dragon (from folder)`. One the app never had comes in as a new artwork, and
-  one deleted from the gallery comes back only once it changes there.
+  one deleted from the gallery comes back only once it changes there. A file renamed there as it was
+  (another device's artwork renamed, the rename carried across by a sync app) is followed rather than
+  brought in again.
 
 Nothing in a folder is ever taken away by the app. What it wrote there and read from there is noted
 with the plugin (beside the folder picked, and forgotten with it). A folder that can't be reached, as

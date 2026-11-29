@@ -30,6 +30,16 @@ class SystemFoldersTest {
     }
 
     @Test
+    fun aRenameNeverGoesOverAnotherFile() {
+        val names = listOf("1.procraft", "Wyvern.procraft", "notes.txt")
+        assertFalse(SystemFolders.renameTaken(names, "1.procraft", "2.procraft"))
+        assertTrue(SystemFolders.renameTaken(names, "1.procraft", "Wyvern.procraft"))
+        assertTrue("case aside, one file", SystemFolders.renameTaken(names, "1.procraft", "wyvern.PROCRAFT"))
+        // its own name in another case is no other file
+        assertFalse(SystemFolders.renameTaken(names, "1.procraft", "1.PROCRAFT"))
+    }
+
+    @Test
     fun thePermissionKeptIsToReadAndToWrite() {
         assertEquals(
             android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION,

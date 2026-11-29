@@ -857,6 +857,11 @@ impl ArtworkStore {
             return;
         };
         if let Some(o) = json.as_object_mut() {
+            // (a change of it, as a plugin's folder counts them: see `ArtworkFile::changes`)
+            if o.get("name").and_then(serde_json::Value::as_str) != Some(name.trim()) {
+                let changes = o.get("changes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                o.insert("changes".into(), changes.saturating_add(1).into());
+            }
             o.insert("name".into(), name.trim().into());
             // written whole or not at all: cut short, the artwork couldn't be opened
             let text = json.to_string();
