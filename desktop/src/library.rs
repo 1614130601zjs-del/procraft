@@ -1868,7 +1868,7 @@ impl Library {
         let at = cell.translate(vec2(slide, 0.0));
         let mut chose = None;
         if slide < 0.0 {
-            chose = swipe_buttons(ui, look, cell, key, pinned);
+            chose = swipe_buttons(ui, look, cell, slide, key, pinned);
         }
         // (only a click: a drag goes through to the list, which scrolls by itself)
         let response = ui.interact(at.intersect(cell), ui.scope_id().with(("brush", key)), Sense::click());
@@ -2251,7 +2251,23 @@ enum Swiped {
 
 /// A slid brush's buttons, filling its cell: Share, Duplicate and Delete; in the Recent set
 /// (`pinned` there or not) Find, Pin or Unpin, and Clear. Returns the one tapped.
-fn swipe_buttons(ui: &Ui, look: &mut Look, cell: Rect, key: (u32, u32), pinned: Option<bool>) -> Option<Swiped> {
+/// The buttons of a brush slid `slide` points (left negative) off its `cell`, in their places there: only
+/// the part it has slid off shows, the rest under it hidden. (They showed whole under a brush slid at
+/// all, through its clear row: all but the brush in use's, so a slide showed them at once under its
+/// name and stroke rather than the brush going off them.)
+fn swipe_buttons(
+    ui: &Ui,
+    look: &mut Look,
+    cell: Rect,
+    slide: f32,
+    key: (u32, u32),
+    pinned: Option<bool>,
+) -> Option<Swiped> {
+    let shown = Rect::from_min_max(pos2((cell.right() + slide).max(cell.left()), cell.top()), cell.max);
+    if shown.width() <= 0.0 {
+        return None;
+    }
+    let painter = ui.painter_at(shown);
     let w = (cell.width() - SWIPE_GAP * 2.0) / 3.0;
     let buttons = match pinned {
         None => [
@@ -2273,20 +2289,15 @@ fn swipe_buttons(ui: &Ui, look: &mut Look, cell: Rect, key: (u32, u32), pinned: 
     for (i, (icon, label, fill, ink, does)) in buttons.into_iter().enumerate() {
         let rect =
             Rect::from_min_size(pos2(cell.left() + (w + SWIPE_GAP) * i as f32, cell.top()), vec2(w, cell.height()));
-        ui.painter().rect_filled(rect, 16, argb(fill));
+        painter.rect_filled(rect, 16, argb(fill));
         // 19 across, the label under it, the two in the middle (5 down)
         let middle = rect.center().y + 2.5;
-        look.icon(ui, icon, pos2(rect.center().x, middle - 9.5 - 1.0), 19.0, argb(ink));
-        text(
-            ui.painter(),
-            pos2(rect.center().x, middle + 1.0),
-            Align2::CENTER_TOP,
-            label,
-            14.0,
-            Weight::Medium,
-            argb(ink),
-        );
-        if ui.interact(rect, ui.scope_id().with(("swipe", key, i)), Sense::click()).clicked() {
+        look.icon_on(ui, &painter, icon, pos2(rect.center().x, middle - 9.5 - 1.0), 19.0, argb(ink));
+        text(&painter, pos2(rect.center().x, middle + 1.0), Align2::CENTER_TOP, label, 14.0, Weight::Medium, argb(ink));
+        let touched = rect.intersect(shown);
+        if touched.is_positive()
+            && ui.interact(touched, ui.scope_id().with(("swipe", key, i)), Sense::click()).clicked()
+        {
             chose = Some(does);
         }
     }
@@ -2352,6 +2363,11 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<Event>) {
+            self.frame_shapes(events);
+        }
+
+        /// [`Finger::frame`], with what it painted.
+        fn frame_shapes(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
             self.time += 1.0 / 60.0;
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 700.0))),
@@ -2365,6 +2381,7 @@ mod tests {
                 library.show(ui.ctx(), look, session, crate::panel::Hang::Button(button), &mut Vec::new());
             });
             output.textures_delta.clear();
+            output.shapes
         }
 
         fn touch(phase: TouchPhase, pos: Pos2) -> Event {
@@ -3380,6 +3397,55 @@ mod tests {
         assert_eq!(f.library.highlighted, Some((picked.set, picked.index)));
         assert!(f.library.brush_rects.iter().all(|(k, _)| k.0 == picked.set));
         assert!(f.library.studio.is_none());
+    }
+
+    /// Discord (the library's swipes not animating): a brush slid part of the way shows its buttons
+    /// only where it has slid off them, never under its name and sample stroke (its row is clear but
+    /// for the brush in use's); let go short of a third of the way, it goes back and none show.
+    #[test]
+    fn a_brush_slid_part_way_shows_its_buttons_only_where_it_slid_off() {
+        let mut f = Finger::new();
+        let from = f.on_a_brush();
+        f.down(from);
+        let mut at = from;
+        for _ in 0..8 {
+            at += vec2(-10.0, 0.0);
+            f.to(at);
+        }
+        let shapes = f.frame_shapes(Vec::new());
+        let (key, slide) = f.library.slid.iter().find(|(_, s)| **s < -20.0).map(|(k, s)| (*k, *s)).expect("slid");
+        let cell = f.library.brush_rects.iter().find(|(k, _)| *k == key).map(|(_, r)| *r).expect("its row");
+        let buttons: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if [argb(SWIPE_FILL), argb(SWIPE_DELETE)].contains(&r.fill)
+                        && cell.expand(1.0).contains_rect(r.rect) =>
+                {
+                    Some(c.clip_rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!buttons.is_empty(), "no buttons shown, slid {slide}");
+        for clip in &buttons {
+            assert!(
+                clip.left() >= cell.right() + slide - 0.01,
+                "a button shown from {} under a row slid to {}",
+                clip.left(),
+                cell.right() + slide
+            );
+        }
+        f.up(at);
+        for _ in 0..30 {
+            f.frame(Vec::new());
+        }
+        assert!(f.library.slid.is_empty() && f.library.swiped.is_none(), "{:?} {:?}", f.library.slid, f.library.swiped);
+        let shapes = f.frame_shapes(Vec::new());
+        assert!(
+            !shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == argb(SWIPE_DELETE))),
+            "buttons shown under a brush at rest"
+        );
     }
 
     #[test]

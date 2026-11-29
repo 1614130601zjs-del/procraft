@@ -1261,6 +1261,11 @@ private struct SwipeRow<Content: View>: View {
                         }
                     }
                 }
+                // only the part the brush has slid off shows, the rest under it hidden (they showed
+                // whole through its clear row, but the brush in use's)
+                .mask(alignment: .trailing) {
+                    Rectangle().frame(width: max(0, -offset))
+                }
             }
             content()
                 .offset(x: offset)

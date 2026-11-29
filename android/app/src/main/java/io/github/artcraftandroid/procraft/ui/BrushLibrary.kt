@@ -59,6 +59,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Rect
@@ -1185,13 +1187,32 @@ private fun SwipeBrush(
     var width by remember { mutableIntStateOf(0) }
     val reach = if (onPick == null) 0f else with(LocalDensity.current) { PickReach.toPx() }
     val offset = remember { Animatable(0f) }
+    // let go on the pick side: it springs back to rest without passing it
+    var fromPick by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     // read as the drag goes (the press may have shown the brush's menu since it began)
     val slidesNow by androidx.compose.runtime.rememberUpdatedState(slides)
-    LaunchedEffect(open, width) { offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle()) }
+    LaunchedEffect(open, width) {
+        if (open) fromPick = false
+        offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle())
+    }
+    val settle = {
+        fromPick = !open && offset.value > 0f
+        scope.launch { offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle()) }
+    }
+    // where the row is drawn, and the buttons it has slid off: only that much of them, at their
+    // places in the row
+    val slid = { swipeShownAt(offset.value, fromPick) }
+    val revealed = swipeButtonsFrom(slid(), width)
     Box(Modifier.fillMaxWidth().onSizeChanged { width = it.width }.clipToBounds()) {
-        if (offset.value < 0f) {
-            Row(Modifier.matchParentSize(), horizontalArrangement = Arrangement.spacedBy(SwipeGap)) {
+        if (revealed != null) {
+            Row(
+                Modifier.matchParentSize().drawWithContent {
+                    val from = swipeButtonsFrom(slid(), size.width.roundToInt()) ?: return@drawWithContent
+                    clipRect(left = from.toFloat()) { this@drawWithContent.drawContent() }
+                },
+                horizontalArrangement = Arrangement.spacedBy(SwipeGap),
+            ) {
                 for (a in actions) {
                     SwipeButton(a.icon, a.label, a.fill, a.ink, Modifier.weight(1f)) {
                         onOpen(false)
@@ -1201,11 +1222,12 @@ private fun SwipeBrush(
             }
         }
         Box(
-            Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }.pointerInput(open, width, reach, slides) {
+            Modifier.offset { IntOffset(slid(), 0) }.pointerInput(open, width, reach, slides) {
                 // a press held to the brush's menu isn't followed from then on (nor taken from the
                 // list, which scrolls with it)
                 if (!slides) return@pointerInput
                 detectHorizontalDragGestures(
+                    onDragStart = { fromPick = false },
                     onHorizontalDrag = { change, amount ->
                         if (!slidesNow) return@detectHorizontalDragGestures
                         change.consume()
@@ -1214,9 +1236,9 @@ private fun SwipeBrush(
                     onDragEnd = {
                         val (pick, opened) = brushSlideEnd(offset.value, width.toFloat(), reach, open, slidesNow)
                         if (pick) onPick?.invoke()
-                        if (opened == open) scope.launch { offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle()) } else onOpen(opened)
+                        if (opened == open) settle() else onOpen(opened)
                     },
-                    onDragCancel = { scope.launch { offset.animateTo(if (open) -width.toFloat() else 0f, Motion.swipeSettle()) } },
+                    onDragCancel = { settle() },
                 )
             },
         ) { content() }
@@ -1707,6 +1729,22 @@ internal fun draggedTogether(held: BrushInfo, picked: List<String>, selected: Bo
     val going = brushes.filter { b -> b.set == held.set && ("${b.set}-${b.index}" in picked || b.index == held.index) }
     return going.ifEmpty { listOf(held) }
 }
+
+/**
+ * Where a brush's row slid to [at] (pixels, left negative) is drawn, in whole pixels; [fromPick], let go on the pick
+ * side and springing back, never past rest (its spring would carry it a few pixels the other way).
+ */
+internal fun swipeShownAt(at: Float, fromPick: Boolean): Int =
+    if (at.isNaN()) 0 else (if (fromPick) at.coerceAtLeast(0f) else at).roundToInt()
+
+/**
+ * Where a brush's row [width] across, drawn [slid] pixels along (left negative), shows its buttons from: the part it
+ * has slid off, the rest under it hidden (none while it is at rest or slid right). They showed whole under a row
+ * that had slid at all, through its clear background (all but the brush in use's), so a swipe showed its buttons at
+ * once under the name and sample stroke rather than the row sliding off them, as the brush in use's did.
+ */
+internal fun swipeButtonsFrom(slid: Int, width: Int): Int? =
+    if (slid < 0 && width > 0) (width + slid).coerceIn(0, width) else null
 
 /**
  * Where a brush's row slid sideways by [amount] comes to from [at] (pixels, left negative): open as
