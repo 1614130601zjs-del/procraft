@@ -195,9 +195,12 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 }
                 landedAt = e.eventTime
                 tellPointer(e, i, "down")
-                if (isPalm(e, i)) {
+                // what the shared touches still hold of a pointer this event no longer has down lost
+                // its lift on the way (one that landed on a bar can lift where the canvas never hears)
+                val lost = s.touchPointers((0 until e.pointerCount).map { e.getPointerId(it).toULong() })
+                lost + if (isPalm(e, i)) {
                     palms += e.getPointerId(i)
-                    emptyList()
+                    emptyList<TouchCommand>()
                 } else {
                     val kind = kindOf(e, i)
                     // a pen's stroke goes by its lean only if its device says how it leans
@@ -511,7 +514,29 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
     override fun onDetachedFromWindow() {
         if (vm.penKeyHeard === penKeyHeard) vm.penKeyHeard = null
         if (vm.canvasTouch === passedTouch) vm.canvasTouch = null
+        letGoTouches()
         super.onDetachedFromWindow()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) letGoTouches()
+    }
+
+    /**
+     * The canvas no longer shown (the app gone to the background, or the view gone) with touches on
+     * it: they are let go as the system calling them off would, and their waits stop, so two fingers
+     * held there don't go on undoing out of sight.
+     */
+    private fun letGoTouches() {
+        removeCallbacks(touchTick)
+        palms.clear()
+        val s = session ?: return
+        try {
+            obey(s.touchCancel())
+        } catch (fault: io.github.artcraftandroid.procraft.core.InternalException) {
+            AppLog.e("touch", "letting the touches go failed in the core", fault)
+        }
     }
 
     override fun onGenericMotionEvent(e: MotionEvent): Boolean = penButton(e) || super.onGenericMotionEvent(e)

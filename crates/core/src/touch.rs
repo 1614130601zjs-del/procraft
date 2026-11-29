@@ -109,8 +109,9 @@ static PEN_PRESSURE: AtomicBool = AtomicBool::new(false);
 /// for a pen that gives none, which paints at full pressure from where it touched.
 const PEN_PRESSURE_WAIT_MS: f64 = 150.0;
 /// While the pen is near, fingers landing within this long (milliseconds) of each other make a
-/// gesture; one landing alone is a hand resting on the screen.
-const TOGETHER_MS: f64 = 100.0;
+/// gesture, as long as a gesture takes fingers joining it; one landing alone is a hand resting on
+/// the screen. Hands tap two fingers up to 200 apart, so a shorter wait lost taps after the pen.
+const TOGETHER_MS: f64 = 250.0;
 /// Two fingers parting while they close faster than this (their spread, as a part of where it
 /// started, a second) fit the canvas if it is pinched smaller than it fits; the speed is taken
 /// over this long (milliseconds) before they part.
@@ -1164,7 +1165,7 @@ impl CanvasSession {
             return self.pen_hover_ends();
         }
         let rest = held.split_off(1);
-        let mut out = self.take_down(id, kind, held.clone());
+        let mut out = self.take_new_down(id, kind, held.clone());
         if lifts {
             // a tap: a dot where it touched
             out.extend(self.take_up(id, if rest.is_empty() { held } else { rest }));
@@ -1240,7 +1241,7 @@ impl CanvasSession {
         drop(t);
         let rest = samples.split_off(from + 1);
         let pressed = samples.split_off(from);
-        let mut out = self.take_down(id, kind, pressed.clone());
+        let mut out = self.take_new_down(id, kind, pressed.clone());
         if lifts {
             // a tap whose pressure came only as it lifted: a dot where it pressed
             out.extend(self.lifted(id, if rest.is_empty() { pressed } else { rest }, false));
@@ -1615,6 +1616,13 @@ impl CanvasSession {
         self.take_input(mail::Input::Cancel)
     }
 
+    /// The pointers the platform has down on the canvas now, as an event of its lists them (told
+    /// as one lands): any other the touches still hold lost its lift on the way, and is let go as
+    /// one the platform took back. A lift lost so left two fingers held, undoing on and on.
+    pub fn touch_pointers(&self, ids: Vec<u64>) -> Vec<TouchCommand> {
+        self.take_input(mail::Input::Pointers(ids))
+    }
+
     /// Runs the waits (a hold, a repeat, an airbrush's next dab) that have run out by `now_ms`.
     pub fn touch_tick(&self, now_ms: f64) -> Vec<TouchCommand> {
         self.take_input(mail::Input::Tick(now_ms))
@@ -1643,8 +1651,73 @@ impl CanvasSession {
         }
     }
 
-    /// [`CanvasSession::touch_down`], as the touches take it (see [`mail`]).
-    pub(crate) fn take_down(&self, id: u64, kind: PointerKind, mut samples: Vec<PenSample>) -> Vec<TouchCommand> {
+    /// [`CanvasSession::touch_down`], as the touches take it (see [`mail`]). A pointer going down
+    /// that the touches still hold (platforms number pointers afresh, so a new touch takes an old
+    /// one's number) lost its last lift on the way: what that held is let go first, so the lift of
+    /// this touch lifts it, not a hand's touch long gone.
+    pub(crate) fn take_down(&self, id: u64, kind: PointerKind, samples: Vec<PenSample>) -> Vec<TouchCommand> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        let lost = Self::holds(&self.touches(), id);
+        let mut out = if lost { self.let_go_lost(id) } else { Vec::new() };
+        out.extend(self.take_new_down(id, kind, samples));
+        out
+    }
+
+    /// [`CanvasSession::touch_pointers`], as the touches take it (see [`mail`]).
+    pub(crate) fn take_pointers(&self, ids: &[u64]) -> Vec<TouchCommand> {
+        let lost: Vec<u64> = {
+            let t = self.touches();
+            let mut held: Vec<u64> = t
+                .down
+                .iter()
+                .map(|d| d.id)
+                .chain(t.palms.iter().copied())
+                .chain(t.palm_wait.as_ref().map(|(waiting, _, _)| *waiting))
+                .chain(t.pen_pointer)
+                .chain(t.pen_unpressed.map(|(pen, _)| pen))
+                .filter(|id| !ids.contains(id))
+                .collect();
+            held.sort_unstable();
+            held.dedup();
+            held
+        };
+        lost.into_iter().flat_map(|id| self.let_go_lost(id)).collect()
+    }
+
+    /// Whether the touches hold anything under pointer `id`: a touch down, a hand's touch, the
+    /// pen on the canvas or touching at no pressure.
+    fn holds(t: &Touches, id: u64) -> bool {
+        t.down.iter().any(|d| d.id == id)
+            || t.palms.contains(&id)
+            || t.palm_wait.as_ref().is_some_and(|(waiting, _, _)| *waiting == id)
+            || t.pen_pointer == Some(id)
+            || t.pen_unpressed.is_some_and(|(pen, _)| pen == id)
+    }
+
+    /// Pointer `id`'s lift never came: whatever the touches hold under it is let go, as one the
+    /// platform took back. The pen's is not taken for one just lifted (when it went is not known).
+    fn let_go_lost(&self, id: u64) -> Vec<TouchCommand> {
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            log::info!("a touch's lift never came: let go as the next input showed it gone");
+        }
+        {
+            let mut t = self.touches();
+            t.palms.retain(|palm| *palm != id);
+            if t.palm_wait.as_ref().is_some_and(|(waiting, _, _)| *waiting == id) {
+                t.palm_wait = None;
+            }
+            if t.pen_pointer == Some(id) {
+                t.pen_pointer = None;
+            }
+        }
+        self.lifted(id, Vec::new(), true)
+    }
+
+    /// A pointer goes down that the touches hold nothing of (see [`Self::take_down`]).
+    fn take_new_down(&self, id: u64, kind: PointerKind, mut samples: Vec<PenSample>) -> Vec<TouchCommand> {
         let Some(first) = last_of(&samples).copied() else { return Vec::new() };
         let mut t = self.touches();
         // a pen button held to erase is held, not pressed, once a touch comes meanwhile
@@ -3973,10 +4046,205 @@ mod tests {
         s.touch_down(5, PointerKind::Stylus, at(300.0, 100.0, 0.0));
         s.touch_up(5, at(360.0, 130.0, 50.0));
         assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, gone - 40.0)).is_empty());
-        s.touch_down(2, PointerKind::Finger, at(10.0, 10.0, gone + 200.0));
-        s.touch_move(2, at(60.0, 10.0, gone + 220.0));
-        assert!(s.touch_up(2, at(60.0, 10.0, gone + 240.0)).contains(&TouchCommand::StrokeEnded));
-        assert!(s.touch_up(1, at(100.0, 300.0, gone + 260.0)).is_empty());
+        s.touch_down(2, PointerKind::Finger, at(10.0, 10.0, gone + 300.0));
+        s.touch_move(2, at(60.0, 10.0, gone + 320.0));
+        assert!(s.touch_up(2, at(60.0, 10.0, gone + 340.0)).contains(&TouchCommand::StrokeEnded));
+        assert!(s.touch_up(1, at(100.0, 300.0, gone + 360.0)).is_empty());
+    }
+
+    /// Runs the touches' waits as they come due, up to `until` (ms), as the apps run them: what
+    /// they asked for.
+    fn wait_until(s: &CanvasSession, until: f64) -> Vec<TouchCommand> {
+        let mut out = Vec::new();
+        while let Some(due) = s.touch_deadline().filter(|due| *due <= until) {
+            out.extend(s.touch_tick(due));
+        }
+        out
+    }
+
+    fn undos(out: &[TouchCommand]) -> usize {
+        out.iter().filter(|c| **c == TouchCommand::Undo).count()
+    }
+
+    /// Two fingers tapped just after the pen lifts, or with it held over the canvas, landing as
+    /// far apart as hands land them: each tap undoes once (fingers landing up to 100 ms apart
+    /// did, and a tap 120 ms or more apart was taken for a hand: nothing).
+    #[test]
+    fn two_fingers_tapped_by_the_pen_undo_however_far_apart_hands_land_them() {
+        for gap in [0.0, 40.0, 90.0, 120.0, 160.0, 200.0, 240.0] {
+            for hovering in [false, true] {
+                let s = session();
+                s.touch_down(5, PointerKind::Stylus, at(300.0, 100.0, 0.0));
+                s.touch_move(5, at(340.0, 120.0, 20.0));
+                s.touch_up(5, at(360.0, 130.0, 50.0));
+                if hovering {
+                    s.set_touch_pen_hovering(true);
+                }
+                // a tenth of a second after the pen lifts
+                let from = 150.0;
+                let mut out = s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, from));
+                out.extend(s.touch_down(2, PointerKind::Finger, at(220.0, 300.0, from + gap)));
+                out.extend(wait_until(&s, from + gap + 90.0));
+                out.extend(s.touch_up(2, at(220.0, 300.0, from + gap + 90.0)));
+                out.extend(s.touch_up(1, at(100.0, 300.0, from + gap + 100.0)));
+                assert_eq!(undos(&out), 1, "{gap} ms apart, hovering {hovering}: {out:?}");
+                assert!(!out.contains(&TouchCommand::StrokeEnded), "{gap} ms apart: {out:?}");
+            }
+        }
+        // three fingers, the last landing 240 ms after the first: redo
+        let s = session();
+        s.set_touch_pen_hovering(true);
+        let mut out = s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 0.0));
+        out.extend(s.touch_down(2, PointerKind::Finger, at(220.0, 300.0, 200.0)));
+        out.extend(s.touch_down(3, PointerKind::Finger, at(340.0, 300.0, 240.0)));
+        for (id, x) in [(3, 340.0), (2, 220.0), (1, 100.0)] {
+            out.extend(s.touch_up(id, at(x, 300.0, 330.0)));
+        }
+        assert!(redid_once(&out), "{out:?}");
+        // fingers landing further apart than a gesture takes them are still the hand's
+        let s = session();
+        s.set_touch_pen_hovering(true);
+        let mut out = s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 0.0));
+        out.extend(s.touch_down(2, PointerKind::Finger, at(220.0, 300.0, 300.0)));
+        out.extend(s.touch_up(2, at(220.0, 300.0, 380.0)));
+        out.extend(s.touch_up(1, at(100.0, 300.0, 390.0)));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// A hand resting by the pen whose lifts never came (a platform dropped them), then two fingers
+    /// down on the same pointers' numbers, held still and lifted: they undo while held and not once
+    /// after (the hand's touches took their lifts, and they undid on and on, untouched).
+    #[test]
+    fn two_fingers_held_and_lifted_stop_undoing_though_a_hand_s_lifts_were_lost() {
+        let s = session();
+        s.set_touch_pen_hovering(true);
+        assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 0.0)).is_empty());
+        assert!(s.touch_down(2, PointerKind::Finger, at(200.0, 300.0, 400.0)).is_empty());
+        s.set_touch_pen_hovering(false);
+        pen_long_gone(&s);
+        let mut out = s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 2000.0));
+        out.extend(s.touch_down(2, PointerKind::Finger, at(220.0, 100.0, 2010.0)));
+        out.extend(wait_until(&s, 3000.0));
+        // held: from 650 ms on, every 120
+        assert_eq!(undos(&out), 3, "{out:?}");
+        let mut after = s.touch_up(2, at(220.0, 100.0, 3000.0));
+        after.extend(s.touch_up(1, at(100.0, 100.0, 3010.0)));
+        after.extend(wait_until(&s, 10_000.0));
+        assert_eq!(undos(&after), 0, "{after:?}");
+        let t = s.touches();
+        assert!(t.down.is_empty() && t.palms.is_empty() && t.palm_wait.is_none(), "touches left held");
+        drop(t);
+        assert_eq!(s.touch_deadline(), None);
+    }
+
+    /// A lone finger by the pen (a hand) whose lift never came, then a stroke on its number and a
+    /// finger tapped: the stroke ends and the tap does nothing (the hand's touch took the stroke's
+    /// lift, so the next finger made a two-finger gesture with a stroke long gone, and a one-finger
+    /// tap undid).
+    #[test]
+    fn a_hand_s_lost_lift_leaves_the_next_touches_their_own() {
+        let s = session();
+        s.set_touch_pen_hovering(true);
+        assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 0.0)).is_empty());
+        s.set_touch_pen_hovering(false);
+        pen_long_gone(&s);
+        s.touch_down(1, PointerKind::Finger, at(10.0, 10.0, 2000.0));
+        s.touch_move(1, at(60.0, 10.0, 2020.0));
+        assert!(s.touch_up(1, at(60.0, 10.0, 2040.0)).contains(&TouchCommand::StrokeEnded));
+        let mut out = s.touch_down(0, PointerKind::Finger, at(300.0, 300.0, 3000.0));
+        out.extend(s.touch_up(0, at(300.0, 300.0, 3050.0)));
+        out.extend(wait_until(&s, 5000.0));
+        assert_eq!(undos(&out), 0, "{out:?}");
+        assert!(s.touches().down.is_empty());
+    }
+
+    /// Two fingers tapped, one's lift lost on the way, then a finger landing alone (the platform
+    /// saying so as it lands) and held still: it picks a colour and undoes nothing (the lost finger
+    /// still counted, so the lone one undid on and on as two held). Then two fingers tapped undo.
+    #[test]
+    fn a_finger_whose_lift_was_lost_is_let_go_as_the_next_touch_lands() {
+        let s = session();
+        let mut out = s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 0.0));
+        out.extend(s.touch_down(2, PointerKind::Finger, at(220.0, 100.0, 10.0)));
+        out.extend(s.touch_up(1, at(100.0, 100.0, 100.0)));
+        assert_eq!(undos(&out), 1, "{out:?}");
+        // pointer 2's lift never comes; the platform's next touch has only pointer 1 down
+        let mut out = s.touch_pointers(vec![1]);
+        out.extend(s.touch_down(1, PointerKind::Finger, at(300.0, 300.0, 1000.0)));
+        out.extend(wait_until(&s, 3000.0));
+        assert_eq!(undos(&out), 0, "{out:?}");
+        assert!(out.iter().any(|c| matches!(c, TouchCommand::Pick { .. })), "held still, it picks: {out:?}");
+        out.extend(s.touch_up(1, at(300.0, 300.0, 3000.0)));
+        assert!(s.touches().down.is_empty());
+        let mut out = s.touch_pointers(vec![0]);
+        out.extend(s.touch_down(0, PointerKind::Finger, at(100.0, 100.0, 4000.0)));
+        out.extend(s.touch_pointers(vec![0, 1]));
+        out.extend(s.touch_down(1, PointerKind::Finger, at(220.0, 100.0, 4020.0)));
+        out.extend(s.touch_up(1, at(220.0, 100.0, 4100.0)));
+        out.extend(s.touch_up(0, at(100.0, 100.0, 4110.0)));
+        assert_eq!(undos(&out), 1, "{out:?}");
+        // the platform listing what the touches hold already changes nothing
+        let s = session();
+        s.set_touch_pen_hovering(true);
+        assert!(s.touch_pointers(vec![1]).is_empty());
+        assert!(s.touch_down(1, PointerKind::Finger, at(100.0, 300.0, 0.0)).is_empty());
+        assert!(s.touch_pointers(vec![1, 2]).is_empty());
+        s.touch_down(2, PointerKind::Finger, at(220.0, 300.0, 30.0));
+        assert!(s.touch_pointers(vec![1, 2]).is_empty());
+        let mut out = s.touch_up(2, at(220.0, 300.0, 100.0));
+        out.extend(s.touch_up(1, at(100.0, 300.0, 110.0)));
+        assert_eq!(undos(&out), 1, "{out:?}");
+    }
+
+    /// The pen's lift lost on the way, then two fingers tapped a second later, the first on the
+    /// pen's number (as Android numbers them) or not: they undo once, the pen's stroke taken back
+    /// (the pen counted as down for good, so every finger after it was a hand's, and no tap undid).
+    #[test]
+    fn fingers_after_a_pen_whose_lift_was_lost_undo() {
+        for pen in [0, 5] {
+            let s = session();
+            s.touch_down(pen, PointerKind::Stylus, at(300.0, 100.0, 0.0));
+            s.touch_move(pen, at(340.0, 120.0, 20.0));
+            let mut out = s.touch_pointers(vec![0]);
+            out.extend(s.touch_down(0, PointerKind::Finger, at(100.0, 300.0, 1000.0)));
+            out.extend(s.touch_pointers(vec![0, 1]));
+            out.extend(s.touch_down(1, PointerKind::Finger, at(220.0, 300.0, 1010.0)));
+            out.extend(s.touch_up(1, at(220.0, 300.0, 1100.0)));
+            out.extend(s.touch_up(0, at(100.0, 300.0, 1110.0)));
+            assert_eq!(undos(&out), 1, "pen {pen}: {out:?}");
+            assert!(!out.contains(&TouchCommand::StrokeEnded), "pen {pen}: {out:?}");
+            assert!(s.touches().pen_pointer.is_none() && s.touches().down.is_empty(), "pen {pen}");
+        }
+    }
+
+    /// Two fingers held still, undoing, then called off by the platform (all at once, as the
+    /// system taking the touch, or the app leaving the screen, does; or one by one): no undo comes
+    /// after, nothing is left held and nothing waits.
+    #[test]
+    fn two_fingers_held_and_called_off_stop_undoing() {
+        for one_by_one in [false, true] {
+            let s = session();
+            s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 0.0));
+            s.touch_down(2, PointerKind::Finger, at(220.0, 100.0, 10.0));
+            assert_eq!(undos(&wait_until(&s, 1000.0)), 3, "one by one {one_by_one}");
+            let mut after = if one_by_one {
+                let mut out = s.touch_cancel_one(2);
+                out.extend(s.touch_cancel_one(1));
+                out
+            } else {
+                s.touch_cancel()
+            };
+            after.extend(wait_until(&s, 10_000.0));
+            assert_eq!(undos(&after), 0, "one by one {one_by_one}: {after:?}");
+            assert!(s.touches().down.is_empty(), "one by one {one_by_one}");
+            assert_eq!(s.touch_deadline(), None, "one by one {one_by_one}");
+            // the next two fingers tapped undo once
+            let mut out = s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 11_000.0));
+            out.extend(s.touch_down(2, PointerKind::Finger, at(220.0, 100.0, 11_010.0)));
+            out.extend(s.touch_up(2, at(220.0, 100.0, 11_100.0)));
+            out.extend(s.touch_up(1, at(100.0, 100.0, 11_110.0)));
+            assert_eq!(undos(&out), 1, "one by one {one_by_one}: {out:?}");
+        }
     }
 
     #[test]

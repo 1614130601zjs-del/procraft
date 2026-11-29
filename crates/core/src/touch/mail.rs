@@ -31,6 +31,7 @@ pub(crate) enum Input {
     Up(u64, Vec<PenSample>),
     CancelOne(u64),
     Cancel,
+    Pointers(Vec<u64>),
     Tick(f64),
     /// Something told between touches that the touches go by (whether the pen says how it leans,
     /// a tool's touch), which input kept before it is taken without.
@@ -45,7 +46,7 @@ impl Input {
             Input::Down(_, _, samples) | Input::Move(_, samples) | Input::Up(_, samples) => last(samples),
             Input::Moves(moves) => moves.iter().filter_map(|m| last(&m.samples)).reduce(f64::max),
             Input::Tick(ms) => Some(*ms),
-            Input::CancelOne(_) | Input::Cancel | Input::Told(_) => None,
+            Input::CancelOne(_) | Input::Cancel | Input::Pointers(_) | Input::Told(_) => None,
         }
     }
 }
@@ -136,6 +137,7 @@ impl CanvasSession {
             Input::Up(id, samples) => self.take_up(id, samples),
             Input::CancelOne(id) => self.take_cancel_one(id),
             Input::Cancel => self.take_cancel(),
+            Input::Pointers(ids) => self.take_pointers(&ids),
             Input::Tick(ms) => self.take_tick(ms),
             Input::Told(told) => {
                 told(self);
