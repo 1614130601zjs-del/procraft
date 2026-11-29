@@ -959,6 +959,24 @@ impl Clone for OutsideSlot {
     }
 }
 
+/// An outside engine that is handed the path and lays nothing: a copy of an engine's stroke,
+/// taken on to see where its path would go (see [`StrokeBuilder::outside_ahead`]).
+#[derive(Debug)]
+struct Unseen;
+
+impl OutsideEngine for Unseen {
+    fn add(&mut self, _: &[Sample]) -> Vec<Stamp> {
+        Vec::new()
+    }
+
+    fn finish(&mut self) -> Vec<Stamp> {
+        Vec::new()
+    }
+}
+
+/// The most stamps an outside engine's stroke shows ahead of what it has laid.
+const MOST_AHEAD: usize = 4096;
+
 /// Builds one stroke. Feed it samples in canvas pixels as they arrive ([`StrokeBuilder::add`]
 /// returns the stamps to draw now), then [`StrokeBuilder::finish`] for the final stamps, which
 /// include the end taper and the catch-up to where the pen lifted.
@@ -1468,6 +1486,69 @@ impl StrokeBuilder {
         stamps
     }
 
+    /// What an outside engine's stroke shows ahead of what it has laid, the engine handed none of
+    /// it: the path its smoothing still holds back as it would settle were the stroke to end now,
+    /// on to the input (and on through `samples`, predicted), laid with the engine's newest stamp
+    /// again, as far apart as its last two (a tenth of its width before it has two); before it has
+    /// laid any, round stamps of the stroke's size from where it began (drawn with the engine's
+    /// tip). Without it the stroke showed only what smoothing had settled: as far behind the pen as
+    /// stabilisation and motion filtering hold the input back (at the most, nothing for its first
+    /// half second), where the app's own brushes show the stroke on to the pen.
+    fn outside_ahead(&self, samples: &[Sample]) -> Vec<Stamp> {
+        let Some(outside) = self.outside.0.as_ref().filter(|o| !o.ended) else { return Vec::new() };
+        let mut ahead = self.clone();
+        ahead.quiet = true;
+        ahead.outside = OutsideSlot(Some(Outside {
+            engine: Box::new(Unseen),
+            stamps: Vec::new(),
+            settled: outside.settled.clone(),
+            length: outside.length,
+            last: outside.last,
+            ended: false,
+        }));
+        let mut none = Vec::new();
+        for s in samples.iter().filter(|s| s.is_finite()) {
+            ahead.push(*s, &mut none);
+        }
+        ahead.average_on(&mut none);
+        ahead.stream_on(&mut none);
+        ahead.stabilise_on(&mut none);
+        let mut path: Vec<Vec2> =
+            ahead.outside.0.as_ref().map_or_else(Vec::new, |o| o.settled.iter().map(|p| p.pos).collect());
+        if let Some(input) = ahead.last_sample.filter(|_| !ahead.averaged.mirrored) {
+            path.push(input.pos);
+        }
+        let mut path = path.into_iter().filter(|p| p.x.is_finite() && p.y.is_finite());
+        let mut out = Vec::new();
+        let (newest, gap) = match outside.stamps.last() {
+            Some(&newest) => {
+                let before = outside.stamps.len().checked_sub(2).and_then(|i| outside.stamps.get(i));
+                (newest, before.map_or(newest.radius * 0.2, |b| b.center.distance(newest.center)))
+            }
+            // (none laid yet: from where the path begins)
+            None => {
+                let Some(first) = path.next() else { return out };
+                let radius = (self.diameter * 0.5).max(0.5);
+                out.push(Stamp::round(first, radius, 1.0));
+                (Stamp::round(first, radius, 1.0), radius * 0.2)
+            }
+        };
+        let gap = if gap.is_finite() { gap.max(0.5) } else { 1.0 };
+        let (mut at, mut left) = (newest.center, gap);
+        for to in path {
+            let mut seg = at.distance(to);
+            while seg >= left && out.len() < MOST_AHEAD {
+                at = at.lerp(to, left / seg);
+                out.push(Stamp { center: at, ..newest });
+                seg -= left;
+                left = gap;
+            }
+            left -= seg;
+            at = to;
+        }
+        out
+    }
+
     /// The outside engine's stroke ends: what smoothing still holds settled and handed over, on to
     /// where the pen lifted (as the app's own strokes end, unless motion filtering leaves the end
     /// short of the pen), then the engine's last stamps.
@@ -1773,10 +1854,11 @@ impl StrokeBuilder {
     }
 
     /// As [`StrokeBuilder::preview`], and on from the path to the input itself: all the stroke
-    /// shows ahead of what is drawn for good.
+    /// shows ahead of what is drawn for good (an outside engine's, see
+    /// [`StrokeBuilder::outside_ahead`]).
     pub fn preview_to_input(&mut self, samples: &[Sample]) -> Vec<Stamp> {
         if self.is_outside() {
-            return Vec::new();
+            return self.outside_ahead(samples);
         }
         let mut ahead = self.open_copy(self.placed.len());
         let mut out = ahead.add(samples);
@@ -7225,6 +7307,92 @@ mod tests {
         let middle: Vec<f32> =
             points.iter().filter(|s| s.pos.x > 164.0 && s.pos.x < 576.0).map(|s| (s.pos.y - 100.0).abs()).collect();
         middle.iter().sum::<f32>() / middle.len().max(1) as f32
+    }
+
+    /// An outside engine that lays a round stamp 10 pixels across at each point it is handed,
+    /// counting them.
+    #[derive(Debug)]
+    struct Dabbing(Arc<std::sync::Mutex<usize>>);
+
+    impl OutsideEngine for Dabbing {
+        fn add(&mut self, samples: &[Sample]) -> Vec<Stamp> {
+            *self.0.lock().unwrap() += samples.len();
+            samples.iter().map(|s| Stamp::round(s.pos, 5.0, 1.0)).collect()
+        }
+
+        fn finish(&mut self) -> Vec<Stamp> {
+            Vec::new()
+        }
+    }
+
+    /// Discord (a Krita eraser lagging under the stabiliser): an outside engine's stroke that the
+    /// app's stabilisation holds back shows the path it holds back on to the pen, laid with the
+    /// engine's newest stamp again as far apart as its last two (before the engine has laid any,
+    /// round stamps of the stroke's size), the engine handed none of it. It showed only what the
+    /// engine had laid, as far behind the pen as stabilisation held it: at the most, nothing for
+    /// the stroke's first half second.
+    #[test]
+    fn an_outside_engines_stroke_shows_what_smoothing_holds_back_on_to_the_pen() {
+        // a line along y = 100, 3 pixels a sample at 240 a second, 4 samples a frame, a second long
+        let at =
+            |i: usize| Sample::at(Vec2::new(20.0 + 3.0 * i as f32, 100.0), 0.7, 1000.0 + i as f64 * 1000.0 / 240.0);
+        for stabilization in [0.0, 0.5, 1.0] {
+            let handed = Arc::new(std::sync::Mutex::new(0));
+            let input = InputSettings { stabilization, ..InputSettings::default() };
+            let mut b = StrokeBuilder::new(plain(), 20.0, Pointer::Stylus)
+                .with_input(input)
+                .with_engine(Box::new(Dabbing(Arc::clone(&handed))));
+            b.add(&[at(0)]);
+            for f in 0..60 {
+                b.add(&(f * 4 + 1..=f * 4 + 4).map(at).collect::<Vec<_>>());
+                let pen = at(f * 4 + 4).pos.x;
+                let stamps = b.stamps();
+                let laid = stamps.last().map_or(0.0, |s| s.center.x);
+                // (the engine's own last two stamps' gap, or a tenth of the stroke's size)
+                let own = match stamps.as_slice() {
+                    [.., a, z] => a.center.distance(z.center),
+                    [one] => one.radius * 0.2,
+                    [] => 2.0,
+                };
+                let count = *handed.lock().unwrap();
+                let ahead = b.preview_to_input(&[]);
+                assert_eq!(
+                    *handed.lock().unwrap(),
+                    count,
+                    "stabilisation {stabilization}: the engine was handed the tip"
+                );
+                let shown = ahead.last().map_or(laid, |s| s.center.x);
+                if f % 10 == 9 {
+                    eprintln!(
+                        "stabilisation {stabilization}, {} ms in: the engine laid {} stamps, to {:.0} px behind the pen; \
+                         the stroke shows to {:.0} behind ({} stamps ahead)",
+                        (f + 1) * 1000 / 60,
+                        stamps.len(),
+                        pen - laid,
+                        pen - shown,
+                        ahead.len()
+                    );
+                }
+                assert!(
+                    pen - shown <= own + 0.5,
+                    "stabilisation {stabilization}, frame {f}: shown {} behind",
+                    pen - shown
+                );
+                assert!(ahead.iter().all(|s| (s.center.y - 100.0).abs() < 0.5), "{ahead:?}");
+                // with the engine's stamp, as far apart as its own; before it has one, the stroke's size
+                let radius = if stamps.is_empty() { 10.0 } else { 5.0 };
+                assert!(ahead.iter().all(|s| s.radius == radius), "frame {f}: {ahead:?}");
+                for pair in ahead.windows(2) {
+                    let gap = pair[0].center.distance(pair[1].center);
+                    assert!((gap - own).abs() < 0.05, "frame {f}: {gap} apart, the engine's {own}");
+                }
+                if stabilization >= 1.0 && f == 59 {
+                    assert!(pen - laid > 30.0, "held back {} px", pen - laid);
+                }
+            }
+            b.finish();
+            assert!(b.preview_to_input(&[]).is_empty(), "ended, nothing shows ahead");
+        }
     }
 
     #[test]

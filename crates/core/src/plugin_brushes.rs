@@ -2038,6 +2038,165 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Discord (Krita brushes on, the eraser lagging with the stabiliser on): a pen's straight
+    /// stroke given a frame at a time (4 samples a frame at 240 a second), each frame drawn, with
+    /// the app's own brush and with a Krita brush, each as the brush, as the eraser and by the pen's
+    /// eraser end, at no stabilisation and the most: how long each frame takes, and how far behind
+    /// the pen the stroke shows (the composite read along its line). A Krita brush's stroke, as
+    /// brush or eraser, shows on to the pen as the app's own does: it showed only what the
+    /// stabiliser had settled, the length of stroke it averages behind the pen.
+    #[test]
+    fn a_krita_eraser_keeps_up_with_its_brush_under_the_stabiliser() {
+        use std::time::Instant;
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let (w, h) = (1200_u32, 400_u32);
+        let s = crate::CanvasSession::new(w, h);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (w, h);
+            st.view = Some(procraft_engine::view::View::fit((w, h), (w, h)));
+            st.gpu = Some(gpu.clone());
+            st.ensure_canvas();
+        }
+        // the app's own brush in use, found again once the Krita set has come in before it
+        let own = s.current_brush().name;
+        let dir = std::env::temp_dir().join(format!("procraft-krita-eraser-{}", std::process::id()));
+        let (plugins, ..) = krita_on(&dir);
+        s.use_plugins(Arc::clone(&plugins));
+        let round = r#"<Brush type="auto_brush" spacing="0.05" useAutoSpacing="0" angle="0" density="1" randomness="0"><MaskGenerator type="circle" id="default" diameter="40" ratio="1" hfade="0.5" vfade="0.5" spikes="2" antialiasEdges="1"/></Brush>"#;
+        let brush = preset_png(&format!(
+            r#"<Preset name="Round" paintopid="paintbrush"><param name="brush_definition" type="string"><![CDATA[{round}]]></param></Preset>"#
+        ));
+        let read = crate::read_brushes(brush, Some("Round.kpp".to_owned())).unwrap();
+        s.make_engine_brushes(Arc::clone(&read), None);
+        let set = s.add_brushes_read(read, 0).unwrap();
+        let own = {
+            let st = s.shared.lock();
+            st.library
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != set as usize)
+                .find_map(|(i, e)| e.brushes.iter().position(|b| b.name == own).map(|at| (i as u32, at as u32)))
+                .unwrap()
+        };
+        // a blue layer to erase, a clear one above to paint black on, over the white paper
+        let filled = s.add_layer();
+        s.set_color(0.1, 0.2, 0.8);
+        assert!(s.fill_layer(filled));
+        let top = s.add_layer();
+        s.set_color(0.0, 0.0, 0.0);
+        let at = |i: usize| crate::PenSample {
+            x: 60.0 + 4.0 * i as f32,
+            y: 200.0,
+            pressure: 0.8,
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms: 1000.0 + i as f64 * 1000.0 / 240.0,
+            roll: 0.0,
+        };
+        // (as a frame draws it: what runs ahead of the stroke, then the canvas)
+        let render = |s: &crate::CanvasSession| {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            st.draw_ahead();
+            st.canvas.as_mut().unwrap().render(&gpu, &mut st.doc, None);
+            drop(gpu.device.poll(procraft_gpu::wgpu::PollType::wait_indefinitely()));
+        };
+        // the composite's row along the stroke
+        let row = |s: &crate::CanvasSession| {
+            let st = s.shared.lock();
+            let px = st.canvas.as_ref().unwrap().read_composite(&gpu).unwrap();
+            px[(200 * w as usize) * 4..(201 * w as usize) * 4].to_vec()
+        };
+        render(&s);
+        let before = row(&s);
+        // how far right the stroke shows along its row
+        let reach = |now: &[u8]| {
+            (0..w as usize).rev().find(|x| (0..3).any(|c| now[x * 4 + c].abs_diff(before[x * 4 + c]) > 40)).unwrap_or(0)
+                as f32
+        };
+        // each frame's time (ms) and how far behind the pen the stroke shows (a pen's eraser end
+        // erases whatever the tool)
+        let stroke = |what: &str,
+                      krita: bool,
+                      tool: crate::ToolKind,
+                      pointer: crate::PointerKind,
+                      stabilization: f32| {
+            let erasing = tool == crate::ToolKind::Erase || pointer == crate::PointerKind::StylusEraser;
+            let (brush_set, brush_index) = if krita { (set, 0) } else { own };
+            for t in [crate::ToolKind::Erase, crate::ToolKind::Paint] {
+                s.set_tool(t);
+                assert!(s.select_brush(brush_set, brush_index));
+            }
+            s.wait_for_look();
+            s.set_tool(tool);
+            assert!(s.select_layer(if erasing { filled } else { top }));
+            s.set_input_settings(stabilization, 0.0, 0.0, 0.0, true, Vec::new());
+            s.stroke_begin(pointer, vec![at(0)]);
+            render(&s);
+            let mut times = Vec::new();
+            let mut behind = Vec::new();
+            for f in 0..60 {
+                let t = Instant::now();
+                s.stroke_add((f * 4 + 1..=f * 4 + 4).map(at).collect());
+                render(&s);
+                times.push(t.elapsed().as_secs_f64() * 1e3);
+                if f >= 20 {
+                    behind.push(at(f * 4 + 4).x - reach(&row(&s)));
+                }
+            }
+            s.stroke_end(vec![]);
+            render(&s);
+            let ended = at(240).x - reach(&row(&s));
+            assert!(s.undo().is_some());
+            render(&s);
+            times.sort_by(f64::total_cmp);
+            behind.sort_by(f32::total_cmp);
+            let median = times[times.len() / 2];
+            let lag = behind[behind.len() / 2];
+            eprintln!(
+                "{what} at stabilisation {stabilization}: frames {median:.2} ms median, {:.2} worst; the stroke shows {lag:.0} \
+                 px behind the pen (at most {:.0}), {ended:.0} once lifted",
+                times[times.len() - 1],
+                behind[behind.len() - 1]
+            );
+            (median, lag)
+        };
+        let (pen, end) = (crate::PointerKind::Stylus, crate::PointerKind::StylusEraser);
+        let (paint, erase) = (crate::ToolKind::Paint, crate::ToolKind::Erase);
+        for stabilization in [0.0, 1.0] {
+            // (each warmed once)
+            stroke("warming", true, paint, pen, stabilization);
+            stroke("warming", true, erase, pen, stabilization);
+            let (_, own_lag) = stroke("the app's brush", false, paint, pen, stabilization);
+            let (_, own_erase_lag) = stroke("the app's brush as the eraser", false, erase, pen, stabilization);
+            let (paint_ms, paint_lag) = stroke("a Krita brush", true, paint, pen, stabilization);
+            let erasers = [
+                stroke("a Krita brush as the eraser", true, erase, pen, stabilization),
+                stroke("a Krita brush by the eraser end", true, paint, end, stabilization),
+            ];
+            // (the Krita brush's stroke shows on to the pen as the app's own does, give or take a
+            // dab of its 40 pixels)
+            let own = own_lag.max(own_erase_lag);
+            assert!(
+                paint_lag <= own + 40.0,
+                "stabilisation {stabilization}: the Krita brush {paint_lag} px behind, the app's {own}"
+            );
+            for (erase_ms, erase_lag) in erasers {
+                assert!(
+                    erase_ms <= paint_ms * 2.0 + 2.0,
+                    "stabilisation {stabilization}: the eraser's frames {erase_ms:.2} ms, the brush's {paint_ms:.2} ms"
+                );
+                assert!(
+                    erase_lag <= paint_lag + 12.0 && erase_lag <= own + 40.0,
+                    "stabilisation {stabilization}: the eraser shows {erase_lag} px behind, the brush {paint_lag}, the \
+                     app's {own}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A Krita colour smudge brush moves the paint it goes over: dragged from red into the clear, it
     /// lays the red where there was nothing, whatever the colour; within a selection, only inside it.
     #[test]
