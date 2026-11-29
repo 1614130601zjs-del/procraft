@@ -535,6 +535,53 @@ fn tablet_tilt((x, y): (f64, f64)) -> (f32, f32) {
     ((x.clamp(-1.0, 1.0) * 60.0) as f32, (-y.clamp(-1.0, 1.0) * 60.0) as f32)
 }
 
+/// What a Mac mouse event is to the middle button: its press, a drag with it held, its release, or
+/// none of those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum MacMiddle {
+    Down,
+    Held,
+    Up,
+    Other,
+}
+
+/// A Mac tablet pen's side buttons, from one event to the next. The tablet's driver gives each side
+/// button as a click of its own choosing. Given as the right button (or as no click) it is the
+/// pen's barrel button, which does what Pen button is set to; given as the middle button it is
+/// that button, which moves the canvas as the mouse's does, and no barrel press: it moved the
+/// canvas and switched to the eraser and back as well (#437).
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct MacSides {
+    /// The middle button went down and hasn't come up.
+    middle_down: bool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MacSides {
+    /// Follows an event that is `event` to the middle button: whether the middle button is down
+    /// with it (going down, held or coming up in it, or down since an earlier one).
+    fn follow(&mut self, event: MacMiddle) -> bool {
+        let down = self.middle_down || event != MacMiddle::Other;
+        self.middle_down = match event {
+            MacMiddle::Down | MacMiddle::Held => true,
+            MacMiddle::Up => false,
+            MacMiddle::Other => self.middle_down,
+        };
+        down
+    }
+}
+
+/// The pen flags of a Mac tablet's event with a side button held (`side`) as its tablet point says:
+/// the barrel's, unless the middle button is down with it, by the events so far (`middle`:
+/// [`MacSides::follow`]) or by the system (`middle_pressed`, asked only then: a side button's
+/// tablet point may come just before the click it gives).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mac_side_flags(side: bool, middle: bool, middle_pressed: impl FnOnce() -> bool) -> u32 {
+    if side && !middle && !middle_pressed() { FLAG_BARREL } else { 0 }
+}
+
 /// A Mac tablet's pen, which winit gives as the mouse: each mouse event a pen makes carries its
 /// tablet point (pressure, tilt, buttons), read by a monitor of the app's events that sees it
 /// before winit does; which end is near the tablet comes with its proximity. Unsafe as the
@@ -548,7 +595,12 @@ mod tablet_events {
     use block2::RcBlock;
     use objc2_app_kit::{NSEvent, NSEventButtonMask, NSEventMask, NSEventSubtype, NSEventType, NSPointingDeviceType};
 
-    use super::{FLAG_BARREL, MOUSE, MousePen};
+    use super::{MOUSE, MacMiddle, MacSides, MousePen};
+
+    /// The middle button's number in a mouse event.
+    const MIDDLE: isize = 2;
+    /// The middle button in the mouse's buttons pressed now.
+    const MIDDLE_PRESSED: usize = 1 << 2;
 
     pub fn watch() {
         let mask = NSEventMask::LeftMouseDown
@@ -565,9 +617,11 @@ mod tablet_events {
             | NSEventMask::TabletProximity;
         // the pen's end near the tablet is its eraser (as its proximity said)
         let eraser = Cell::new(false);
+        // and whether the middle button is down, which a side button may be given as
+        let sides = Cell::new(MacSides::default());
         let monitor = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: the system hands the monitor a live event, for as long as it runs
-            read(unsafe { event.as_ref() }, &eraser);
+            read(unsafe { event.as_ref() }, &eraser, &sides);
             event.as_ptr()
         });
         // SAFETY: the monitor gives back the event it was given, for winit to take as ever
@@ -580,8 +634,23 @@ mod tablet_events {
 
     /// A mouse or tablet event: the pen it comes from kept as what moves the mouse pointer, or
     /// none (the mouse's own event, or the pen gone from the tablet).
-    fn read(event: &NSEvent, eraser: &Cell<bool>) {
+    fn read(event: &NSEvent, eraser: &Cell<bool>, sides: &Cell<MacSides>) {
         let kind = event.r#type();
+        // the middle button, as the events of the mouse's other buttons say (a button's number is
+        // only asked of them)
+        let others = [NSEventType::OtherMouseDown, NSEventType::OtherMouseDragged, NSEventType::OtherMouseUp];
+        let to_middle = if !others.contains(&kind) || event.buttonNumber() != MIDDLE {
+            MacMiddle::Other
+        } else if kind == NSEventType::OtherMouseDown {
+            MacMiddle::Down
+        } else if kind == NSEventType::OtherMouseUp {
+            MacMiddle::Up
+        } else {
+            MacMiddle::Held
+        };
+        let mut state = sides.get();
+        let middle = state.follow(to_middle);
+        sides.set(state);
         // a subtype is only asked of a mouse's event (a tablet's own has none)
         let subtype =
             (kind != NSEventType::TabletPoint && kind != NSEventType::TabletProximity).then(|| event.subtype());
@@ -596,9 +665,10 @@ mod tablet_events {
             let (x, y) = super::tablet_tilt((tilt.x, tilt.y));
             let pen = MousePen { pressure: event.pressure().clamp(0.0, 1.0), eraser: eraser.get() };
             super::set_mouse_pen(Some((pen, Some(super::lean_of(x, y)))));
-            // a side button held is the barrel's
-            let sides = NSEventButtonMask::PenLowerSide | NSEventButtonMask::PenUpperSide;
-            super::pen_flags(MOUSE, if event.buttonMask().intersects(sides) { FLAG_BARREL } else { 0 });
+            // a side button held is the barrel's, unless it is given as the middle button
+            let side = event.buttonMask().intersects(NSEventButtonMask::PenLowerSide | NSEventButtonMask::PenUpperSide);
+            let pressed = || NSEvent::pressedMouseButtons() & MIDDLE_PRESSED != 0;
+            super::pen_flags(MOUSE, super::mac_side_flags(side, middle, pressed));
         } else {
             // the mouse or the trackpad moves the pointer
             super::set_mouse_pen(None);
@@ -1027,6 +1097,67 @@ pub(crate) mod tests {
         assert!(!eraser_end(901));
         pen_flags(902, FLAG_INVERTED);
         assert!(eraser_end(902));
+    }
+
+    /// A Mac tablet's side button its driver gives as the middle button moves the canvas, as the
+    /// mouse's middle button does, and is no barrel press: it switched to the eraser and back as
+    /// well (#437). Given as the right button, or as no click, it is the barrel as before.
+    #[test]
+    fn a_mac_side_button_given_as_the_middle_button_is_no_barrel_press() {
+        let mut sides = MacSides::default();
+        let mut flags = |event, side, pressed: bool| {
+            let middle = sides.follow(event);
+            mac_side_flags(side, middle, || pressed)
+        };
+        // as the right button (a tablet point in each of its events), or held with no click: the barrel
+        assert_eq!(flags(MacMiddle::Other, true, false), FLAG_BARREL);
+        assert_eq!(flags(MacMiddle::Other, false, false), 0);
+        // as the middle button: its press, its drags, a tablet point of its own between them and
+        // its release are never the barrel
+        for event in [MacMiddle::Down, MacMiddle::Held, MacMiddle::Other, MacMiddle::Held, MacMiddle::Up] {
+            assert_eq!(flags(event, true, false), 0, "{event:?}");
+        }
+        // after it, a side button held is the barrel again
+        assert_eq!(flags(MacMiddle::Other, true, false), FLAG_BARREL);
+        assert_eq!(flags(MacMiddle::Other, false, false), 0);
+        // a tablet point that comes just before its middle click: the system already has it down
+        assert_eq!(flags(MacMiddle::Other, true, true), 0);
+        // the mouse's own middle button (no side button held) is never the barrel either
+        assert_eq!(flags(MacMiddle::Down, false, true), 0);
+        assert_eq!(flags(MacMiddle::Up, false, false), 0);
+        assert_eq!(flags(MacMiddle::Other, true, false), FLAG_BARREL);
+    }
+
+    /// Pressed with a side button given as the middle button, a Mac tablet's pen counts no barrel
+    /// press, so Pen button's action isn't done (#437); given as the right button, it counts once.
+    #[test]
+    fn a_mac_side_button_counts_a_barrel_press_only_off_the_middle_button() {
+        let mut sides = MacSides::default();
+        let mut presses = 0;
+        let mut before = 0;
+        let mut through = |events: &[(MacMiddle, bool)]| {
+            for &(event, side) in events {
+                let middle = sides.follow(event);
+                let now = mac_side_flags(side, middle, || false);
+                presses += usize::from(now & FLAG_BARREL != 0 && before & FLAG_BARREL == 0);
+                before = now;
+            }
+            std::mem::take(&mut presses)
+        };
+        // hovering, the side button given as the middle button pressed, dragged and let go
+        let middle = [
+            (MacMiddle::Other, false),
+            (MacMiddle::Down, true),
+            (MacMiddle::Held, true),
+            (MacMiddle::Held, true),
+            (MacMiddle::Up, false),
+            (MacMiddle::Other, false),
+        ];
+        assert_eq!(through(&middle), 0);
+        // the same as the right button (its events are no middle button's)
+        let right =
+            [(MacMiddle::Other, false), (MacMiddle::Other, true), (MacMiddle::Other, true), (MacMiddle::Other, false)];
+        assert_eq!(through(&right), 1);
     }
 
     #[test]
