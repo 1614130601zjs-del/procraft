@@ -4,7 +4,6 @@
 //! Windows. With the tablets bound the compositor no longer makes a mouse of the pen, so its
 //! hovering, its presses and its cursor all come from here.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -28,15 +27,9 @@ use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_v2::ZwpTabletV2;
 use winit::event_loop::EventLoopProxy;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
-use super::{FLAG_BARREL, FLAG_ERASER, FLAG_SECOND_BARREL, PenEvent};
+use super::PenEvent;
+use super::tools::{ToolEvent, ToolFrame, Tools};
 
-/// The pens' ids, apart from the platform's touches and the mouse's.
-const FIRST_ID: u64 = 0x5045_4E00_0000;
-/// The barrel's buttons (linux/input-event-codes.h: BTN_STYLUS, BTN_STYLUS2, BTN_STYLUS3).
-const BARREL_BUTTONS: [u32; 3] = [0x14b, 0x14c, 0x149];
-/// The first barrel button (BTN_STYLUS); the others are its second (a third, where a pen has one,
-/// does as the second).
-const FIRST_BARREL: u32 = 0x14b;
 /// How long the reader waits on the connection before looking whether to stop.
 const WAIT: Timespec = Timespec { tv_sec: 0, tv_nsec: 100_000_000 };
 
@@ -79,8 +72,7 @@ pub fn watch(window: &winit::window::Window, wake: EventLoopProxy<()>) {
     if let Ok(mut cursor) = CURSOR.lock() {
         *cursor = Some(Cursor { connection: connection.clone(), icon: egui::CursorIcon::Default, near: Vec::new() });
     }
-    let reader =
-        Reader { surface: handle.surface.as_ptr() as usize, shapes, tools: HashMap::new(), next_id: FIRST_ID, wake };
+    let reader = Reader { surface: handle.surface.as_ptr() as usize, shapes, tools: Tools::default(), wake };
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     match std::thread::Builder::new().name("pen".into()).spawn(move || read(queue, reader, &stopped)) {
@@ -210,72 +202,60 @@ fn read(mut queue: EventQueue<Reader>, mut reader: Reader, stop: &AtomicBool) {
     }
 }
 
-/// The reader's state: the window's surface, and each tool as its frames build up.
+/// The reader's state: the window's surface, the cursor shapes, and each tool as its frames build
+/// up.
 struct Reader {
     surface: usize,
     shapes: Option<WpCursorShapeManagerV1>,
-    tools: HashMap<ObjectId, Tool>,
-    next_id: u64,
+    tools: Tools<ObjectId>,
     wake: EventLoopProxy<()>,
 }
 
-#[derive(Default)]
-struct Tool {
-    id: u64,
-    eraser: bool,
-    /// Over the window (in proximity on its surface), and leaving it this frame.
-    over: bool,
-    leaving: bool,
-    at: (f64, f64),
-    pressure: f32,
-    /// Whether it says how it leans (the tilt capability, or a tilt heard), and its last tilts.
-    tilts: bool,
-    tilt: Option<(f64, f64)>,
-    /// Its barrel roll, radians clockwise, for a pen that gives one.
-    roll: Option<f32>,
-    /// The tip on the tablet, and as the app was last told.
-    tip: bool,
-    told_tip: bool,
-    /// The barrel's buttons held.
-    held: Vec<u32>,
+impl Reader {
+    /// Tool `tool` said `event`: what its frame came to handed on, at a frame's end.
+    fn tell(&mut self, tool: &ZwpTabletToolV2, event: ToolEvent) {
+        if let Some(frame) = self.tools.event(&tool.id(), event) {
+            hand_on(frame);
+            let _ = self.wake.send_event(());
+        }
+    }
 }
 
-impl Reader {
-    /// A tool's frame: what it did since the last, handed on.
-    fn frame(&mut self, key: &ObjectId) {
-        let Some(t) = self.tools.get_mut(key) else { return };
-        if !t.over && !t.leaving {
-            return;
+/// A tool's frame handed on: its pose and buttons kept for its touches to carry, and what it did
+/// for the app to take.
+fn hand_on(frame: ToolFrame) {
+    let ToolFrame { id, lean, roll, flags, clicked, events } = frame;
+    super::keep_pose(id, lean, roll);
+    super::pointer_kind(id, true);
+    if clicked != 0 {
+        // pressed and let go within the frame: held a moment, for the press to count
+        super::pen_flags(id, flags | clicked);
+    }
+    super::pen_flags(id, flags);
+    if events.contains(&PenEvent::Gone) {
+        super::pen_gone();
+    }
+    if let Ok(mut all) = EVENTS.lock() {
+        all.extend(events);
+    }
+}
+
+/// The cursor for `tool`, near the window since `serial` (its shape set through `shape`, where the
+/// compositor has the shapes); or (none) no longer near it.
+fn keep_near(tool: &ZwpTabletToolV2, near: Option<(u32, Option<WpCursorShapeDeviceV1>)>) {
+    let Ok(mut cursor) = CURSOR.lock() else { return };
+    let Some(cursor) = cursor.as_mut() else { return };
+    cursor.near.retain(|n| {
+        let keep = n.tool != *tool;
+        if !keep && let Some(shape) = &n.shape {
+            shape.destroy();
         }
-        let lean = (t.tilts || t.tilt.is_some())
-            .then(|| t.tilt.map_or((0.0, 0.0), |(x, y)| super::lean_of(x as f32, y as f32)));
-        super::keep_pose(t.id, lean, t.roll);
-        super::pointer_kind(t.id, true);
-        let first = if t.held.contains(&FIRST_BARREL) { FLAG_BARREL } else { 0 };
-        let second = if t.held.iter().any(|b| *b != FIRST_BARREL) { FLAG_SECOND_BARREL } else { 0 };
-        let barrel = first | second;
-        super::pen_flags(t.id, barrel | if t.eraser { FLAG_ERASER } else { 0 });
-        let (id, (x, y), pressure) = (t.id, t.at, t.pressure);
-        let mut out = Vec::new();
-        match (t.tip && !t.leaving, t.told_tip) {
-            (true, false) => out.push(PenEvent::Down { id, x, y, pressure }),
-            (true, true) => out.push(PenEvent::Move { id, x, y, pressure }),
-            (false, true) => out.push(PenEvent::Up { id, x, y, pressure }),
-            (false, false) if !t.leaving => out.push(PenEvent::Hover { id, x, y }),
-            (false, false) => {}
-        }
-        t.told_tip = t.tip && !t.leaving;
-        if t.leaving {
-            super::pen_gone();
-            out.push(PenEvent::Gone);
-            t.over = false;
-            t.leaving = false;
-            t.tip = false;
-        }
-        if let Ok(mut events) = EVENTS.lock() {
-            events.extend(out);
-        }
-        let _ = self.wake.send_event(());
+        keep
+    });
+    if let Some((serial, shape)) = near {
+        let near = Near { tool: tool.clone(), shape, serial };
+        near.show(cursor.icon);
+        cursor.near.push(near);
     }
 }
 
@@ -288,68 +268,43 @@ impl Dispatch<ZwpTabletToolV2, ()> for Reader {
         _: &Connection,
         qh: &QueueHandle<Reader>,
     ) {
-        use zwp_tablet_tool_v2::Event as E;
-        let key = tool.id();
-        if !reader.tools.contains_key(&key) {
-            let id = reader.next_id;
-            reader.next_id += 1;
-            reader.tools.insert(key.clone(), Tool { id, ..Tool::default() });
-        }
-        if let E::Frame { .. } = event {
-            reader.frame(&key);
-            return;
-        }
-        let Some(t) = reader.tools.get_mut(&key) else { return };
-        match event {
-            E::Type { tool_type: WEnum::Value(kind) } => t.eraser = kind == zwp_tablet_tool_v2::Type::Eraser,
-            E::Capability { capability: WEnum::Value(zwp_tablet_tool_v2::Capability::Tilt) } => t.tilts = true,
+        use zwp_tablet_tool_v2::{ButtonState, Capability, Event as E};
+        let said = match event {
+            E::Type { tool_type: WEnum::Value(kind) } => {
+                ToolEvent::Kind { eraser: kind == zwp_tablet_tool_v2::Type::Eraser }
+            }
+            E::Capability { capability: WEnum::Value(Capability::Pressure) } => ToolEvent::GivesPressure,
+            E::Capability { capability: WEnum::Value(Capability::Tilt) } => ToolEvent::GivesTilt,
             E::ProximityIn { serial, surface, .. } => {
-                t.over = surface.id().as_ptr() as usize == reader.surface;
-                t.leaving = false;
-                if t.over
-                    && let Ok(mut cursor) = CURSOR.lock()
-                    && let Some(cursor) = cursor.as_mut()
-                {
-                    cursor.near.retain(|n| n.tool != *tool);
-                    let shape = reader.shapes.as_ref().map(|m| m.get_tablet_tool_v2(tool, qh, ()));
-                    let near = Near { tool: tool.clone(), shape, serial };
-                    near.show(cursor.icon);
-                    cursor.near.push(near);
-                }
+                let on_window = surface.id().as_ptr() as usize == reader.surface;
+                let shape = || reader.shapes.as_ref().map(|m| m.get_tablet_tool_v2(tool, qh, ()));
+                keep_near(tool, on_window.then(|| (serial, shape())));
+                ToolEvent::ProximityIn { on_window }
             }
             E::ProximityOut => {
-                t.leaving = t.over;
-                if let Ok(mut cursor) = CURSOR.lock()
-                    && let Some(cursor) = cursor.as_mut()
-                {
-                    cursor.near.retain(|n| {
-                        let keep = n.tool != *tool;
-                        if !keep && let Some(shape) = &n.shape {
-                            shape.destroy();
-                        }
-                        keep
-                    });
-                }
+                keep_near(tool, None);
+                ToolEvent::ProximityOut
             }
-            E::Down { .. } => t.tip = true,
-            E::Up => t.tip = false,
-            E::Motion { x, y } => t.at = (x, y),
-            E::Pressure { pressure } => t.pressure = pressure as f32 / 65535.0,
-            E::Tilt { tilt_x, tilt_y } => t.tilt = Some((tilt_x, tilt_y)),
-            // degrees clockwise from the pen's own neutral turn
-            E::Rotation { degrees } => t.roll = Some((degrees as f32).to_radians()),
-            E::Button { button, state, .. } if BARREL_BUTTONS.contains(&button) => {
-                t.held.retain(|b| *b != button);
-                if state == WEnum::Value(zwp_tablet_tool_v2::ButtonState::Pressed) {
-                    t.held.push(button);
-                }
+            E::Down { .. } => ToolEvent::Down,
+            E::Up => ToolEvent::Up,
+            E::Motion { x, y } => ToolEvent::Motion { x, y },
+            E::Pressure { pressure } => ToolEvent::Pressure(pressure),
+            E::Tilt { tilt_x, tilt_y } => ToolEvent::Tilt { x: tilt_x, y: tilt_y },
+            E::Rotation { degrees } => ToolEvent::Rotation(degrees),
+            E::Button { button, state, .. } => {
+                ToolEvent::Button { button, pressed: state == WEnum::Value(ButtonState::Pressed) }
             }
+            E::Frame { .. } => ToolEvent::Frame,
             E::Removed => {
-                reader.tools.remove(&key);
+                // unplugged mid-stroke, its stroke ends (no frame follows)
+                keep_near(tool, None);
+                reader.tell(tool, ToolEvent::Removed);
                 tool.destroy();
+                return;
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        reader.tell(tool, said);
     }
 }
 

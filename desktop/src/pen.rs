@@ -521,6 +521,8 @@ fn window_event(event: PenEvent, scale: f64) -> winit::event::WindowEvent {
     }
 }
 
+mod tools;
+
 #[cfg(target_os = "linux")]
 mod wayland;
 
