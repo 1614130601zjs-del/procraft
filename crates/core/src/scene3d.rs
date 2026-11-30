@@ -4058,6 +4058,47 @@ mod tests {
         assert!(painted(&s) > 100);
     }
 
+    /// #444's follow-up: where the GPU reads what it draws into 32-bit floats back as nothing (as
+    /// a PowerVR Rogue GE8320's OpenGL ES, which can't filter them: see the GPU crate's
+    /// `float_reads.rs`), a pen's stroke across a model paints its texture as on a full GPU, within
+    /// a step of 8 bits here and there: the nearest surface is found in a float's bytes, where in
+    /// floats every surface would seem behind it and the stroke lay nothing. On any backend
+    /// (OpenGL with `WGPU_BACKEND=gl`).
+    #[test]
+    fn a_stroke_paints_a_model_where_full_floats_read_as_nothing() {
+        let (Ok(full), Ok(weak)) = (Gpu::headless(), Gpu::headless()) else { return eprintln!("skipped: no GPU") };
+        weak.settle_float_reads(wgpu::TextureFormat::R32Float, false);
+        let [(on_full, full_n), (on_weak, weak_n)] = [full, weak].map(|gpu| {
+            let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 256).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu);
+                st.ensure_canvas();
+            }
+            frame(&s, 200);
+            s.stroke_begin(PointerKind::Stylus, vec![sample(70.0, 100.0, 0.0)]);
+            frame(&s, 200);
+            s.stroke_add((1..16).map(|i| sample(70.0 + i as f32 * 4.0, 100.0, f64::from(i) * 8.0)).collect());
+            frame(&s, 200);
+            s.stroke_end(vec![sample(134.0, 100.0, 140.0)]);
+            frame(&s, 200);
+            let n = painted(&s);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            assert_eq!(gpu.errors(), 0);
+            (canvas.read_composite(gpu).unwrap(), n)
+        });
+        let most = on_full.iter().zip(&on_weak).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let differ = on_full.iter().zip(&on_weak).filter(|(a, b)| a != b).count();
+        eprintln!(
+            "painted {full_n} texels on a full GPU, {weak_n} on the weak; {most} apart at most, {differ} channels"
+        );
+        assert!(full_n > 100 && weak_n > 100, "{full_n} {weak_n}");
+        assert!(most <= 2, "{most}");
+    }
+
     #[test]
     fn a_finger_on_the_model_turns_it_and_the_pen_paints() {
         let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 128).unwrap();

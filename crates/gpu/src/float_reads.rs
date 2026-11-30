@@ -10,9 +10,13 @@
 //! (#444). So on OpenGL (ES) the format Liquify's field would take is checked once on each device,
 //! before the canvases' pipelines are made, as Liquify uses it: drawn into by one pass and read by
 //! the next. Where it doesn't read back as drawn, the field is kept in integers holding the
-//! floats' bits, as where the GPU can't draw into floats at all. Elsewhere wgpu tells which
-//! formats filter, and a read never depends on it. (Mesa's OpenGL ES can't show it: it draws into
-//! no 32-bit floats for wgpu, and holds such a texture complete whatever its filter.)
+//! floats' bits, as where the GPU can't draw into floats at all. 3D painting's distances to the
+//! nearest surface, one such float a pixel, are checked the same way (one channel read), before
+//! its pipelines are made: where they don't read back, they are kept in a float's bytes, 8 bits a
+//! channel, else every stroke on a model would find something nearer and lay nothing. Elsewhere
+//! wgpu tells which formats filter, and a read never depends on it. (Mesa's OpenGL ES can't show
+//! it: it draws into no 32-bit floats for wgpu, and holds such a texture complete whatever its
+//! filter.)
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
@@ -67,8 +71,9 @@ const SIDE: u32 = 4;
 
 /// The check's passes: a triangle over the target, the first drawing the floats `wanted` gives into
 /// each texel of the format checked, the second each pixel red where the texel under it reads as
-/// drawn, green where it reads as (0, 0), as an incomplete texture does. (The floats are held
-/// exactly by half floats as well as full ones.)
+/// drawn, green where it reads as (0, 0), as an incomplete texture does (`fs_read_one` for a
+/// format of one channel: its first float only). (The floats are held exactly by half floats as
+/// well as full ones.)
 pub(crate) const CHECK: &str = r"
 @group(0) @binding(0) var drawn: texture_2d<f32>;
 
@@ -92,6 +97,13 @@ fn fs_read(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let q = vec2<i32>(pos.xy);
     let read = textureLoad(drawn, q, 0).xy;
     return vec4<f32>(select(0.0, 1.0, all(read == wanted(q))), select(0.0, 1.0, all(read == vec2<f32>(0.0))), 0.0, 1.0);
+}
+
+@fragment
+fn fs_read_one(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let q = vec2<i32>(pos.xy);
+    let read = textureLoad(drawn, q, 0).x;
+    return vec4<f32>(select(0.0, 1.0, read == wanted(q).x), select(0.0, 1.0, read == 0.0), 0.0, 1.0);
 }
 ";
 
@@ -128,8 +140,9 @@ fn checked(gpu: &Gpu, format: wgpu::TextureFormat) -> bool {
     }
 }
 
-/// A texture of `format`, made as the canvas makes Liquify's field, drawn into by one pass and read
-/// by the next: how many of its texels read as drawn, and how many as nothing.
+/// A texture of `format`, made as the canvas makes Liquify's field (and 3D painting its distances),
+/// drawn into by one pass and read by the next: how many of its texels read as drawn, and how many
+/// as nothing (all its channels, or the one a format of one channel has).
 fn read_back(gpu: &Gpu, format: wgpu::TextureFormat) -> Result<(usize, usize), GpuError> {
     let device = &gpu.device;
     let needed = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -217,7 +230,9 @@ fn read_back(gpu: &Gpu, format: wgpu::TextureFormat) -> Result<(usize, usize), G
         )
     };
     let draw = pipeline("fs_draw", &[], format);
-    let read = pipeline("fs_read", &[Some(&binds)], wgpu::TextureFormat::Rgba8Unorm);
+    let read_one = format.components() == 1;
+    let read =
+        pipeline(if read_one { "fs_read_one" } else { "fs_read" }, &[Some(&binds)], wgpu::TextureFormat::Rgba8Unorm);
     let view = floats.create_view(&wgpu::TextureViewDescriptor::default());
     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("float reads check"),
@@ -268,15 +283,16 @@ mod tests {
     use crate::Gpu;
 
     /// This GPU reads back what is drawn into each float format Liquify's field can take that it
-    /// draws into, the check finds (on every backend the PC has: OpenGL there filters 32-bit floats,
-    /// as wgpu takes it to), and quickly; a finding settled before the check stays.
+    /// draws into, and 3D painting's distances (one channel, its only float read), the check finds
+    /// (on every backend the PC has: OpenGL there filters 32-bit floats, as wgpu takes it to), and
+    /// quickly; a finding settled before the check stays.
     #[test]
     fn the_check_finds_floats_drawn_read_back_here() {
         let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
         let backend = gpu.adapter.get_info().backend;
         let needed = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
         let drawn = |f| gpu.adapter.get_texture_format_features(f).allowed_usages.contains(needed);
-        for format in [wgpu::TextureFormat::Rg32Float, wgpu::TextureFormat::Rg16Float] {
+        for format in [wgpu::TextureFormat::Rg32Float, wgpu::TextureFormat::Rg16Float, wgpu::TextureFormat::R32Float] {
             if !drawn(format) {
                 eprintln!("{format:?}: not drawn into on {backend:?}");
                 assert!(!gpu.check_float_reads(format));
@@ -293,5 +309,7 @@ mod tests {
         settled.settle_float_reads(wgpu::TextureFormat::Rg32Float, false);
         assert!(!settled.reads_floats_back(wgpu::TextureFormat::Rg32Float));
         assert!(settled.reads_floats_back(wgpu::TextureFormat::Rg16Float));
+        settled.settle_float_reads(wgpu::TextureFormat::R32Float, false);
+        assert!(!settled.reads_floats_back(wgpu::TextureFormat::R32Float));
     }
 }

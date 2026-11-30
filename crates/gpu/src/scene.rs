@@ -17,8 +17,9 @@ const STROKE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const SEEN: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// What coverage carried onto a texture is read back from.
 const COVERAGE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// Each screen pixel's distance to the nearest surface (on a GPU that can't draw into floats, a
-/// float's bytes in 8 bits a channel: see `project.wgsl`).
+/// Each screen pixel's distance to the nearest surface (on a GPU that can't draw into floats, or
+/// reads what it draws into them back as nothing, a float's bytes in 8 bits a channel: see
+/// `project.wgsl` and [`distance_format`]).
 const DISTANCE: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 /// How far the distances start: none nearer than this.
 const FAR: f32 = 1e30;
@@ -537,6 +538,15 @@ impl StudioDraw {
         let cubes = pipeline("studio lights", "vs_cube", "fs_cube", true, None);
         StudioDraw { floor, cubes, buffer, bind }
     }
+}
+
+/// What the distances to the nearest surface are kept in on `gpu`: floats where it draws into them
+/// and reads them back as drawn, else 8 bits a channel holding a float's bytes. (On OpenGL ES
+/// without filtering for 32-bit floats, as a PowerVR Rogue GE8320's, the floats read as nothing:
+/// every surface would seem behind something nearer, and a stroke lay nothing. See
+/// `float_reads.rs`.)
+fn distance_format(gpu: &Gpu) -> wgpu::TextureFormat {
+    if gpu.draws(DISTANCE) && gpu.reads_floats_back(DISTANCE) { DISTANCE } else { wgpu::TextureFormat::Rgba8Unorm }
 }
 
 /// What carrying strokes onto the model takes: its pipelines, and the nearest surface's distance
@@ -2203,6 +2213,14 @@ impl MeshView {
         pass.draw(0..3, 0..1);
     }
 
+    /// Whether strokes carried onto the model find the nearest surface in floats (else in a
+    /// float's bytes, 8 bits a channel: see [`distance_format`]); none before the first is
+    /// carried. For tests.
+    #[doc(hidden)]
+    pub fn finds_distances_in_floats(&self) -> Option<bool> {
+        self.projector.as_ref().map(|p| p.distance_format == DISTANCE)
+    }
+
     /// Where `stroke` (a stroke as carried into a part's texture: the texture's size) holds
     /// anything within `reach`: rectangles of whole tiles (a 32nd of the side, 8 texels at least),
     /// each tile reached in one of them; none reached, none. Waits for the GPU to tell; none if it
@@ -2968,7 +2986,7 @@ impl Projector {
         });
         // floats where the GPU draws into them, else 8 bits a channel (see STROKE and DISTANCE)
         let stroke_format = if gpu.draws_half_floats() { STROKE } else { wgpu::TextureFormat::Rgba8Unorm };
-        let distance_format = if gpu.draws(DISTANCE) { DISTANCE } else { wgpu::TextureFormat::Rgba8Unorm };
+        let distance_format = distance_format(gpu);
         let bytes = if distance_format == DISTANCE { 0.0 } else { 1.0 };
         let halved = if stroke_format == STROKE { 0.0 } else { 1.0 };
         let distances = [("DISTANCE_BYTES", bytes)];

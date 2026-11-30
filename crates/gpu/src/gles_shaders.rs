@@ -225,12 +225,13 @@ fn the_drawn_copies_shaders_translate_for_opengl_es_3_1_and_3_2() {
     assert!(failed.is_empty(), "failed for OpenGL ES:\n{}", failed.join("\n"));
 }
 
-/// The shader the float formats Liquify's field can take are checked with on OpenGL (ES) (see
-/// `float_reads.rs`) translates for GLSL ES 3.10 and 3.20 as well.
+/// The shader the float formats Liquify's field and 3D painting's distances can take are checked
+/// with on OpenGL (ES) (see `float_reads.rs`) translates for GLSL ES 3.10 and 3.20 as well, its
+/// one-channel read too.
 #[test]
 fn the_float_reads_check_translates_for_opengl_es_3_1_and_3_2() {
     let all = translate("float reads check", crate::float_reads::CHECK);
-    assert_eq!(all.len(), 3, "three entry points");
+    assert_eq!(all.len(), 4, "four entry points");
     let failed: Vec<String> =
         all.iter().flat_map(|t| t.failed.iter().map(move |why| format!("{}: {why}", t.entry))).collect();
     assert!(failed.is_empty(), "failed for OpenGL ES:\n{}", failed.join("\n"));
