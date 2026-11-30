@@ -33,25 +33,42 @@ fn fs_down(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return sum / f32(n * n);
 }
 
-// `t` at small canvas point `s` (pixel middles at whole numbers), between its four nearest pixels
-fn between(t: texture_2d<f32>, s: vec2<f32>) -> vec4<f32> {
-    let last = vec2<i32>(textureDimensions(t)) - 1;
-    let i = vec2<i32>(floor(s));
+// small canvas point `s` (pixel middles at whole numbers) between its four nearest pixels: `a` the
+// one above and to the left of it, `b` right of that, `c` below it, `d` below and right
+fn between(a: vec4<f32>, b: vec4<f32>, c: vec4<f32>, d: vec4<f32>, s: vec2<f32>) -> vec4<f32> {
     let f = s - floor(s);
-    let a = textureLoad(t, clamp(i, vec2<i32>(0), last), 0);
-    let b = textureLoad(t, clamp(i + vec2<i32>(1, 0), vec2<i32>(0), last), 0);
-    let c = textureLoad(t, clamp(i + vec2<i32>(0, 1), vec2<i32>(0), last), 0);
-    let d = textureLoad(t, clamp(i + vec2<i32>(1, 1), vec2<i32>(0), last), 0);
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-// a pixel of the layer: as it was, and what the stroke changed on the small canvas there
+// a pixel of the layer: as it was, and what the stroke changed on the small canvas there (each
+// texture read here, not handed to a helper: a driver's compiler traces a read's texture back to
+// its binding, see `spirv_shapes.rs`)
 @fragment
 fn fs_show(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(pos.xy);
     let was = textureLoad(before, p, 0);
     let s = pos.xy / f32(max(k.x, 1u)) - 0.5;
-    let changed = between(small_after, s) - between(small_before, s);
+    let i = vec2<i32>(floor(s));
+    let x = vec2<i32>(1, 0);
+    let y = vec2<i32>(0, 1);
+    let xy = vec2<i32>(1, 1);
+    let la = vec2<i32>(textureDimensions(small_after)) - 1;
+    let after = between(
+        textureLoad(small_after, clamp(i, vec2<i32>(0), la), 0),
+        textureLoad(small_after, clamp(i + x, vec2<i32>(0), la), 0),
+        textureLoad(small_after, clamp(i + y, vec2<i32>(0), la), 0),
+        textureLoad(small_after, clamp(i + xy, vec2<i32>(0), la), 0),
+        s,
+    );
+    let lb = vec2<i32>(textureDimensions(small_before)) - 1;
+    let before_it = between(
+        textureLoad(small_before, clamp(i, vec2<i32>(0), lb), 0),
+        textureLoad(small_before, clamp(i + x, vec2<i32>(0), lb), 0),
+        textureLoad(small_before, clamp(i + y, vec2<i32>(0), lb), 0),
+        textureLoad(small_before, clamp(i + xy, vec2<i32>(0), lb), 0),
+        s,
+    );
+    let changed = after - before_it;
     let out = clamp(was + changed, vec4<f32>(0.0), vec4<f32>(1.0));
     // (premultiplied: no colour past its coverage)
     return vec4<f32>(min(out.rgb, vec3<f32>(out.a)), out.a);

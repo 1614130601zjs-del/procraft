@@ -109,35 +109,38 @@ impl Pipelines {
                     immediate_size: 0,
                 })
             };
-            let height = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("store height"),
-                layout: Some(&layout("store height", &self.brush_layout)),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_height"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<HeightInstance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &HEIGHT_ATTRIBUTES,
-                    })],
+            let height = crate::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("store height"),
+                    layout: Some(&layout("store height", &self.brush_layout)),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_height"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: size_of::<HeightInstance>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &HEIGHT_ATTRIBUTES,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_height"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: LAYER_FORMAT,
+                            blend: Some(PREMULTIPLIED_OVER),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: self.cache.as_ref(),
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_height"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: LAYER_FORMAT,
-                        blend: Some(PREMULTIPLIED_OVER),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: self.cache.as_ref(),
-            });
+            );
             let lit = blended_pipeline(
                 device,
                 self.cache.as_ref(),

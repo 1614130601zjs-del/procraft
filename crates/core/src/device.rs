@@ -78,9 +78,18 @@ pub(crate) fn available_in(meminfo: &str) -> Option<u64> {
 static RECORD_FOLDER: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 
 /// The record's file in [`RECORD_FOLDER`]: "<backend> trying|made|drew", on a second line the
-/// build that wrote it, and on a third what its GPU drivers' crashes came to (see
-/// [`driver_crashes`]), once one has.
+/// build that wrote it, then what its GPU drivers' crashes came to (see [`driver_crashes`]), once
+/// one has, and while a backend is tried the pipeline it is making ([`MAKING`]).
 pub(crate) const RECORD: &str = "gpu-start.txt";
+
+/// What the record's line naming the pipeline a try is making begins with: written before each of
+/// the canvases' pipelines is compiled, so that a driver crashing the app as it compiles one is
+/// told by name in the next start's log (a Pixel 8's Vulkan compiler crashed on Liquify's).
+const MAKING: &str = "making pipeline:";
+
+/// Whether a backend is being tried (see [`Stage::Trying`]): the pipelines made meanwhile are
+/// named in the record.
+static TRYING: AtomicBool = AtomicBool::new(false);
 
 /// Held while the record is read and written again, so that two threads' changes don't cross.
 static WRITING: Mutex<()> = Mutex::new(());
@@ -141,6 +150,7 @@ pub fn set_gpu_record_folder(dir: String, build: String) {
     start_log();
     // the canvases' pipelines kept there between runs as well, where the GPU can, for this build
     procraft_gpu::keep_pipelines_for(PathBuf::from(&dir), &build);
+    procraft_gpu::tell_pipelines(making_pipeline);
     *RECORD_FOLDER.lock().unwrap_or_else(PoisonError::into_inner) = Some((PathBuf::from(dir), build));
 }
 
@@ -260,9 +270,82 @@ fn record() -> Option<(PathBuf, String)> {
 }
 
 fn note(backend: usize, stage: Stage) {
+    TRYING.store(stage == Stage::Trying, Ordering::Relaxed);
     if let Some((dir, build)) = record() {
         note_in(&dir, &build, backend, stage);
     }
+}
+
+/// The canvases' pipeline `label` (entry point `entry`) is about to be compiled: named in the
+/// record while a backend is tried (see [`MAKING`]).
+fn making_pipeline(label: &str, entry: &str) {
+    if TRYING.load(Ordering::Relaxed)
+        && let Some((dir, _)) = record()
+    {
+        making_in(&dir, label, entry);
+    }
+}
+
+/// The record held open while a try names its pipelines (see [`making_in`]): its file, the file
+/// open to write, and where the line naming the pipeline begins.
+static MAKING_IN: Mutex<Option<(PathBuf, std::fs::File, u64)>> = Mutex::new(None);
+
+fn making_file() -> MutexGuard<'static, Option<(PathBuf, std::fs::File, u64)>> {
+    MAKING_IN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Names pipeline `label` (entry point `entry`) in the record in `dir` as the one being made, if
+/// the record says a backend is being tried. The record is held open for the try, the line written
+/// in place after the rest of it (the rest never written again, so a write cut short can cost
+/// only the line): written whole each time, as the record's other changes are, it cost 2 ms a
+/// pipeline on a Windows PC, 0.4 s for a device's two hundred.
+fn making_in(dir: &Path, label: &str, entry: &str) {
+    use std::io::{Seek, SeekFrom, Write};
+    let _writing = writing();
+    let path = dir.join(RECORD);
+    let held = making_file().as_ref().is_some_and(|(p, ..)| *p == path);
+    if !held {
+        let mut saved = std::fs::read_to_string(&path).unwrap_or_default();
+        if !matches!(read(&saved), Some((_, Stage::Trying))) {
+            return;
+        }
+        if making(&saved).is_some() {
+            let first = saved.lines().next().unwrap_or_default().trim().to_owned();
+            write_record(&path, &first, built_by(&saved), &without_making(after_build(&saved)));
+            saved = std::fs::read_to_string(&path).unwrap_or_default();
+        }
+        let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&path) else { return };
+        let mut at = saved.len() as u64;
+        // (a record of one line, from before builds were kept, given an empty build's)
+        if !saved.contains('\n') {
+            if file.seek(SeekFrom::Start(at)).and_then(|_| file.write_all(b"\n")).is_err() {
+                return;
+            }
+            at += 1;
+        }
+        *making_file() = Some((path.clone(), file, at));
+    }
+    let line = format!("\n{MAKING} {label} ({entry})");
+    let mut held = making_file();
+    if let Some((_, file, at)) = held.as_mut() {
+        let written = file
+            .seek(SeekFrom::Start(*at))
+            .and_then(|_| file.write_all(line.as_bytes()))
+            .and_then(|()| file.set_len(*at + line.len() as u64));
+        if written.is_err() {
+            *held = None;
+        }
+    }
+}
+
+/// The pipeline the record `saved` says a try was making, if it does.
+fn making(saved: &str) -> Option<&str> {
+    after_build(saved).lines().find_map(|line| line.trim().strip_prefix(MAKING)).map(str::trim)
+}
+
+/// The record's lines after the build's (`rest`), without the one naming a pipeline being made.
+fn without_making(rest: &str) -> String {
+    rest.lines().filter(|line| !line.trim().starts_with(MAKING)).collect::<Vec<_>>().join("\n")
 }
 
 /// Records in `dir`, for `build`, that `backend` got to `stage`, unless it has drawn already in
@@ -275,7 +358,8 @@ fn note_in(dir: &Path, build: &str, backend: usize, stage: Stage) {
     if read(&saved) == Some((backend, Stage::Drew)) && built_by(&saved) == build {
         return;
     }
-    write_record(&path, &format!("{backend} {}", stage.word()), build, after_build(&saved));
+    // (a try begun or ended: no pipeline being made)
+    write_record(&path, &format!("{backend} {}", stage.word()), build, &without_making(after_build(&saved)));
 }
 
 /// The record's lines after the build's (what its drivers' crashes came to), trimmed.
@@ -286,6 +370,8 @@ fn after_build(saved: &str) -> &str {
 /// Writes the record at `path` whole: its `first` line, the `build` and the lines after (`rest`),
 /// leaving out what is empty at its end.
 fn write_record(path: &Path, first: &str, build: &str, rest: &str) {
+    // (the record held open to name a try's pipelines let go first: written whole from here)
+    *making_file() = None;
     let text = if !rest.is_empty() {
         format!("{first}\n{build}\n{rest}")
     } else if !build.is_empty() {
@@ -311,7 +397,15 @@ fn start_in(dir: &Path, order: &[procraft_gpu::wgpu::Backends]) -> usize {
     let mut start = next_start(&saved, order.len());
     let recorded = read(&saved);
     if let Some((backend, Stage::Trying)) = recorded {
-        log::warn!("graphics backend {backend} never finished its try (the app crashed): starting from {start}");
+        match making(&saved) {
+            Some(pipeline) => log::warn!(
+                "graphics backend {backend} never finished its try (the app crashed making pipeline {pipeline}): \
+                 starting from {start}"
+            ),
+            None => {
+                log::warn!("graphics backend {backend} never finished its try (the app crashed): starting from {start}")
+            }
+        }
     }
     let crashed = driver_crashes::vulkan_crashed(&saved);
     procraft_gpu::vulkan_crashed(crashed);
@@ -425,6 +519,77 @@ mod tests {
         // nothing left beside it
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
         assert_eq!(files.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While a backend is tried, the record names each pipeline as it is made, over the one before,
+    /// the other lines kept; the try's end (or a new try) drops it. A start after a crash making
+    /// one says which. And naming one is cheap enough to do for every pipeline.
+    #[test]
+    fn a_try_names_the_pipeline_it_is_making_in_the_record() {
+        let dir = std::env::temp_dir().join(format!("procraft-gpu-record-making-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join(RECORD));
+        let crashes =
+            "driver crashes: vulkan 0, gl 0, settled on none, left vulkan no, seen 1, by frames yes, system s";
+        // (written straight, the record held open to name pipelines let go first, as `write_record` does)
+        let put = |text: &str| {
+            *making_file() = None;
+            std::fs::write(dir.join(RECORD), text).unwrap();
+        };
+        // not while the record says nothing is tried
+        making_in(&dir, "filter", "fs_liquified");
+        assert!(!dir.join(RECORD).exists());
+        note_in(&dir, "b", 0, Stage::Drew);
+        making_in(&dir, "filter", "fs_liquified");
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), "0 drew\nb");
+        // tried: each pipeline named over the last, the crashes line kept
+        put(&format!("0 trying\nb\n{crashes}"));
+        making_in(&dir, "fs_hsb", "fs_hsb");
+        making_in(&dir, "fs_liquified", "fs_liquified");
+        let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap();
+        assert_eq!(saved, format!("0 trying\nb\n{crashes}\nmaking pipeline: fs_liquified (fs_liquified)"));
+        assert_eq!(making(&saved), Some("fs_liquified (fs_liquified)"));
+        // the crash's next start: from the next backend, the record still saying which
+        assert_eq!(start_in(&dir, &TWO), 1);
+        assert!(!driver_crashes::vulkan_crashed(&saved) && !driver_crashes::opengl_crashed(&saved));
+        // the next try drops it, the crashes kept
+        note_in(&dir, "b", 1, Stage::Trying);
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), format!("1 trying\nb\n{crashes}"));
+        making_in(&dir, "stamp", "fs_stamp");
+        note_in(&dir, "b", 1, Stage::Made);
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), format!("1 made\nb\n{crashes}"));
+        // with no crashes line: the pipeline's line third
+        put("0 trying\nb");
+        making_in(&dir, "warp", "fs_mesh");
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), "0 trying\nb\nmaking pipeline: warp (fs_mesh)");
+        assert_eq!(next_start(&std::fs::read_to_string(dir.join(RECORD)).unwrap(), 2), 1);
+        // a record of one line (from before builds were kept): an empty build's line kept for it
+        put("0 trying");
+        making_in(&dir, "warp", "fs_mesh");
+        let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap();
+        assert_eq!(saved, "0 trying\n\nmaking pipeline: warp (fs_mesh)");
+        assert_eq!((built_by(&saved), making(&saved)), ("", Some("warp (fs_mesh)")));
+        // what each costs: the canvases make about two hundred pipelines a device (written whole
+        // each time, 2 ms each on a Windows PC)
+        put(&format!("0 trying\nb\n{crashes}"));
+        let count = 200;
+        let started = std::time::Instant::now();
+        for i in 0..count {
+            making_in(&dir, "filter", if i % 2 == 0 { "fs_liquified" } else { "fs_liquified_bits" });
+        }
+        let each = started.elapsed() / count;
+        println!("naming a pipeline in the record: {each:?} each, {:?} for {count}", each * count);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RECORD)).unwrap(),
+            format!("0 trying\nb\n{crashes}\nmaking pipeline: filter (fs_liquified_bits)")
+        );
+        // (4-26 µs on the Legion, 90 µs on a Windows PC; the bound leaves room for a loaded PC)
+        assert!(each < std::time::Duration::from_millis(1), "{each:?} each");
+        // the try's end writes the record whole again, without it
+        note_in(&dir, "b", 0, Stage::Made);
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), format!("0 made\nb\n{crashes}"));
+        procraft_gpu::vulkan_crashed(false);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

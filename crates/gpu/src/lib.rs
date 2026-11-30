@@ -18,6 +18,10 @@ mod placed;
 mod scene;
 mod sent;
 mod sphere;
+// (naga's SPIR-V writer comes with the Vulkan backend, which Apple's systems go without)
+#[cfg(test)]
+#[cfg(not(target_vendor = "apple"))]
+mod spirv_shapes;
 mod stale;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -344,6 +348,40 @@ fn takes_opengl_with_errors(backend: wgpu::Backend, lost: bool, kept: bool) -> b
         );
     }
     taken
+}
+
+/// What is told of each pipeline the canvases make, just before it is made (see
+/// [`tell_pipelines`]).
+static PIPELINES_TOLD: OnceLock<fn(&str, &str)> = OnceLock::new();
+
+/// `tell` is told each pipeline the canvases make (its label and entry point) just before its
+/// driver compiles it, so that a driver crashing the app as it compiles one leaves word of which
+/// (the app's record of its GPU starts keeps it). Once: later calls change nothing.
+pub fn tell_pipelines(tell: fn(&str, &str)) {
+    let _ = PIPELINES_TOLD.set(tell);
+}
+
+/// `device`'s render pipeline made from `desc`, told first (see [`tell_pipelines`]).
+pub(crate) fn render_pipeline(
+    device: &wgpu::Device,
+    desc: &wgpu::RenderPipelineDescriptor<'_>,
+) -> wgpu::RenderPipeline {
+    if let Some(tell) = PIPELINES_TOLD.get() {
+        let entry = desc.fragment.as_ref().and_then(|f| f.entry_point).or(desc.vertex.entry_point);
+        tell(desc.label.unwrap_or_default(), entry.unwrap_or_default());
+    }
+    device.create_render_pipeline(desc)
+}
+
+/// `device`'s compute pipeline made from `desc`, told first (see [`tell_pipelines`]).
+pub(crate) fn compute_pipeline(
+    device: &wgpu::Device,
+    desc: &wgpu::ComputePipelineDescriptor<'_>,
+) -> wgpu::ComputePipeline {
+    if let Some(tell) = PIPELINES_TOLD.get() {
+        tell(desc.label.unwrap_or_default(), desc.entry_point.unwrap_or_default());
+    }
+    device.create_compute_pipeline(desc)
 }
 
 /// Whether the app's record says Vulkan's driver crashed the app on this device and system (see

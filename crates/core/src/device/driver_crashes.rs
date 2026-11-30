@@ -11,12 +11,19 @@
 //! Each driver's crashes are counted on the record's third line, for the system they happened
 //! under. Once the other driver has crashed too, whichever crashed less is kept for good, never
 //! back and forth. A system update (perhaps a new driver) gives both another chance.
+//!
+//! Which driver a crash was in is told by the functions its thread was in: the outermost that is
+//! one of the graphics APIs' own (`vk…` or `vulkan::…`; `gl…`, `egl…`), the API the app called
+//! into; where none is named, by the backend the record had the app on. Never by a library's
+//! file: a Mali's Vulkan driver is a file of its OpenGL ES library (libGLES_mali.so), and the app
+//! calls its device's functions straight, with no Vulkan loader's frame above them, so a Pixel 8
+//! whose Vulkan compiler crashed making a pipeline was counted as crashing in OpenGL ES.
 
 use std::path::Path;
 
 use procraft_gpu::{Gpu, wgpu};
 
-use super::{RECORD, Stage, after_build, built_by, read, record, write_record, writing};
+use super::{RECORD, Stage, after_build, built_by, making, read, record, write_record, writing};
 
 /// How many of the last runs are looked at.
 const LOOKED_AT: usize = 3;
@@ -46,16 +53,30 @@ pub fn gpu_last_runs(runs: Vec<EndedRun>, system: String) {
     update_in(&dir, &build, &ended(&runs), system.trim(), Gpu::backends);
 }
 
-/// When each run ended and the driver it crashed in, if it did, newest first.
-fn ended(runs: &[EndedRun]) -> Vec<(i64, Option<Driver>)> {
-    let mut ended: Vec<(i64, Option<Driver>)> = runs
+/// How one of the last runs ended, as far as the record goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ended {
+    /// When, milliseconds since 1970.
+    at: i64,
+    /// What its crash's frames say of a GPU driver; none if it didn't crash in one.
+    crash: Option<Crash>,
+    /// The driver it was counted in by builds that told a crash's driver by its libraries' files
+    /// (see [`by_library`]), to count it again where a record of theirs holds it.
+    by_library: Option<Driver>,
+}
+
+/// How each run ended, newest first.
+fn ended(runs: &[EndedRun]) -> Vec<Ended> {
+    let mut ended: Vec<Ended> = runs
         .iter()
         .map(|run| {
-            let files = run.trace.as_deref().filter(|_| run.crashed_natively).map(crate::app_log::crashed_frame_files);
-            (run.ended, files.and_then(|files| driver_of(&files)))
+            let frames = run.trace.as_deref().filter(|_| run.crashed_natively).map(crate::app_log::crashed_frames);
+            let frames = frames.unwrap_or_default();
+            let files: Vec<String> = frames.iter().map(|f| f.file.clone()).collect();
+            Ended { at: run.ended, crash: crash_of(&frames), by_library: by_library(&files) }
         })
         .collect();
-    ended.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    ended.sort_by_key(|run| std::cmp::Reverse(run.at));
     ended
 }
 
@@ -104,18 +125,62 @@ impl Driver {
     }
 }
 
-/// The driver a crashed thread was in, by the files its frames were in (innermost first): the
-/// outermost frame in a graphics library, the API the app (or the driver's own thread) called
-/// into. So OpenGL ES drawn by ANGLE over the Vulkan driver counts as OpenGL ES's (its frames sit
-/// above the Vulkan driver's), and a Mali's Vulkan driver, a file of its OpenGL ES library, counts
-/// as Vulkan's (the Vulkan loader's frame sits above it). None: a crash elsewhere.
-fn driver_of(files: &[String]) -> Option<Driver> {
+/// What a crash says of the GPU's drivers, by its thread's frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crash {
+    /// In a GPU driver, called through this API (a frame's function names it).
+    In(Driver),
+    /// In a GPU driver, no frame naming the API: the backend the run was on.
+    InDriver,
+}
+
+/// What the crashed thread's frames (innermost first) say: the API whose function the outermost
+/// frame naming one was in, the API the app (or the driver's own thread) called into, so OpenGL ES
+/// drawn by ANGLE over the Vulkan driver counts as OpenGL ES's (its `gl…` frames sit above the
+/// Vulkan driver's) and a Mali's Vulkan driver as Vulkan's (`vkCreateGraphicsPipelines` above its
+/// compiler's frames, all in libGLES_mali.so); else in a GPU driver if a frame is in a graphics
+/// library, its API unnamed. None: a crash elsewhere.
+fn crash_of(frames: &[crate::app_log::CrashedFrame]) -> Option<Crash> {
+    if let Some(api) = frames.iter().filter_map(|f| api_of(&f.function)).next_back() {
+        return Some(Crash::In(api));
+    }
+    frames.iter().any(|f| library(&f.file).is_some()).then_some(Crash::InDriver)
+}
+
+/// The graphics API a function is one of (or part of), by its name: Vulkan's `vk…` and the
+/// Vulkan loader's and drivers' `vulkan::…`; OpenGL ES's and EGL's `gl…` and `egl…` (and ANGLE's
+/// `GL_…` and `EGL_…`). A driver's own functions (`gles_…`, `cmpbe_…`) name none.
+fn api_of(function: &str) -> Option<Driver> {
+    // the name alone: no parameters or offset
+    let name = function.split(['(', '+', ' ']).next().unwrap_or_default();
+    if name.starts_with("vulkan::") {
+        return Some(Driver::Vulkan);
+    }
+    let last = name.rsplit("::").next().unwrap_or_default();
+    let named = |prefix: &str| {
+        last.strip_prefix(prefix).and_then(|rest| rest.chars().next()).is_some_and(|c| c.is_ascii_uppercase())
+    };
+    if named("vk") {
+        Some(Driver::Vulkan)
+    } else if named("gl") || named("egl") || named("GL_") || named("EGL_") {
+        Some(Driver::Gl)
+    } else {
+        None
+    }
+}
+
+/// The driver builds before this one counted a crash in, by its frames' files: the outermost
+/// frame in a graphics library, by its file's name alone (see [`library`]). Wrong for a Mali's
+/// Vulkan driver called straight (a file of its OpenGL ES library), which is why it is only what
+/// a record of theirs is counted again from.
+fn by_library(files: &[String]) -> Option<Driver> {
     files.iter().filter_map(|file| library(file)).next_back()
 }
 
-/// The graphics API the library at `path` is part of, if it is one: Vulkan's loader
-/// (libvulkan.so) or a vendor's Vulkan driver (vulkan.<chip>.so, in the system's own folders);
-/// OpenGL ES's and EGL's libraries, the system's, the vendors' and ANGLE's.
+/// Whether the library at `path` is a GPU driver's, and the API its file name goes with: Vulkan's
+/// loader (libvulkan.so) or a vendor's Vulkan driver (vulkan.<chip>.so, in the system's own
+/// folders); OpenGL ES's and EGL's libraries, the system's, the vendors' and ANGLE's. Only whether
+/// it is one tells a crash's driver: a vendor's one library can hold both APIs' drivers.
 fn library(path: &str) -> Option<Driver> {
     let path = path.to_ascii_lowercase();
     let name = path.rsplit('/').next().unwrap_or(&path);
@@ -143,6 +208,10 @@ struct Crashes {
     left_vulkan: bool,
     /// When the newest run counted ended (milliseconds since 1970): none before it counts again.
     seen: i64,
+    /// Whether they were counted by their frames' functions (see [`crash_of`]): false in a record
+    /// from builds that counted them by their libraries' files, whose crashes still among the
+    /// last runs are counted again.
+    by_frames: bool,
     /// The system they crashed under (Android's build fingerprint).
     system: String,
 }
@@ -164,15 +233,24 @@ impl Crashes {
         }
     }
 
+    fn take(&mut self, driver: Driver) {
+        match driver {
+            Driver::Vulkan => self.vulkan = self.vulkan.saturating_sub(1),
+            Driver::Gl => self.gl = self.gl.saturating_sub(1),
+        }
+    }
+
     fn line(&self) -> String {
+        let yes = |b: bool| if b { "yes" } else { "no" };
         format!(
-            "{} vulkan {}, gl {}, settled on {}, left vulkan {}, seen {}, system {}",
+            "{} vulkan {}, gl {}, settled on {}, left vulkan {}, seen {}, by frames {}, system {}",
             Crashes::PREFIX,
             self.vulkan,
             self.gl,
             self.settled.map_or("none", Driver::word),
-            if self.left_vulkan { "yes" } else { "no" },
+            yes(self.left_vulkan),
             self.seen,
+            yes(self.by_frames),
             self.system
         )
     }
@@ -190,6 +268,7 @@ impl Crashes {
                 "settled on" => crashes.settled = Driver::from_word(value),
                 "left vulkan" => left = Some(value == "yes"),
                 "seen" => crashes.seen = value.parse().ok()?,
+                "by frames" => crashes.by_frames = value == "yes",
                 _ => {}
             }
         }
@@ -208,13 +287,13 @@ struct Decided {
     said: Vec<(log::Level, String)>,
 }
 
-/// The record after `runs` (newest first: when each ended, and the driver it crashed in if it
-/// did) under the system `system`, from its start `start` and the crashes it kept; `order` the
-/// backends by index (asked only once a driver has crashed). None: nothing to change.
+/// The record after `runs` (newest first) under the system `system`, from its start `start` and
+/// the crashes it kept; `order` the backends by index (asked only once a driver has crashed). None:
+/// nothing to change.
 fn decide(
     start: Option<(usize, Stage)>,
     kept: Option<Crashes>,
-    runs: &[(i64, Option<Driver>)],
+    runs: &[Ended],
     system: &str,
     order: impl FnOnce() -> Vec<wgpu::Backends>,
 ) -> Option<Decided> {
@@ -232,20 +311,70 @@ fn decide(
                 ));
                 start = Some((0, Stage::Made));
             }
-            Crashes { seen: kept.seen, system: system.to_owned(), ..Crashes::default() }
+            Crashes { seen: kept.seen, by_frames: true, system: system.to_owned(), ..Crashes::default() }
         }
-        None => Crashes { system: system.to_owned(), ..Crashes::default() },
+        None => Crashes { by_frames: true, system: system.to_owned(), ..Crashes::default() },
     };
     let looked = runs.get(..runs.len().min(LOOKED_AT)).unwrap_or_default();
-    // each crash counted once, in the first start that sees it
-    let new: Vec<Driver> = looked.iter().filter(|(at, _)| *at > crashes.seen).filter_map(|(_, d)| *d).collect();
-    if new.is_empty() {
+    // each crash counted once, in the first start that sees it; those a record counted by their
+    // libraries' files counted again by their frames, while among the last runs
+    let new: Vec<&Ended> = looked.iter().filter(|run| run.at > crashes.seen && run.crash.is_some()).collect();
+    let again: Vec<&Ended> = if crashes.by_frames {
+        Vec::new()
+    } else {
+        looked
+            .iter()
+            .filter(|run| run.at <= crashes.seen && (run.crash.is_some() || run.by_library.is_some()))
+            .collect()
+    };
+    if new.is_empty() && again.is_empty() {
         return (!said.is_empty()).then_some(Decided { start, crashes, said });
+    }
+    // the backend the record has the app on: the driver of a crash whose frames name none
+    let order = order();
+    let on_index = start.map_or(0, |(backend, _)| backend);
+    let on = order.get(on_index).copied().and_then(Driver::of);
+    let driver = |run: &Ended| match run.crash? {
+        Crash::In(driver) => Some(driver),
+        Crash::InDriver => on,
+    };
+    let mut counted_again = 0;
+    for run in &again {
+        let is = driver(run);
+        if run.by_library != is {
+            counted_again += 1;
+            if let Some(was) = run.by_library {
+                crashes.take(was);
+            }
+            if let Some(is) = is {
+                crashes.add(is);
+            }
+        }
+    }
+    crashes.by_frames = true;
+    if counted_again > 0 {
+        // on OpenGL ES with Vulkan's driver now known to have crashed: sent off Vulkan for it
+        // (by a try that never finished), and kept there
+        if crashes.vulkan > 0 && on == Some(Driver::Gl) && crashes.settled.is_none() {
+            crashes.left_vulkan = true;
+        }
+        said.push((
+            log::Level::Warn,
+            format!(
+                "{counted_again} of the last runs' crashes counted again by their frames: under this system, {} \
+                 crashes in Vulkan's driver, {} in OpenGL ES's",
+                crashes.vulkan, crashes.gl
+            ),
+        ));
+    }
+    let new: Vec<Driver> = new.into_iter().filter_map(driver).collect();
+    if new.is_empty() {
+        return Some(Decided { start, crashes, said });
     }
     for driver in &new {
         crashes.add(*driver);
     }
-    crashes.seen = looked.iter().map(|(at, _)| *at).fold(crashes.seen, i64::max);
+    crashes.seen = looked.iter().map(|run| run.at).fold(crashes.seen, i64::max);
     said.push((
         log::Level::Info,
         format!(
@@ -255,16 +384,13 @@ fn decide(
             crashes.gl
         ),
     ));
-    // the backend the record has the app on, and whether the newest run or two of the last three
-    // crashed in its driver, one of them new
-    let order = order();
-    let on_index = start.map_or(0, |(backend, _)| backend);
-    let on = order.get(on_index).copied().and_then(Driver::of);
+    // whether the newest run or two of the last three crashed in the driver of the backend the
+    // record has the app on, one of them new
     let other = on.and_then(|on| Some((on.other(), order.iter().position(|b| Driver::of(*b) == Some(on.other()))?)));
     let (Some(on), Some((other, other_index))) = (on, other) else {
         return Some(Decided { start, crashes, said });
     };
-    let crashed_in = |run: &(i64, Option<Driver>)| run.1 == Some(on);
+    let crashed_in = |run: &Ended| driver(run) == Some(on);
     let often = looked.first().is_some_and(crashed_in) || looked.iter().filter(|run| crashed_in(run)).count() >= 2;
     if !(often && new.contains(&on)) {
         return Some(Decided { start, crashes, said });
@@ -321,19 +447,18 @@ fn decide(
 
 /// [`decide`] on the record in `dir` (for `build`, the app's and the system's), written back if it
 /// changes.
-fn update_in(
-    dir: &Path,
-    build: &str,
-    runs: &[(i64, Option<Driver>)],
-    system: &str,
-    order: impl FnOnce() -> Vec<wgpu::Backends>,
-) {
+fn update_in(dir: &Path, build: &str, runs: &[Ended], system: &str, order: impl FnOnce() -> Vec<wgpu::Backends>) {
     let _writing = writing();
     let path = dir.join(RECORD);
     let saved = std::fs::read_to_string(&path).unwrap_or_default();
     let start = read(&saved);
     let kept = after_build(&saved).lines().find_map(Crashes::parse);
     let Some(decided) = decide(start, kept, runs, system, order) else { return };
+    // the pipeline a try that never finished was making, told here as the record is written
+    // without it (else the start tells it, see `start_in`)
+    if let (Some((backend, Stage::Trying)), Some(pipeline)) = (start, making(&saved)) {
+        log::warn!("the last run crashed trying graphics backend {backend}, making pipeline {pipeline}");
+    }
     for (level, line) in &decided.said {
         log::log!(*level, "{line}");
     }
@@ -396,9 +521,49 @@ mod tests {
         \x20   #00 pc 0000000000001234  /apex/com.android.runtime/lib64/bionic/libc.so (memcpy+12)\n\
         \x20   #01 pc 0000000000fedcba  /data/app/~~a==/io.github.artcraftandroid.procraft-b==/base.apk\n";
 
-    fn files(trace: &str) -> Vec<String> {
-        crate::app_log::crashed_frame_files(trace.as_bytes())
+    fn frames(trace: &str) -> Vec<crate::app_log::CrashedFrame> {
+        crate::app_log::crashed_frames(trace.as_bytes())
     }
+
+    fn files(trace: &str) -> Vec<String> {
+        frames(trace).into_iter().map(|f| f.file).collect()
+    }
+
+    /// The Pixel 8's crash (Mali-G715, driver r54p3) with push #4, as its log told it: its Vulkan
+    /// driver's shader compiler, inside `vkCreateGraphicsPipelines`, called straight from the app
+    /// as it made the canvases' pipelines (no Vulkan loader's frame), every frame of the driver in
+    /// libGLES_mali.so.
+    const MALI_VULKAN_CRASH: &str = "signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault address 0x40\n\
+        the process had run 7 s\n\
+        cause: null pointer dereference\n\
+        thread 17657 \"DefaultDispatch\", which crashed:\n\
+        \x20   x0  0000d7c868a01c28  x1  0000000000000000  x2  0000d7c868a7deb0  x3  0000d7c868a7dfa0\n\
+        \x20   #00 pc 0000000001dc4a94  /vendor/lib64/egl/libGLES_mali.so (cmpbep_node_get_child+20) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #01 pc 0000000001dbb2c8  /vendor/lib64/egl/libGLES_mali.so (cmpbep_spirv_get_imagesampler_and_offset_from_image_addr+104) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #02 pc 0000000001e1824c  /vendor/lib64/egl/libGLES_mali.so (spir2lir::image_addr_is_yuv(cmpbe_shaderctx const*, cmpbe_node*)+44) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #03 pc 0000000001e14184  /vendor/lib64/egl/libGLES_mali.so (spir2lir::SPIR2LIR::on_evaluate(spv::Op, unsigned int const*, unsigned int)+15764) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #04 pc 0000000001e1c894  /vendor/lib64/egl/libGLES_mali.so (SPIR_Parser::parse(unsigned int const*, unsigned int)+2548) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #05 pc 0000000001e195fc  /vendor/lib64/egl/libGLES_mali.so (spirv_compile_shader+268) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #06 pc 0000000001cc6618  /vendor/lib64/egl/libGLES_mali.so (cmpbe_v2_compile_multiple_shaders+2568) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #07 pc 0000000001ae9508  /vendor/lib64/egl/libGLES_mali.so (gfx::compiler::compile_shaders(gfx::shader_set const&, gfx::shader_set&, gfx::shader_state const&, gfx::mem_allocator&, gfx::compilation_dynamic_args&, cutils_cmpbe_dump_ctx**, unsigned long*, gfx::mem_blob*, gfx::pipeline_exec_info*)+1144) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #08 pc 0000000001ae9ff8  /vendor/lib64/egl/libGLES_mali.so (gfx::compiler::compile_shaders_with_cache(gfx::shader_set const&, gfx::shader_set&, gfx::shader_state const&, compiler_cache*, gfx::mem_allocator&, cutils_cmpbe_dump_ctx**, bool*, unsigned long*, gfx::pipeline_exec_info*)+408) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #09 pc 000000000097bee4  /vendor/lib64/egl/libGLES_mali.so (vulkan::graphics_pipeline::compile_shaders(VkGraphicsPipelineCreateInfo const&, gfx::device&, vulkan::pipeline_rendering_info const&, unsigned long, cutils_cmpbe_dump_ctx**, compiler_cache*, gfx::mem_allocator&, vulkan::compiler_and_shader_info*)+5140) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #10 pc 0000000000976a2c  /vendor/lib64/egl/libGLES_mali.so (vkCreateGraphicsPipelines+1276) (BuildId: 2c2281268b83c5281ab0e28d67be8b6f28a230fa)\n\
+        \x20   #11 pc 00000000012fabec  /data/app/~~ncAC2qztKrNkM7LFjzpqWQ==/io.github.artcraftandroid.procraft-5i_FSD9mPkMG0SmBCML-Lg==/base.apk\n\
+        \x20   #12 pc 00000000011e1c9c  /data/app/~~ncAC2qztKrNkM7LFjzpqWQ==/io.github.artcraftandroid.procraft-5i_FSD9mPkMG0SmBCML-Lg==/base.apk\n\
+        \x20   #13 pc 0000000000c7835c  /data/app/~~ncAC2qztKrNkM7LFjzpqWQ==/io.github.artcraftandroid.procraft-5i_FSD9mPkMG0SmBCML-Lg==/base.apk (uniffi_procraft_core_fn_func_warm_gpu+16)\n\
+        \x20   #14 pc 00000000002e31f8  /system/framework/arm64/boot.oat (art_jni_trampoline+120) (BuildId: fc996a401a67f0dcdb5ecd265274b2ce04b0a52a)\n\
+        \x20   #15 pc 00000000004de040  /apex/com.android.art/lib64/libart.so (art::Thread::CreateCallback(void*)+1392) (BuildId: 73a1687a65f8dc69602d48924d924e42)\n\
+        \x20   #16 pc 0000000000085fd4  /apex/com.android.runtime/lib64/bionic/libc.so (__start_thread+68) (BuildId: 1c11eb7593faec120ef862d0d8b91391)\n\
+        thread 17494 \"ndroid.procraft\":\n\
+        \x20   #00 pc 00000000000eef8c  /apex/com.android.runtime/lib64/bionic/libc.so (__getdents64+12) (BuildId: 1c11eb7593faec120ef862d0d8b91391)\n";
+
+    /// The same driver's own compiler thread crashing, its frames naming no API.
+    const MALI_COMPILER_THREAD_CRASH: &str = "signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault address 0x0\n\
+        thread 17811 \"mali-compiler\", which crashed:\n\
+        \x20   #00 pc 0000000001dc4a94  /vendor/lib64/egl/libGLES_mali.so (cmpbep_node_get_child+20) (BuildId: 2c)\n\
+        \x20   #01 pc 0000000001cc8e6c  /vendor/lib64/egl/libGLES_mali.so (start_routine+364) (BuildId: 2c)\n\
+        \x20   #02 pc 0000000000096fe4  /apex/com.android.runtime/lib64/bionic/libc.so (__pthread_start(void*)+180) (BuildId: 1c)\n";
 
     fn crash(at: i64, trace: &str) -> EndedRun {
         EndedRun { ended: at, crashed_natively: true, trace: Some(trace.as_bytes().to_vec()) }
@@ -427,35 +592,66 @@ mod tests {
 
     const VULKAN_FIRST: [Backends; 2] = [Backends::VULKAN, Backends::GL];
 
+    /// A crash is told by the outermost frame naming one of the graphics APIs' functions; with
+    /// none named, a crash in a graphics library is in the driver of the backend the run was on.
+    /// The library's file never tells which: the Pixel 8's Vulkan crash is all in
+    /// libGLES_mali.so, which builds before told as OpenGL ES's.
     #[test]
-    fn a_crash_is_told_by_the_outermost_graphics_library_its_thread_was_in() {
-        assert_eq!(driver_of(&files(VULKAN_CRASH)), Some(Driver::Vulkan));
-        assert_eq!(driver_of(&files(GL_CRASH)), Some(Driver::Gl));
-        assert_eq!(driver_of(&files(APP_CRASH)), None);
-        let of = |files: &[&str]| driver_of(&files.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>());
+    fn a_crash_is_told_by_the_outermost_graphics_api_function_its_thread_was_in() {
+        assert_eq!(crash_of(&frames(VULKAN_CRASH)), Some(Crash::In(Driver::Vulkan)));
+        assert_eq!(crash_of(&frames(GL_CRASH)), Some(Crash::In(Driver::Gl)));
+        assert_eq!(crash_of(&frames(APP_CRASH)), None);
+        assert_eq!(crash_of(&frames(MALI_VULKAN_CRASH)), Some(Crash::In(Driver::Vulkan)));
+        assert_eq!(by_library(&files(MALI_VULKAN_CRASH)), Some(Driver::Gl), "how builds before told it");
+        assert_eq!(crash_of(&frames(MALI_COMPILER_THREAD_CRASH)), Some(Crash::InDriver));
+        let of = |frames: &[(&str, &str)]| {
+            crash_of(
+                &frames
+                    .iter()
+                    .map(|(file, function)| crate::app_log::CrashedFrame {
+                        file: (*file).to_owned(),
+                        function: (*function).to_owned(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
         // ANGLE's OpenGL ES over the Vulkan driver: OpenGL ES's
         assert_eq!(
             of(&[
-                "/vendor/lib64/hw/vulkan.samsung.so",
-                "/system/lib64/libvulkan.so",
-                "/system/lib64/libGLESv2_angle.so",
-                "/data/app/~~a==/io.github.artcraftandroid.procraft-b==/base.apk"
+                ("/vendor/lib64/hw/vulkan.samsung.so", "vkQueueSubmit"),
+                ("/system/lib64/libGLESv2_angle.so", "rx::vk::Renderer::submitCommands(rx::vk::Context*)"),
+                ("/system/lib64/libGLESv2_angle.so", "GL_Flush"),
+                ("/data/app/~~a==/io.github.artcraftandroid.procraft-b==/base.apk", "")
             ]),
-            Some(Driver::Gl)
+            Some(Crash::In(Driver::Gl))
         );
-        // a Mali's Vulkan driver (a file of its OpenGL ES library) under the Vulkan loader: Vulkan's
+        // the system's EGL in its own namespace; a Mali's OpenGL ES (its own functions, then the API's)
         assert_eq!(
-            of(&["/vendor/lib64/egl/libGLES_mali.so", "/system/lib64/libvulkan.so", "base.apk"]),
-            Some(Driver::Vulkan)
+            of(&[("/system/lib64/libEGL.so", "android::eglSwapBuffersWithDamageKHRImpl")]),
+            Some(Crash::In(Driver::Gl))
         );
-        assert_eq!(of(&["/vendor/lib64/egl/libGLES_mali.so", "base.apk"]), Some(Driver::Gl));
-        // the driver's own thread
         assert_eq!(
-            of(&["/vendor/lib64/hw/vulkan.adreno.so", "/apex/com.android.runtime/lib64/bionic/libc.so"]),
-            Some(Driver::Vulkan)
+            of(&[
+                ("/vendor/lib64/egl/libGLES_mali.so", "gles_texture_upload"),
+                ("/vendor/lib64/egl/libGLES_mali.so", "glTexSubImage2D")
+            ]),
+            Some(Crash::In(Driver::Gl))
         );
-        // a library of the app's own named like a driver isn't one
-        assert_eq!(of(&["/data/app/~~a==/x-b==/lib/arm64/vulkan.mine.so"]), None);
+        // a stripped Vulkan driver's own thread: in a driver, which one by the backend
+        assert_eq!(
+            of(&[
+                ("/vendor/lib64/hw/vulkan.adreno.so", ""),
+                ("/apex/com.android.runtime/lib64/bionic/libc.so", "__start_thread")
+            ]),
+            Some(Crash::InDriver)
+        );
+        // a library of the app's own named like a driver isn't one; nor is a function merely
+        // starting with the letters
+        assert_eq!(of(&[("/data/app/~~a==/x-b==/lib/arm64/vulkan.mine.so", "")]), None);
+        assert_eq!(
+            of(&[("/apex/com.android.runtime/lib64/bionic/libc.so", "globfree"), ("base.apk", "vkcache_load")]),
+            None
+        );
         assert_eq!(of(&[]), None);
     }
 
@@ -467,15 +663,22 @@ mod tests {
             settled: Some(Driver::Gl),
             left_vulkan: true,
             seen: 1_763_926_445_246,
+            by_frames: true,
             system: SYSTEM.to_owned(),
         };
         assert_eq!(
             crashes.line(),
             format!(
-                "driver crashes: vulkan 5, gl 1, settled on gl, left vulkan yes, seen 1763926445246, system {SYSTEM}"
+                "driver crashes: vulkan 5, gl 1, settled on gl, left vulkan yes, seen 1763926445246, by frames yes, \
+                 system {SYSTEM}"
             )
         );
-        assert_eq!(Crashes::parse(&crashes.line()), Some(crashes));
+        assert_eq!(Crashes::parse(&crashes.line()), Some(crashes.clone()));
+        // a line written before crashes were told by their frames
+        let before = format!(
+            "driver crashes: vulkan 5, gl 1, settled on gl, left vulkan yes, seen 1763926445246, system {SYSTEM}"
+        );
+        assert_eq!(Crashes::parse(&before), Some(Crashes { by_frames: false, ..crashes }));
         assert_eq!(Crashes::parse("driver crashes: vulkan five, gl 1, settled on none, seen 1, system x"), None);
         assert_eq!(Crashes::parse("1 drew"), None);
     }
@@ -494,12 +697,21 @@ mod tests {
         assert_eq!(start, 1);
         assert_eq!(
             crashes,
-            Some(Crashes { vulkan: 1, gl: 0, settled: None, left_vulkan: true, seen: 200, system: SYSTEM.to_owned() })
+            Some(Crashes {
+                vulkan: 1,
+                gl: 0,
+                settled: None,
+                left_vulkan: true,
+                seen: 200,
+                by_frames: true,
+                system: SYSTEM.to_owned()
+            })
         );
         assert_eq!(
             std::fs::read_to_string(dir.join(RECORD)).unwrap(),
             format!(
-                "1 made\n{BUILD}\ndriver crashes: vulkan 1, gl 0, settled on none, left vulkan yes, seen 200, system {SYSTEM}"
+                "1 made\n{BUILD}\ndriver crashes: vulkan 1, gl 0, settled on none, left vulkan yes, seen 200, by frames yes, \
+                 system {SYSTEM}"
             )
         );
         // the try on it noted as before, the crashes kept beside it; one that drew is kept for
@@ -510,7 +722,8 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join(RECORD)).unwrap(),
             format!(
-                "1 drew\n{BUILD}\ndriver crashes: vulkan 1, gl 0, settled on none, left vulkan yes, seen 200, system {SYSTEM}"
+                "1 drew\n{BUILD}\ndriver crashes: vulkan 1, gl 0, settled on none, left vulkan yes, seen 200, by frames yes, \
+                 system {SYSTEM}"
             )
         );
         assert_eq!(built_by(&std::fs::read_to_string(dir.join(RECORD)).unwrap()), BUILD);
@@ -558,7 +771,9 @@ mod tests {
         // the one crash counted, nothing more
         let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap();
         assert!(
-            saved.ends_with(&format!("vulkan 1, gl 0, settled on none, left vulkan no, seen 300, system {SYSTEM}")),
+            saved.ends_with(&format!(
+                "vulkan 1, gl 0, settled on none, left vulkan no, seen 300, by frames yes, system {SYSTEM}"
+            )),
             "{saved}"
         );
         // on OpenGL ES (no Vulkan device made), a Vulkan driver's crash is counted, not acted on
@@ -717,6 +932,7 @@ driver crashes: {crashes}, system {SYSTEM}"
                 settled: None,
                 left_vulkan: false,
                 seen: 100,
+                by_frames: true,
                 system: UPDATED.to_owned()
             })
         );
@@ -733,11 +949,148 @@ driver crashes: {crashes}, system {SYSTEM}"
             settled: Some(Driver::Gl),
             left_vulkan: true,
             seen: 100,
+            by_frames: true,
             system: SYSTEM.to_owned(),
         };
         std::fs::write(dir.join(RECORD), format!("1 drew\n{BUILD}\n{}", settled.line())).unwrap();
         assert_eq!(start_after(&dir, &[closed(200)], UPDATED, &VULKAN_FIRST).0, 0);
         for name in ["updated", "updated-settled"] {
+            std::fs::remove_dir_all(folder(name)).unwrap();
+        }
+    }
+
+    /// The Pixel 8 with push #4: its Vulkan compiler crashed making the canvases' pipelines (the
+    /// record left trying Vulkan). The next start counts it as Vulkan's and starts on OpenGL ES,
+    /// sent off Vulkan for good under this system: OpenGL ES is kept even where pipelines fail on
+    /// it (which would otherwise go back to Vulkan and crash every start). OpenGL ES's driver
+    /// crashing later settles on one for good; neither goes back and forth.
+    #[test]
+    fn the_pixel_8s_vulkan_compiler_crash_starts_on_opengl_es_and_keeps_it() {
+        let dir = folder("pixel8");
+        // push #4 tried Vulkan as it made its pipelines, and crashed making Liquify's
+        note_in(&dir, BUILD, 0, Stage::Trying);
+        super::super::making_in(&dir, "fs_liquified", "fs_liquified");
+        assert!(
+            std::fs::read_to_string(dir.join(RECORD))
+                .unwrap()
+                .ends_with("making pipeline: fs_liquified (fs_liquified)")
+        );
+        let (start, crashes) = start_after(&dir, &[crash(200, MALI_VULKAN_CRASH), closed(100)], SYSTEM, &VULKAN_FIRST);
+        assert_eq!(start, 1);
+        assert_eq!(crashes.as_ref().map(|c| (c.vulkan, c.gl, c.left_vulkan, c.settled)), Some((1, 0, true, None)));
+        let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap();
+        // (the pipeline told as the record is written, and left out of it)
+        assert!(saved.starts_with("1 made\n"), "{saved}");
+        assert_eq!(saved.lines().count(), 3, "{saved}");
+        // OpenGL ES kept whatever fails on it, and the next starts stay
+        assert!(vulkan_crashed(&saved));
+        note_in(&dir, BUILD, 1, Stage::Trying);
+        note_in(&dir, BUILD, 1, Stage::Made);
+        note_in(&dir, BUILD, 1, Stage::Drew);
+        for runs in [
+            vec![closed(300), crash(200, MALI_VULKAN_CRASH)],
+            vec![closed(400), closed(300), crash(200, MALI_VULKAN_CRASH)],
+        ] {
+            assert_eq!(start_after(&dir, &runs, SYSTEM, &VULKAN_FIRST).0, 1);
+        }
+        assert!(vulkan_crashed(&std::fs::read_to_string(dir.join(RECORD)).unwrap()));
+        // the app updated (the shader mended), its device made on OpenGL ES: still OpenGL ES under
+        // this system
+        note_in(&dir, "another build", 1, Stage::Trying);
+        note_in(&dir, "another build", 1, Stage::Made);
+        assert_eq!(start_after(&dir, &[closed(500), closed(400)], SYSTEM, &VULKAN_FIRST).0, 1);
+        // OpenGL ES's driver crashes too: one settled on for good (the one not crashed last, at one
+        // each), and its crashing again changes nothing
+        let (start, crashes) = start_after(&dir, &[crash(600, GL_CRASH), closed(500)], SYSTEM, &VULKAN_FIRST);
+        assert_eq!(start, 0);
+        assert_eq!(crashes.as_ref().map(|c| (c.vulkan, c.gl, c.settled)), Some((1, 1, Some(Driver::Vulkan))));
+        note_in(&dir, BUILD, 0, Stage::Drew);
+        let (start, crashes) =
+            start_after(&dir, &[crash(700, MALI_VULKAN_CRASH), crash(600, GL_CRASH)], SYSTEM, &VULKAN_FIRST);
+        assert_eq!(start, 0);
+        assert_eq!(crashes.map(|c| (c.vulkan, c.gl, c.settled)), Some((2, 1, Some(Driver::Vulkan))));
+        // a new system: Vulkan again
+        assert_eq!(start_after(&dir, &[closed(800)], UPDATED, &VULKAN_FIRST).0, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The record the Pixel 8 was left with by push #4, which counted its Vulkan crash as OpenGL
+    /// ES's ("vulkan 0, gl 1, left vulkan no"): on OpenGL ES, but not kept there, so pipelines
+    /// failing on it would go back to Vulkan and crash every start, and an OpenGL ES crash would
+    /// send it back to Vulkan with nothing settled (Vulkan's crashes never counted, back and forth
+    /// for good). The next start counts the crash again, still among the last runs, by its
+    /// frames: Vulkan's, the app sent off it and kept on OpenGL ES.
+    #[test]
+    fn a_record_that_counted_a_mali_vulkan_crash_as_opengl_es_counts_it_again() {
+        let dir = folder("pixel8-record");
+        let build = "1795969686756 google/shiba/shiba:17/CP4A.261105.040.A1/2026111801:user/release-keys";
+        let system = "google/shiba/shiba:17/CP4A.261105.040.A1/2026111801:user/release-keys";
+        let crashed = 1_795_969_694_773;
+        std::fs::write(
+            dir.join(RECORD),
+            format!(
+                "1 made\n{build}\ndriver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen {crashed}, system \
+                 {system}"
+            ),
+        )
+        .unwrap();
+        assert!(!vulkan_crashed(&std::fs::read_to_string(dir.join(RECORD)).unwrap()));
+        assert!(opengl_crashed(&std::fs::read_to_string(dir.join(RECORD)).unwrap()));
+        // the start after (the app updated, or not): the logged run ended since
+        let runs = [closed(crashed + 60_000), crash(crashed, MALI_VULKAN_CRASH), closed(crashed - 3_600_000)];
+        update_in(&dir, build, &ended(&runs), system, || VULKAN_FIRST.to_vec());
+        let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap();
+        assert_eq!(
+            saved,
+            format!(
+                "1 made\n{build}\ndriver crashes: vulkan 1, gl 0, settled on none, left vulkan yes, seen {crashed}, by \
+                 frames yes, system {system}"
+            )
+        );
+        assert!(vulkan_crashed(&saved));
+        assert!(!opengl_crashed(&saved), "a Vulkan device lost may still go to OpenGL ES");
+        assert_eq!(start_in(&dir, &VULKAN_FIRST), 1);
+        // counted once: the same runs again change nothing
+        update_in(&dir, build, &ended(&runs), system, || VULKAN_FIRST.to_vec());
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), saved);
+        // a crash told the same either way (in OpenGL ES's own library and function) stays as it was
+        let dir = folder("pixel8-record-gl");
+        std::fs::write(
+            dir.join(RECORD),
+            format!("1 drew\n{BUILD}\ndriver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 200, system {SYSTEM}"),
+        )
+        .unwrap();
+        update_in(&dir, BUILD, &ended(&[crash(200, GL_CRASH)]), SYSTEM, || VULKAN_FIRST.to_vec());
+        let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap();
+        assert!(
+            saved.ends_with(&format!(
+                "vulkan 0, gl 1, settled on none, left vulkan no, seen 200, by frames yes, system {SYSTEM}"
+            )),
+            "{saved}"
+        );
+        procraft_gpu::vulkan_crashed(false);
+        for name in ["pixel8-record", "pixel8-record-gl"] {
+            std::fs::remove_dir_all(folder(name)).unwrap();
+        }
+    }
+
+    /// A crash in a GPU driver whose frames name no API is in the driver of the backend the run
+    /// was on, as the record has it: Mali's own compiler thread crashing on Vulkan is Vulkan's,
+    /// on OpenGL ES OpenGL ES's.
+    #[test]
+    fn a_driver_crash_naming_no_api_is_the_backend_the_run_was_on() {
+        let dir = folder("unnamed");
+        note_in(&dir, BUILD, 0, Stage::Drew);
+        let (start, crashes) = start_after(&dir, &[crash(100, MALI_COMPILER_THREAD_CRASH)], SYSTEM, &VULKAN_FIRST);
+        assert_eq!(start, 1);
+        assert_eq!(crashes.map(|c| (c.vulkan, c.gl)), Some((1, 0)));
+        let dir = folder("unnamed-gl");
+        let gl_first = [Backends::GL, Backends::VULKAN];
+        note_in(&dir, BUILD, 0, Stage::Drew);
+        let (start, crashes) = start_after(&dir, &[crash(100, MALI_COMPILER_THREAD_CRASH)], SYSTEM, &gl_first);
+        assert_eq!(start, 1);
+        assert_eq!(crashes.map(|c| (c.vulkan, c.gl)), Some((0, 1)));
+        for name in ["unnamed", "unnamed-gl"] {
             std::fs::remove_dir_all(folder(name)).unwrap();
         }
     }

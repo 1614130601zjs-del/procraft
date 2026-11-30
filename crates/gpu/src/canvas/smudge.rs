@@ -173,14 +173,17 @@ impl WetPipelines {
             ),
         });
         let pass = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("resident wet paint"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            })
+            crate::compute_pipeline(
+                device,
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some("resident wet paint"),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache,
+                },
+            )
         };
         let deposit = pass("cs_deposit");
         let deposit_run = pass("cs_deposit_run");

@@ -420,22 +420,16 @@ fn fs_balance(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return kept(i, vec4<f32>(out * c.a, c.a));
 }
 
-// the copy `offset` away from pixel middle `p`, read between its pixels; where nothing moves it, its
-// own pixel as it is: a filtered read at a pixel's middle comes out a level off it on some GPUs (an
-// Adreno 750's, its weights in 256ths: the middle worked out a hair short of it took 1/256 of the
-// pixel beside), so a layer Liquify had moved nothing of showed changed along every soft edge
-fn liquified(p: vec2<f32>, offset: vec2<f32>) -> vec4<f32> {
-    let i = vec2<i32>(p);
-    if (all(offset == vec2<f32>(0.0))) {
-        return kept(i, textureLoad(src, i, 0));
-    }
-    return kept(i, textureSampleLevel(src, smp, (p + offset) / fu.size.xy, 0.0));
-}
-
 // liquify: the copy from as far away as the field says, a.x of it; the field is a.yz of the canvas
-// across and down, read between its pixels
+// across and down, read between its pixels. Where nothing moves it, its own pixel as it is: a
+// filtered read at a pixel's middle comes out a level off it on some GPUs (an Adreno 750's, its
+// weights in 256ths: the middle worked out a hair short of it took 1/256 of the pixel beside), so
+// a layer Liquify had moved nothing of showed changed along every soft edge. Both reads of the
+// copy are made here, one after the other, and one is chosen: a Mali-G715's Vulkan compiler
+// crashed on them in a helper that returned early from the one (see `spirv_shapes.rs`)
 @fragment
 fn fs_liquified(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = vec2<i32>(pos.xy);
     let last = vec2<i32>(textureDimensions(table)) - 1;
     let at = pos.xy * fu.a.yz - 0.5;
     let below = floor(at);
@@ -444,7 +438,10 @@ fn fs_liquified(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let b = clamp(vec2<i32>(below) + 1, vec2<i32>(0), last);
     let top = mix(textureLoad(table, a, 0).xy, textureLoad(table, vec2<i32>(b.x, a.y), 0).xy, t.x);
     let bottom = mix(textureLoad(table, vec2<i32>(a.x, b.y), 0).xy, textureLoad(table, b, 0).xy, t.x);
-    return liquified(pos.xy, mix(top, bottom, t.y) * fu.a.x);
+    let offset = mix(top, bottom, t.y) * fu.a.x;
+    let moved = textureSampleLevel(src, smp, (pos.xy + offset) / fu.size.xy, 0.0);
+    let still = textureLoad(src, i, 0);
+    return kept(i, select(moved, still, all(offset == vec2<f32>(0.0))));
 }
 
 // liquify on a GPU that can't draw into floats, its field kept as integers holding each float's
@@ -455,8 +452,10 @@ fn table_bits_at(q: vec2<i32>) -> vec2<f32> {
     return bitcast<vec2<f32>>(textureLoad(table_bits, q, 0).xy);
 }
 
+// (its reads of the copy as `fs_liquified` makes them)
 @fragment
 fn fs_liquified_bits(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let i = vec2<i32>(pos.xy);
     let last = vec2<i32>(textureDimensions(table_bits)) - 1;
     let at = pos.xy * fu.a.yz - 0.5;
     let below = floor(at);
@@ -465,7 +464,10 @@ fn fs_liquified_bits(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32
     let b = clamp(vec2<i32>(below) + 1, vec2<i32>(0), last);
     let top = mix(table_bits_at(a), table_bits_at(vec2<i32>(b.x, a.y)), t.x);
     let bottom = mix(table_bits_at(vec2<i32>(a.x, b.y)), table_bits_at(b), t.x);
-    return liquified(pos.xy, mix(top, bottom, t.y) * fu.a.x);
+    let offset = mix(top, bottom, t.y) * fu.a.x;
+    let moved = textureSampleLevel(src, smp, (pos.xy + offset) / fu.size.xy, 0.0);
+    let still = textureLoad(src, i, 0);
+    return kept(i, select(moved, still, all(offset == vec2<f32>(0.0))));
 }
 
 // clone: the copy from a.xy (pixels) away

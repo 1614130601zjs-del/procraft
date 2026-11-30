@@ -13135,31 +13135,34 @@ impl Canvas {
         {
             let multiply = matches!(look, Some(SelectionLook::Tint(_)));
             let pipeline = selection_pipelines.entry((target.format, multiply)).or_insert_with(|| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("selection"),
-                    layout: Some(&*display_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: selection_module,
-                        entry_point: Some("vs_selection"),
-                        compilation_options: Default::default(),
-                        buffers: &[],
+                crate::render_pipeline(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some("selection"),
+                        layout: Some(&*display_pipeline_layout),
+                        vertex: wgpu::VertexState {
+                            module: selection_module,
+                            entry_point: Some("vs_selection"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: selection_module,
+                            entry_point: Some("fs_selection"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: target.format,
+                                blend: Some(if multiply { MULTIPLY } else { PREMULTIPLIED_OVER }),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        multiview_mask: None,
+                        cache: kept,
                     },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: selection_module,
-                        entry_point: Some("fs_selection"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: target.format,
-                            blend: Some(if multiply { MULTIPLY } else { PREMULTIPLIED_OVER }),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: kept,
-                })
+                )
             });
             let i = inverse;
             let srgb_flag = if srgb { 1.0 } else { 0.0 };
@@ -13194,35 +13197,38 @@ impl Canvas {
         let style = self.active.filter(|a| !a.pencil).map(|a| a.style).filter(|s| s.tool == StrokeTool::Paint);
         if let Some(style) = style.filter(|_| !predicted.is_empty()) {
             let overlay_pipeline = overlay.entry(target.format).or_insert_with(|| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("prediction"),
-                    layout: Some(stamp_layout),
-                    vertex: wgpu::VertexState {
-                        module: overlay_module,
-                        entry_point: Some("vs_overlay"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: size_of::<StampInstance>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &STAMP_ATTRIBUTES,
-                        })],
+                crate::render_pipeline(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some("prediction"),
+                        layout: Some(stamp_layout),
+                        vertex: wgpu::VertexState {
+                            module: overlay_module,
+                            entry_point: Some("vs_overlay"),
+                            compilation_options: Default::default(),
+                            buffers: &[Some(wgpu::VertexBufferLayout {
+                                array_stride: size_of::<StampInstance>() as u64,
+                                step_mode: wgpu::VertexStepMode::Instance,
+                                attributes: &STAMP_ATTRIBUTES,
+                            })],
+                        },
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: overlay_module,
+                            entry_point: Some("fs_overlay"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: target.format,
+                                blend: Some(PREMULTIPLIED_OVER),
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        multiview_mask: None,
+                        cache: kept,
                     },
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil: None,
-                    multisample: wgpu::MultisampleState::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: overlay_module,
-                        entry_point: Some("fs_overlay"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: target.format,
-                            blend: Some(PREMULTIPLIED_OVER),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: kept,
-                })
+                )
             });
             let c = target.to_screen.then(to_clip);
             let offset = uniforms.push(&OverlayUniform {
@@ -13424,31 +13430,34 @@ impl Canvas {
             )
         });
         frost.entry(target.format).or_insert_with(|| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("frost"),
-                layout: Some(&*display_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: backdrop_module,
-                    entry_point: Some("vs_frost"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+            crate::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("frost"),
+                    layout: Some(&*display_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: backdrop_module,
+                        entry_point: Some("vs_frost"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: backdrop_module,
+                        entry_point: Some("fs_frost"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: target.format,
+                            blend: Some(PREMULTIPLIED_OVER),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: kept,
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: backdrop_module,
-                    entry_point: Some("fs_frost"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target.format,
-                        blend: Some(PREMULTIPLIED_OVER),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: kept,
-            })
+            )
         });
 
         // the scene, small: the surround and the canvas (its grid lines and the selection's look
@@ -14893,14 +14902,17 @@ impl Pipelines {
             );
             let smudge_pipeline_layout = layout("smudge", &[Some(&smudge_layout), Some(&brush_layout)]);
             let smudge_pass = |label, entry| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&smudge_pipeline_layout),
-                    module: &smudge_module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: kept,
-                })
+                crate::compute_pipeline(
+                    device,
+                    &wgpu::ComputePipelineDescriptor {
+                        label: Some(label),
+                        layout: Some(&smudge_pipeline_layout),
+                        module: &smudge_module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        cache: kept,
+                    },
+                )
             };
             let smudge_carry = smudge_pass("smudge carry", "cs_carry");
             let smudge_dull = smudge_pass("smudge dull", "cs_dull");
@@ -14970,17 +14982,20 @@ impl Pipelines {
             // a pass for each rule, which it takes as a constant (see `rule_laid` in stamp_rule.wgsl)
             let rule_passes = |label, groups: &wgpu::PipelineLayout, entry| {
                 [1u32, 2].map(|rule| {
-                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                        label: Some(label),
-                        layout: Some(groups),
-                        module: &rule_module,
-                        entry_point: Some(entry),
-                        compilation_options: wgpu::PipelineCompilationOptions {
-                            constants: &[("RULE", f64::from(rule))],
-                            ..Default::default()
+                    crate::compute_pipeline(
+                        device,
+                        &wgpu::ComputePipelineDescriptor {
+                            label: Some(label),
+                            layout: Some(groups),
+                            module: &rule_module,
+                            entry_point: Some(entry),
+                            compilation_options: wgpu::PipelineCompilationOptions {
+                                constants: &[("RULE", f64::from(rule))],
+                                ..Default::default()
+                            },
+                            cache: kept,
                         },
-                        cache: kept,
-                    })
+                    )
                 })
             };
             let plain_groups = layout("stamp rule", &[Some(&rule_layout), Some(&brush_layout)]);
@@ -15038,64 +15053,70 @@ impl Pipelines {
         }
         let overlay_module = module("overlay", include_str!("shaders/overlay.wgsl"));
         let stamp_pipeline = |label, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&stamp_layout),
-                vertex: wgpu::VertexState {
-                    module: &stamp_module,
-                    entry_point: Some("vs_stamp"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<StampInstance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &STAMP_ATTRIBUTES,
-                    })],
+            crate::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&stamp_layout),
+                    vertex: wgpu::VertexState {
+                        module: &stamp_module,
+                        entry_point: Some("vs_stamp"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: size_of::<StampInstance>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &STAMP_ATTRIBUTES,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &stamp_module,
+                        entry_point: Some("fs_stamp"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: abilities.stroke_format,
+                            blend: Some(blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: kept,
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &stamp_module,
-                    entry_point: Some("fs_stamp"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: abilities.stroke_format,
-                        blend: Some(blend),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: kept,
-            })
+            )
         };
         let stamp = stamp_pipeline("stamp", PREMULTIPLIED_OVER);
         let stamp_max = stamp_pipeline("stamp max", MAXIMUM);
         let full = |label, entry, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&composite_layout),
-                vertex: wgpu::VertexState {
-                    module: &composite_module,
-                    entry_point: Some("vs_full"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+            crate::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&composite_layout),
+                    vertex: wgpu::VertexState {
+                        module: &composite_module,
+                        entry_point: Some("vs_full"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &composite_module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: LAYER_FORMAT,
+                            blend,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: kept,
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &composite_module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: LAYER_FORMAT,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: kept,
-            })
+            )
         };
         Pipelines {
             layer: full("layer", "fs_layer", Some(PREMULTIPLIED_OVER)),
@@ -15146,35 +15167,38 @@ impl Pipelines {
             filter_layout: filter_pipeline_layout,
             liquify,
             liquify_bits,
-            mesh: device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("warp"),
-                layout: Some(&transform_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &transform_module,
-                    entry_point: Some("vs_mesh"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<[f32; 4]>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &MESH_ATTRIBUTES,
-                    })],
+            mesh: crate::render_pipeline(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("warp"),
+                    layout: Some(&transform_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &transform_module,
+                        entry_point: Some("vs_mesh"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: size_of::<[f32; 4]>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &MESH_ATTRIBUTES,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &transform_module,
+                        entry_point: Some("fs_mesh"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: LAYER_FORMAT,
+                            blend: Some(PREMULTIPLIED_OVER),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: kept,
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &transform_module,
-                    entry_point: Some("fs_mesh"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: LAYER_FORMAT,
-                        blend: Some(PREMULTIPLIED_OVER),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: kept,
-            }),
+            ),
             thumb: sampled_pipeline(
                 device,
                 kept,
@@ -15362,27 +15386,30 @@ fn blended_pipeline(
     format: wgpu::TextureFormat,
     blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some(vs),
-            compilation_options: Default::default(),
-            buffers: &[],
+    crate::render_pipeline(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some(vs),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache,
         },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fs),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
-        }),
-        multiview_mask: None,
-        cache,
-    })
+    )
 }
 
 fn sampled_pipeline(
@@ -18342,6 +18369,11 @@ mod tests {
             let mut shown = vec![canvas.read_composite(gpu).unwrap()];
             canvas.begin_transform(id);
             canvas.begin_liquify();
+            // nothing moved yet: the layer exactly as it is, in floats and in integers (a filtered
+            // read at each pixel's middle comes out a level off on an Adreno 750)
+            canvas.set_filter(Filter::Liquify { amount: 1.0 });
+            canvas.render(gpu, &mut doc, None);
+            assert!(canvas.read_composite(gpu).unwrap() == shown[0], "nothing moved, in integers {in_integers}");
             for (k, (mode, amount)) in ways.into_iter().enumerate() {
                 // a short stroke across a patch's edge, a different one each time
                 let (x, y) = (25.0 + 14.0 * k as f32, 22.0 + 9.0 * (k % 4) as f32);
@@ -18631,14 +18663,17 @@ mod tests {
             label: Some("shader probe"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("shader probe"),
-            layout: None,
-            module: &module,
-            entry_point: Some("probe"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
+        let pipeline = crate::compute_pipeline(
+            device,
+            &wgpu::ComputePipelineDescriptor {
+                label: Some("shader probe"),
+                layout: None,
+                module: &module,
+                entry_point: Some("probe"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            },
+        );
         let bytes: Vec<u8> = inputs.iter().flatten().flat_map(|c| c.to_le_bytes()).collect();
         let size = bytes.len() as u64;
         let values = device.create_buffer(&wgpu::BufferDescriptor {
