@@ -2004,10 +2004,25 @@ impl State {
             Ok(Some((running.layer_save(MOST_DATA)?, running.layer_draw(MOST_DRAWN)?)))
         });
         let Some(Some((after, list))) = answer else { return false };
+        self.lay_changed_items(layer, name, before, after, &list);
+        true
+    }
+
+    /// `layer`'s plugin changed its items from its data `before` to `after`, and draws `list` now:
+    /// the layer laid again as it draws them, as one step called `name`, its data `after` from
+    /// then on.
+    fn lay_changed_items(
+        &mut self,
+        layer: LayerId,
+        name: &str,
+        before: Option<Arc<Vec<u8>>>,
+        after: Vec<u8>,
+        list: &[u8],
+    ) {
         let steps = self.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
         self.flush();
         let laid_before = self.laid_items(layer);
-        let items = read_drawn(&list);
+        let items = read_drawn(list);
         self.lay_items_again(layer, &items, name);
         let made = self.canvas.as_deref().filter(|c| c.steps_made() > steps).and_then(procraft_gpu::Canvas::undo_step);
         let after = Arc::new(after);
@@ -2021,7 +2036,55 @@ impl State {
             self.note_layer_step(made, layer, before, after, laid);
         }
         self.revision += 1;
-        true
+    }
+
+    /// The fill stroke recorded on a plugin's layer as `recording` ends (see
+    /// [`State::fill_asked`]), filling what `outlines` (canvas pixels) enclose, each by the non-zero
+    /// rule, all of them together, `opacity` opaque: handed to the plugin as an item filling that
+    /// region (outlines it fills by the even-odd rule, see
+    /// [`crate::lasso_fill::even_odd_outlines`]) in the stroke's colour, within the selection it
+    /// was drawn in, as a colour dropped there makes one; and the layer laid again as its items
+    /// draw it, as one step named [`crate::lasso_fill::STEP`]. False if it filled nothing or the
+    /// plugin didn't take it: then nothing is laid.
+    pub(crate) fn fill_recorded(&mut self, recording: Recording, outlines: &[Vec<Vec2>], opacity: f32) -> bool {
+        let Recording { layer, kind, item, .. } = recording;
+        let (width, height) = (self.doc.width(), self.doc.height());
+        let Some(outlines) = crate::lasso_fill::even_odd_outlines(outlines, width, height) else { return false };
+        let fill = Item {
+            samples: Vec::new(),
+            batches: Vec::new(),
+            started: 0.0,
+            opacity: if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 },
+            width: 0.0,
+            brush: Arc::new(Vec::new()),
+            symmetry: None,
+            shape: None,
+            region: Some(Arc::new(Region { outlines })),
+            ..item
+        };
+        let record = fill.written(false);
+        let before = self.doc.layer(layer).and_then(|l| l.plugin.as_ref()).and_then(|p| p.data.clone());
+        let answer = self.hooks.as_ref().and_then(|hooks| {
+            hooks.on_layer(&kind, |running, index| {
+                if !running.layer_load(index, before.as_deref().map_or(&[][..], Vec::as_slice))? {
+                    return Ok(None);
+                }
+                running.layer_add(&record)?;
+                Ok(Some((running.layer_save(MOST_DATA)?, running.layer_draw(MOST_DRAWN)?)))
+            })
+        });
+        match answer {
+            Some(Some((after, list))) => {
+                self.lay_changed_items(layer, crate::lasso_fill::STEP, before, after, &list);
+                true
+            }
+            Some(None) => {
+                log::warn!("a plugin couldn't read its layer's data: the layer takes no more strokes");
+                self.layer_data_unread.insert(layer);
+                false
+            }
+            None => false,
+        }
     }
 
     /// Whether `layer` is a plugin's layer whose plugin takes a colour dropped on it (on, its data

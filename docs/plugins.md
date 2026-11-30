@@ -897,8 +897,14 @@ asks:
   selection and keeping the layer's alpha lock, its blend mode as the brush's. A fill with the
   eraser takes away what it encloses. Each copy a symmetry makes fills too. Undo takes it back as
   one step, Lasso fill.
-- It isn't asked on the brush studio's pad, on a layer of a plugin's own, on a model or for
-  painting an adjustment on; nor does a fill snap with QuickShape.
+- On a layer of a plugin's own (a vector layer) it is asked for paint alone: the fill is handed to
+  that layer's plugin as an item that fills a region (`layer_add`, its outlines filled by the
+  even-odd rule, as a colour dropped there makes one; a region wound round more than once traced as
+  its edges), plain in its colour at the brush's opacity times the slider's, within the selection,
+  and the layer is drawn again from its items, as one step, Lasso fill. An eraser's stroke there
+  erases as usual.
+- It isn't asked on the brush studio's pad, on a model or for painting an adjustment on; nor does a
+  fill snap with QuickShape.
 
 An answer past 0 to 2 stops the plugin. With several plugins on this hook, the first by id that says
 a stroke fills says how it shows.
@@ -1760,6 +1766,10 @@ beside the app's own formats. `extension` is the file's, a few lower-case letter
 - A stroke held still on it snaps with QuickShape as on any layer. It is kept as the shape: its
   samples along the shape's outline, its kind and nodes in field 26, laid along them exactly again.
   QuickShape on the last stroke, after it was kept, doesn't snap one on it.
+- A paint stroke a plugin on [`stroke_fill`](#stroke_fill) says fills comes to it as an item that
+  fills a region (field 25, no samples and no brush), its outlines filled by the even-odd rule
+  covering what the stroke enclosed; the app then asks `procraft_layer_draw` and lays the layer
+  again from its items, as one step.
 
 Its module exports:
 

@@ -77,6 +77,8 @@ mod interface_size;
 mod kept_colours;
 mod keys;
 mod lasso_fill;
+#[cfg(test)]
+mod lasso_fill_tests;
 #[cfg(target_os = "ios")]
 mod layer;
 mod layer_bundle;
@@ -3048,6 +3050,10 @@ impl CanvasSession {
         if fill.is_some() {
             style = style.as_fill();
             style.opacity = st.brush(tool).opacity(st.sliders(tool).opacity);
+            // on a plugin's layer it is kept as an item filling its region plainly: shown so
+            if st.plugin_layer_kind(current).is_some() {
+                style.grain = None;
+            }
         }
         let second = st.second_brush(tool, current, &brush, &style).filter(|_| fill.is_none());
         let diameter = diameter * st.brush_scale();
@@ -3167,7 +3173,7 @@ impl CanvasSession {
         });
         // a fill's path goes on with the stroke's
         match fill {
-            Some(shown) => st.begin_fill(shown, &builder, &canvas_samples),
+            Some(shown) => st.begin_fill(shown, &builder, &canvas_samples, style.opacity),
             None => st.filling = None,
         }
         let Some(canvas) = st.canvas.as_mut() else { return };

@@ -12,6 +12,10 @@
 //! a large canvas a frame costs what the region grew by, not all of it. Its pixels are the same
 //! however they were made, a part at a time or all at once (see [`raster`]), so as the pen lifts
 //! only the last change is laid.
+//!
+//! On a plugin's own layer (a vector layer), whose pixels its plugin's items draw, a paint fill is
+//! handed to the plugin as an item of its own filling the region, plain in its colour (as a colour
+//! dropped there fills), and the layer laid again as its items draw it, as one step.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, mpsc};
@@ -65,6 +69,8 @@ pub(crate) struct Filling {
     /// What is selected as it began (it can't change while the stroke goes on), shared with the
     /// regions being made.
     selection: Option<Arc<Mask>>,
+    /// How opaque it is laid: the brush's opacity times the slider's.
+    opacity: f32,
 }
 
 /// What a fill's region shown was made of: how many of the path's points, and where the pen was.
@@ -220,6 +226,12 @@ fn bounds_of(outlines: &[Vec<Vec2>], width: u32, height: u32) -> IRect {
 /// all of them together). Each pixel is worked out from the edges alone, in whole numbers, so it
 /// comes out the same whatever rectangle it is made in.
 fn raster(edges: &[Edge], outlines: usize, rect: IRect) -> Vec<u8> {
+    raster_by(edges, outlines, rect, false)
+}
+
+/// As [`raster`], each outline by the even-odd rule with `even_odd` (inside where it winds round an
+/// odd number of times), else by the non-zero rule.
+fn raster_by(edges: &[Edge], outlines: usize, rect: IRect, even_odd: bool) -> Vec<u8> {
     let (w, h) = (rect.width() as usize, rect.height() as usize);
     let mut out = vec![0u8; w * h];
     if w == 0 || h == 0 {
@@ -259,11 +271,12 @@ fn raster(edges: &[Edge], outlines: usize, rect: IRect) -> Vec<u8> {
             winding.fill(0);
             // how many outlines wind round the place reached, and where it went inside
             let (mut inside, mut from) = (0usize, 0i64);
+            let within = |wound: i32| if even_odd { wound % 2 != 0 } else { wound != 0 };
             for &(x, dir, outline) in &crossings {
                 let Some(wound) = winding.get_mut(outline) else { continue };
-                let was = *wound != 0;
+                let was = within(*wound);
                 *wound += dir;
-                match (was, *wound != 0) {
+                match (was, within(*wound)) {
                     (false, true) => {
                         if inside == 0 {
                             from = x;
@@ -489,10 +502,165 @@ pub(crate) fn coverage(outlines: &[Vec<Vec2>], width: u32, height: u32) -> Optio
     data.iter().any(|&c| c > 0).then_some((rect, data))
 }
 
+/// How far the outlines traced round a region (see [`traced`]) stray at most from where its pixels
+/// are half covered, pixels.
+const TRACED_WITHIN: f32 = 0.2;
+
+/// The most points of a traced outline one of its straight runs stands for.
+const MOST_RUN: usize = 64;
+
+/// What a plugin's layer keeps of a fill (see [`State::fill_asked`]): outlines (canvas pixels)
+/// which, filled by the even-odd rule all together as the layer fills them, fill the region
+/// `outlines` fill on a `width` × `height` canvas (each by the non-zero rule, all of them together,
+/// see [`coverage`]). A lone outline wound round nothing more than once is itself; else the
+/// region's edges are traced (a loop drawn twice, a spiral, copies a symmetry made). None if it
+/// fills none.
+pub(crate) fn even_odd_outlines(outlines: &[Vec<Vec2>], width: u32, height: u32) -> Option<Vec<Vec<Vec2>>> {
+    let rect = bounds_of(outlines, width, height);
+    if rect.is_empty() {
+        return None;
+    }
+    let edges = edges_of(outlines);
+    let non_zero = raster(&edges, outlines.len(), rect);
+    if !non_zero.iter().any(|&c| c > 0) {
+        return None;
+    }
+    let lone: Vec<Vec<Vec2>> = outlines.iter().map(|o| places(o)).filter(|o| o.len() >= 3).collect();
+    if let [outline] = lone.as_slice()
+        && raster_by(&edges, outlines.len(), rect, true) == non_zero
+    {
+        return Some(vec![outline.clone()]);
+    }
+    let traced = traced(rect, &non_zero);
+    (!traced.is_empty()).then_some(traced)
+}
+
+/// Where the region `coverage` covers (of `rect`, rows from the top, 255 all of a pixel) crosses
+/// half covered, as closed outlines (canvas pixels): traced between the pixels' middles (marching
+/// squares), each crossing placed along its edge by the coverage either side of it, a cell with
+/// two corners in across from each other taken as joined where its middle is in; each kept within
+/// [`TRACED_WITHIN`] of a pixel. They never cross, so filled by the even-odd rule they fill the
+/// region, its holes left out.
+fn traced(rect: IRect, coverage: &[u8]) -> Vec<Vec<Vec2>> {
+    const HALF: f32 = 127.5;
+    let (w, h) = (rect.width() as usize, rect.height() as usize);
+    if w == 0 || h == 0 || coverage.len() != w * h {
+        return Vec::new();
+    }
+    // the nodes: the pixels' middles, in a ring of empty ones so that every outline closes
+    let nw = w + 2;
+    let value = |x: usize, y: usize| -> u8 {
+        if x == 0 || y == 0 || x > w || y > h { 0 } else { coverage.get((y - 1) * w + x - 1).copied().unwrap_or(0) }
+    };
+    let inside = |v: u8| f32::from(v) > HALF;
+    // an edge of the grid by its first node, going down or across
+    let key = |x: usize, y: usize, down: bool| (((y * nw + x) as u64) << 1) | u64::from(down);
+    let point = |k: u64| -> Vec2 {
+        let (at, down) = ((k >> 1) as usize, k & 1 == 1);
+        let (x, y) = (at % nw, at / nw);
+        let (x2, y2) = if down { (x, y + 1) } else { (x + 1, y) };
+        let (a, b) = (f32::from(value(x, y)), f32::from(value(x2, y2)));
+        let t = if a == b { 0.5 } else { ((HALF - a) / (b - a)).clamp(0.0, 1.0) };
+        // (node x stands for pixel x - 1's middle)
+        let along = |n: usize, n2: usize| n as f32 - 0.5 + t * (n2 as f32 - n as f32);
+        Vec2::new(rect.x0 as f32 + along(x, x2), rect.y0 as f32 + along(y, y2))
+    };
+    // each crossing, to the next round its outline: inside kept on the left, going from where a
+    // cell's sides (clockwise) go in to where they come out
+    let mut next: HashMap<u64, u64> = HashMap::new();
+    let mut starts: Vec<u64> = Vec::new();
+    for y in 0..=h {
+        for x in 0..=w {
+            let values = [value(x, y), value(x + 1, y), value(x + 1, y + 1), value(x, y + 1)];
+            let corners = values.map(inside);
+            if corners.iter().all(|&c| c) || !corners.contains(&true) {
+                continue;
+            }
+            // top, right, bottom and left, each from the corner before it clockwise
+            let sides = [key(x, y, false), key(x + 1, y, true), key(x, y + 1, false), key(x, y, true)];
+            let mut crossings = Vec::with_capacity(4);
+            for (side, &k) in sides.iter().enumerate() {
+                let (from, to) = (corners.get(side), corners.get((side + 1) % 4));
+                if from != to {
+                    crossings.push((k, to == Some(&true)));
+                }
+            }
+            let joined = values.iter().map(|&v| f32::from(v)).sum::<f32>() / 4.0 > HALF;
+            let n = crossings.len();
+            for (i, &(k, goes_in)) in crossings.iter().enumerate() {
+                if !goes_in {
+                    continue;
+                }
+                // two corners in across from each other: out at the side before if they join, else after
+                let out = if n == 4 && joined { (i + n - 1) % n } else { (i + 1) % n };
+                if let Some(&(to, _)) = crossings.get(out)
+                    && next.insert(k, to).is_none()
+                {
+                    starts.push(k);
+                }
+            }
+        }
+    }
+    let mut taken = std::collections::HashSet::new();
+    let mut outlines = Vec::new();
+    for start in starts {
+        if !taken.insert(start) {
+            continue;
+        }
+        let mut ring = vec![point(start)];
+        let mut at = start;
+        while let Some(&to) = next.get(&at) {
+            if to == start || !taken.insert(to) {
+                break;
+            }
+            ring.push(point(to));
+            at = to;
+        }
+        let ring = simplified(&ring);
+        if ring.len() >= 3 {
+            outlines.push(ring);
+        }
+    }
+    outlines
+}
+
+/// Closed outline `ring` with the points dropped that lie within [`TRACED_WITHIN`] of a straight
+/// run through those kept either side of them.
+fn simplified(ring: &[Vec2]) -> Vec<Vec2> {
+    let n = ring.len();
+    if n <= 4 {
+        return ring.to_vec();
+    }
+    let at = |i: usize| ring.get(i % n).copied().unwrap_or(Vec2::ZERO);
+    let near = |a: Vec2, b: Vec2, p: Vec2| {
+        let (ab, ap) = (b - a, p - a);
+        let length = ab.dot(ab);
+        let t = if length > 0.0 { (ap.dot(ab) / length).clamp(0.0, 1.0) } else { 0.0 };
+        (a + ab * t - p).length() <= TRACED_WITHIN
+    };
+    let mut out = vec![at(0)];
+    let mut from = 0;
+    loop {
+        let mut to = from + 1;
+        while to < n && to - from < MOST_RUN && (from + 1..=to).all(|k| near(at(from), at(to + 1), at(k))) {
+            to += 1;
+        }
+        if to >= n {
+            break;
+        }
+        out.push(at(to));
+        from = to;
+    }
+    out
+}
+
 impl State {
     /// Whether a stroke beginning now with `tool` by `pointer` on `layer` fills what it encloses,
     /// as the plugins on the stroke-fill hook say, and how it shows. Never a smudge, nor on the
-    /// brush studio's pad, an adjustment painted on, a model or a plugin's own layer.
+    /// brush studio's pad, an adjustment painted on or a model. On a plugin's own layer (a vector
+    /// layer, say) only paint fills: its plugin keeps the fill as an item filling the region, as a
+    /// colour dropped there makes (see [`State::fill_recorded`]); an eraser's there erases as a
+    /// stroke.
     pub(crate) fn fill_asked(
         &self,
         tool: ToolKind,
@@ -505,7 +673,8 @@ impl State {
             ToolKind::Erase => 1,
             ToolKind::Smudge => return None,
         };
-        if self.pad_strokes.is_some() || self.adjusting || self.plugin_layer_kind(layer).is_some() {
+        let plugin_layer = self.plugin_layer_kind(layer).is_some();
+        if self.pad_strokes.is_some() || self.adjusting || (plugin_layer && tool != ToolKind::Paint) {
             return None;
         }
         let pointer = crate::pressure::pointer_number(pointer);
@@ -527,14 +696,14 @@ impl State {
     }
 
     /// Starts filling with the stroke `builder` begins, shown as `shown` says, from its first
-    /// `samples` (canvas pixels).
-    pub(crate) fn begin_fill(&mut self, shown: FillShown, builder: &StrokeBuilder, samples: &[Sample]) {
+    /// `samples` (canvas pixels), laid `opacity` opaque.
+    pub(crate) fn begin_fill(&mut self, shown: FillShown, builder: &StrokeBuilder, samples: &[Sample], opacity: f32) {
         let mut path = builder.fill_path();
         path.add(samples);
         let selection = self.selection.as_ref().filter(|m| !m.is_empty()).map(|m| Arc::new(m.clone()));
         let pen = pen_of(samples);
-        self.filling =
-            Some(Box::new(Filling { shown, path, pen, shown_at: None, making: None, laid: None, selection }));
+        let filling = Filling { shown, path, pen, shown_at: None, making: None, laid: None, selection, opacity };
+        self.filling = Some(Box::new(filling));
     }
 
     /// More of the fill stroke's samples (canvas pixels): its path goes on. Whether its own stamps
@@ -640,6 +809,15 @@ impl State {
         self.stroke = None;
         self.second = None;
         let of = self.region_of(&filling.path.path(), filling.selection.clone());
+        // on a plugin's layer (recorded as it went), its plugin keeps it as an item filling the
+        // region, laid as the layer's items are (what showed as it grew goes)
+        if let Some(recording) = self.recording.take() {
+            if let Some(canvas) = self.canvas.as_mut() {
+                canvas.cancel_stroke();
+            }
+            self.fill_recorded(recording, &of.outlines, filling.opacity);
+            return true;
+        }
         let mut laid = filling.laid.take();
         if let Some((_, made)) = filling.making.take() {
             laid = made.recv().ok().and_then(|grown| {
@@ -1257,6 +1435,104 @@ mod tests {
             assert_eq!(flipped, 0);
             assert!(mean < 1.5 && most < 80, "{mean} {most}");
         }
+    }
+
+    /// How a plugin's layer fills a region item with `outlines` over `rect`: all of them in one
+    /// path, by the even-odd rule, its edge smoothed (as `plugin_layers::Region::coverage` does).
+    fn even_odd_coverage(outlines: &[Vec<Vec2>], rect: IRect) -> Vec<u8> {
+        let mut pixmap = tiny_skia::Pixmap::new(rect.width(), rect.height()).unwrap();
+        let mut path = tiny_skia::PathBuilder::new();
+        let (ox, oy) = (rect.x0 as f32, rect.y0 as f32);
+        for outline in outlines {
+            path.move_to(outline[0].x - ox, outline[0].y - oy);
+            for p in &outline[1..] {
+                path.line_to(p.x - ox, p.y - oy);
+            }
+            path.close();
+        }
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(255, 255, 255, 255);
+        paint.anti_alias = true;
+        let path = path.finish().unwrap();
+        pixmap.fill_path(&path, &paint, tiny_skia::FillRule::EvenOdd, tiny_skia::Transform::identity(), None);
+        pixmap.data().as_chunks::<4>().0.iter().map(|px| px[3]).collect()
+    }
+
+    /// A spiral about (`x`, `y`) from `r` across inwards to a tenth of it, `turns` times round.
+    fn spiral(x: f32, y: f32, r: f32, turns: usize) -> Vec<Vec2> {
+        let n = 90 * turns;
+        (0..=n)
+            .map(|i| {
+                let t = i as f32 / n as f32;
+                let (a, radius) = (t * turns as f32 * std::f32::consts::TAU, r * (1.0 - 0.9 * t));
+                Vec2::new(x + radius * a.cos(), y + radius * a.sin())
+            })
+            .collect()
+    }
+
+    /// #481: what a plugin's layer keeps of a lasso fill (outlines it fills by the even-odd rule)
+    /// fills what the fill does by the non-zero rule, for every loop shape: a lone loop wound
+    /// round once is kept as drawn; one wound round more (twice round, a spiral, a star), or copies
+    /// a symmetry made that overlap, as its edges traced. Printed: how far the two differ and how
+    /// many points were kept. Bounds: no pixel solid in one and clear in the other; under 2 levels
+    /// apart on average.
+    #[test]
+    fn the_outlines_a_plugin_s_layer_keeps_of_a_fill_fill_what_the_fill_does() {
+        let ring = circle(110.0, 100.0, 50.0, 90, 1);
+        let mut nested = circle(100.0, 100.0, 80.0, 120, 1);
+        nested.extend(circle(100.0, 100.0, 30.0, 60, 1));
+        let mut eight = Vec::new();
+        for i in 0..120 {
+            let a = i as f32 / 120.0 * std::f32::consts::TAU;
+            eight.push(Vec2::new(100.0 + 80.0 * a.sin(), 100.0 + 40.0 * (2.0 * a).sin()));
+        }
+        let u = vec![Vec2::new(30.0, 30.0), Vec2::new(30.0, 170.0), Vec2::new(170.0, 170.0), Vec2::new(170.0, 30.0)];
+        let shapes: Vec<(&str, Vec<Vec<Vec2>>, bool)> = vec![
+            ("a loop", vec![circle(100.0, 100.0, 70.3, 240, 1)], true),
+            ("three sides of a square", vec![u], true),
+            ("a figure eight", vec![eight], true),
+            ("a loop drawn twice", vec![circle(100.0, 100.0, 70.0, 120, 2)], false),
+            ("a spiral", vec![spiral(100.0, 100.0, 90.0, 3)], false),
+            ("a star", vec![star(100.0, 105.0, 90.0)], false),
+            ("a loop in a loop", vec![nested], false),
+            ("mirrored copies", vec![ring.clone(), mirrored(&ring, 100.0)], false),
+        ];
+        for (what, outlines, as_drawn) in shapes {
+            let (rect, ours) = coverage(&outlines, 200, 200).unwrap();
+            let kept = even_odd_outlines(&outlines, 200, 200).unwrap();
+            assert_eq!(kept == vec![places(&outlines[0])], as_drawn, "{what}");
+            let theirs = even_odd_coverage(&kept, rect);
+            let diffs: Vec<u8> = ours.iter().zip(&theirs).map(|(a, b)| a.abs_diff(*b)).collect();
+            let mean = diffs.iter().map(|&d| f64::from(d)).sum::<f64>() / diffs.len() as f64;
+            let flipped =
+                ours.iter().zip(&theirs).filter(|(a, b)| (**a == 0 && **b == 255) || (**a == 255 && **b == 0)).count();
+            let points: usize = kept.iter().map(Vec::len).sum();
+            println!(
+                "{what}: {} outlines, {points} points; {mean:.2} levels apart on average, {} at most",
+                kept.len(),
+                diffs.iter().max().unwrap()
+            );
+            assert_eq!(flipped, 0, "{what}");
+            assert!(mean < 2.0, "{what}: {mean}");
+        }
+        // nothing filled, nothing kept
+        assert_eq!(even_odd_outlines(&[circle(-100.0, -100.0, 20.0, 60, 1)], 200, 200), None);
+        assert_eq!(even_odd_outlines(&[vec![Vec2::new(1.0, 1.0), Vec2::new(5.0, 5.0)]], 200, 200), None);
+    }
+
+    /// What tracing a big fill's edges costs (a spiral 3600 pixels across on a canvas 4096 square),
+    /// as a vector layer's fill is kept when the pen lifts. Printed; bound: under 4 s even
+    /// unoptimised, and its outlines a few thousand points.
+    #[test]
+    fn a_big_fill_s_edges_are_traced_quickly() {
+        let outlines = vec![spiral(2048.0, 2048.0, 1800.0, 4)];
+        let t = std::time::Instant::now();
+        let kept = even_odd_outlines(&outlines, 4096, 4096).unwrap();
+        let took = t.elapsed();
+        let points: usize = kept.iter().map(Vec::len).sum();
+        println!("a spiral 3600 px across: {} outlines, {points} points, in {took:?}", kept.len());
+        assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+        assert!(points < 20_000, "{points}");
     }
 
     /// A session on a headless GPU, its canvas `width` × `height` fitted to a 1600 square window;
