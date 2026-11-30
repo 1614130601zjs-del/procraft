@@ -65,6 +65,12 @@ enum Variant {
     /// No tip shown ahead of a dual brush's or a wet brush's stroke as it is drawn (the stroke's
     /// end laid by its own stamps only once they are kept).
     NoTips,
+    /// Dry, in another rendering mode, as brushes brought in from elsewhere often are (the look
+    /// changes): Uniform Blending (laid in place), Heavy Glaze and Uniform Glaze (each laid by its
+    /// rule).
+    UniformBlending,
+    HeavyGlaze,
+    UniformGlaze,
 }
 
 impl Variant {
@@ -77,13 +83,26 @@ impl Variant {
             Variant::Spaced => "spaced",
             Variant::SmallPictures => "small_pictures",
             Variant::NoTips => "no_tips",
+            Variant::UniformBlending => "uniform_blending",
+            Variant::HeavyGlaze => "heavy_glaze",
+            Variant::UniformGlaze => "uniform_glaze",
         }
     }
 
     fn by_name(name: &str) -> Option<Variant> {
-        [Variant::Single, Variant::Dry, Variant::NoGrain, Variant::Spaced, Variant::SmallPictures, Variant::NoTips]
-            .into_iter()
-            .find(|v| v.name() == name)
+        [
+            Variant::Single,
+            Variant::Dry,
+            Variant::NoGrain,
+            Variant::Spaced,
+            Variant::SmallPictures,
+            Variant::NoTips,
+            Variant::UniformBlending,
+            Variant::HeavyGlaze,
+            Variant::UniformGlaze,
+        ]
+        .into_iter()
+        .find(|v| v.name() == name)
     }
 
     /// Whether it takes anything away from `brush`.
@@ -96,6 +115,7 @@ impl Variant {
             Variant::NoGrain => grained(brush) || brush.secondary.as_deref().is_some_and(grained),
             Variant::Spaced | Variant::SmallPictures => true,
             Variant::NoTips => brush.secondary.is_some() || brush.mixes_wet() || brush.laid_in_place(),
+            Variant::UniformBlending | Variant::HeavyGlaze | Variant::UniformGlaze => true,
         }
     }
 
@@ -118,6 +138,16 @@ impl Variant {
                 if let Some(second) = brush.secondary.as_deref_mut() {
                     second.spacing *= 2.0;
                 }
+            }
+            Variant::UniformBlending | Variant::HeavyGlaze | Variant::UniformGlaze => {
+                let mode = match self {
+                    Variant::UniformBlending => 4.0,
+                    Variant::HeavyGlaze => 3.0,
+                    _ => 1.0,
+                };
+                brush.extra.insert("wet_dilution".to_owned(), 0.0);
+                brush.set_setting("rendering_mode", mode);
+                brush.set_setting("blend_mode", 0.0);
             }
         }
     }
@@ -291,7 +321,7 @@ fn audit_gpu() -> Option<Gpu> {
 }
 
 impl Bench {
-    fn new(side: u32) -> Option<Bench> {
+    fn new((across, down): (u32, u32)) -> Option<Bench> {
         let gpu = audit_gpu()?;
         // a device of little memory, as a budget tablet's (`AUDIT_BUDGET_MB`: what its layers may
         // take): its canvas keeps less to go back to and carries no part from lot to lot
@@ -299,11 +329,11 @@ impl Bench {
             crate::layers::set_resident_budget(mb << 20);
         }
         let (width, height) = (2560u32, 1600u32);
-        let s = CanvasSession::new(side, side);
+        let s = CanvasSession::new(across, down);
         {
             let mut st = s.shared.lock();
             st.window_size = (width, height);
-            st.view = Some(View::fit((side, side), (width, height)));
+            st.view = Some(View::fit((across, down), (width, height)));
             st.gpu = Some(gpu.clone());
             st.ensure_canvas();
         }
@@ -321,7 +351,7 @@ impl Bench {
             view_formats: &[],
         });
         let target = texture.create_view(&Default::default());
-        s.shared.lock().view = Some(View::fit((side, side), (width, height)));
+        s.shared.lock().view = Some(View::fit((across, down), (width, height)));
         Some(Bench { s, gpu, target, width, height, started: Instant::now() })
     }
 
@@ -479,7 +509,9 @@ fn brush_cost_audit() {
     if !pictures.is_empty() {
         crate::big_pictures::use_folder(std::path::Path::new(&pictures));
     }
-    let Some(bench) = Bench::new(side) else { return };
+    // (`AUDIT_CANVAS_H`: a canvas that many pixels down instead of square)
+    let down: u32 = env("AUDIT_CANVAS_H", "").parse().unwrap_or(side);
+    let Some(bench) = Bench::new((side, down)) else { return };
     let info = bench.gpu.adapter.get_info();
     let backend = format!("{:?}", info.backend);
     let limits = env("AUDIT_LIMITS", "full");

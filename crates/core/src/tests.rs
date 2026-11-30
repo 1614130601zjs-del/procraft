@@ -23679,6 +23679,10 @@ fn a_stroke_laid_a_frames_share_at_a_time_shows_each_piece_as_it_is_laid() {
             st.ensure_canvas();
             let Some(canvas) = st.canvas.as_mut() else { continue };
             canvas.set_dry_paced(true, Some(1.0));
+            // (paced as elsewhere than on OpenGL, whose least share a frame is held to what the GPU
+            // gets through: at this crawl a stroke laid again there takes thousands of frames, its
+            // picture held meanwhile; see `slow_gpu_tests`)
+            canvas.pace_as_on_gl(false);
         }
         let Some((set, index)) = library_brush(&s, |b| b.name == name) else { continue };
         assert!(s.select_brush(set, index));

@@ -179,6 +179,68 @@ const IN_PLACE_LEAST: u64 = WORK_AT_ONCE;
 /// The least work of a stroke's textures a render lays however slow the GPU seems: a few big
 /// stamps (see [`stamp_work`]).
 const DRY_LEAST: u64 = 16 << 20;
+
+/// What a render that showed the canvas laid of strokes' stamps, as work (see [`stamp_work`]): paint
+/// laid in place, and the rest (stamps in a stroke's textures, a second's, a stroke laid again);
+/// the submissions it sent the GPU; how fast the GPU was last seen to get through each kind (work a
+/// millisecond); and whether it left work for the renders after (a stroke catching up, or laid
+/// again over frames). Said beside a slow frame in the log, so that a shared log tells which work a
+/// slow frame was.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderNote {
+    pub in_place: u64,
+    pub dry: u64,
+    pub sent: u64,
+    pub in_place_rate: Option<f64>,
+    pub dry_rate: Option<f64>,
+    pub left: bool,
+}
+
+impl std::fmt::Display for RenderNote {
+    /// `laid 53M work in place and 1.2M in the stroke's textures in 3 submissions, more left; the GPU
+    /// seen at 12k a ms in place, 450k`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn amount(work: f64) -> String {
+            match work {
+                w if w >= 1e9 => format!("{:.1}G", w / 1e9),
+                w if w >= 1e6 => format!("{:.1}M", w / 1e6),
+                w if w >= 1e3 => format!("{:.0}k", w / 1e3),
+                w => format!("{w:.0}"),
+            }
+        }
+        write!(
+            f,
+            "laid {} work in place and {} in the stroke's textures in {} submissions",
+            amount(self.in_place as f64),
+            amount(self.dry as f64),
+            self.sent
+        )?;
+        if self.left {
+            f.write_str(", more left")?;
+        }
+        let rate = |r: Option<f64>| r.map_or_else(|| "unseen".to_owned(), |r| format!("{} a ms", amount(r)));
+        write!(f, "; the GPU seen at {} in place, {}", rate(self.in_place_rate), rate(self.dry_rate))
+    }
+}
+
+/// The least share of a kind of a stroke's work (`least`: [`IN_PLACE_LEAST`], [`DRY_LEAST`]) a
+/// render lays on OpenGL (ES) (see [`Canvas::pace_as_on_gl`]), on a GPU seen to get through `rate`
+/// of it a millisecond (none: not seen yet): no more than it gets through in [`PACED_MOST_MS`]. A
+/// render still lays the first piece of what waits, whatever it costs (cut where it always is: cut
+/// finer, paint laid in place, dry or wet, came out otherwise on an Adreno's OpenGL ES), so the
+/// stroke always goes on. The shares were the least however slow the GPU seemed, and on a
+/// tablet whose OpenGL ES got through paint laid in place at a few hundredths of the speed they
+/// were made for (a Mali-G68, a stamp of a small dry brush in Uniform Blending taking some 25 ms),
+/// each frame laid all of a stroke's last few hundred stamps: frames of 2 to 5 seconds, every touch
+/// and the system's own drawing waiting on them. (Elsewhere they stay the least: a fast GPU's rate,
+/// seen from a little work behind other work on it, is far under what it gets through, and held to
+/// it a stroke laid again crawled.)
+fn least_within(least: u64, rate: Option<f64>) -> u64 {
+    match rate {
+        Some(rate) if rate.is_finite() && rate >= 0.0 => least.min((rate * PACED_MOST_MS) as u64),
+        _ => least,
+    }
+}
 /// The work (see [`stamp_work`]) a render that shows the canvas gives what runs ahead of a stroke
 /// (a dual brush's tip, one laid in place: see [`Canvas::set_dual_tip`], [`Canvas::set_in_place_tip`])
 /// at first, and the least and most it gives it. Where the GPU hadn't done the render before by the
@@ -998,6 +1060,36 @@ fn stamps_reach(stamps: &[StampInstance]) -> IRect {
 /// (see the model in this file's tests).
 fn seen_rate(work: u64, ms: f64) -> f64 {
     work as f64 / ms.max(0.5)
+}
+
+/// Looks, as a render begins, at the last render that laid a kind of a stroke's stamps (`sent`: its
+/// work, when it began, and how much it laid) for how fast the GPU gets through them (`rate`): seen
+/// done, its rate (see [`seen_rate`]); not yet, kept to be looked at again, and (`lower`: on OpenGL,
+/// see [`Canvas::pace_as_on_gl`]) the rate no higher meanwhile than the GPU has gone so far (it
+/// hasn't got through that work in all that while). A rate kept from before (a lighter brush's, or
+/// a bigger one's whose stamps cost less a pixel) let the renders after go on laying as much as it
+/// said while the GPU took seconds over each, until the first of them was seen done.
+fn look_at_rate(
+    gpu: &Gpu,
+    sent: &mut Option<(crate::Sent, std::time::Instant, u64)>,
+    rate: &mut Option<f64>,
+    lower: bool,
+) {
+    let Some((index, at, work)) = sent.take() else { return };
+    let done = gpu.finished(&index);
+    if done || lower {
+        *rate = Some(rate_looked_at(*rate, work, at.elapsed().as_secs_f64() * 1000.0, done));
+    }
+    if !done {
+        *sent = Some((index, at, work));
+    }
+}
+
+/// The GPU's rate as [`look_at_rate`] takes it: `work` sent `ms` ago, `done` or not, the rate before
+/// it `rate`.
+fn rate_looked_at(rate: Option<f64>, work: u64, ms: f64, done: bool) -> f64 {
+    let so_far = seen_rate(work, ms);
+    if done { so_far } else { rate.map_or(so_far, |r| r.min(so_far)) }
 }
 
 /// The most work of a kind of a stroke's stamps a render that shows the canvas lays, `queued`
@@ -3845,6 +3937,18 @@ pub struct Canvas {
     /// stroke's stamps, and the stamps the last render uploaded: for tests.
     paced_spent_most: f64,
     uploaded_last: u64,
+    /// What the render under way has laid of strokes' stamps so far (paint laid in place, the rest)
+    /// and the submissions it has sent; and what the last render that showed the canvas did (see
+    /// [`Canvas::last_render`]).
+    render_laid: (u64, u64),
+    render_sent: u64,
+    last_render: RenderNote,
+    /// Whether the canvas paces a stroke's work as on OpenGL (ES), and the rates tests set as the
+    /// rates seen (see [`Canvas::pace_as_on_gl`]).
+    as_on_gl: bool,
+    caps_set_rates: bool,
+    /// Whether this render holds its least shares to the GPU's rate (see [`Canvas::least_share`]).
+    caps_now: bool,
     /// The stamps renders that showed nothing have laid, and the pixels of fill strokes' regions
     /// laid: for tests.
     unshown_laid: u64,
@@ -4348,6 +4452,12 @@ impl Canvas {
             dry_held: 0,
             dry_laid_most: 0,
             paced_spent_most: 0.0,
+            render_laid: (0, 0),
+            render_sent: 0,
+            last_render: RenderNote::default(),
+            as_on_gl: gpu.is_gl(),
+            caps_set_rates: false,
+            caps_now: false,
             uploaded_last: 0,
             unshown_laid: 0,
             region_laid: 0,
@@ -6150,19 +6260,17 @@ impl Canvas {
     }
 
     /// The most work of paint laid in place a render lays, `queued` waiting (see [`paced_most`]),
-    /// [`IN_PLACE_LEAST`] at least; all of it before the GPU's rate is known, or in a render that
-    /// doesn't show the canvas. The last render that laid such work is seen here if it is done (see
-    /// [`seen_rate`]).
+    /// [`IN_PLACE_LEAST`] at least (on OpenGL within what the GPU gets through in a render's while,
+    /// see [`least_within`]); before the GPU's rate is known, all of it, and all of it in a render
+    /// that doesn't show the canvas. The last render that laid such work is looked at here (see
+    /// [`look_at_rate`]).
     fn in_place_most(&mut self, gpu: &Gpu, shown: bool, queued: u64) -> u64 {
-        if let Some((index, sent, work)) = self.in_place_sent.take() {
-            if gpu.finished(&index) {
-                self.in_place_rate = Some(seen_rate(work, sent.elapsed().as_secs_f64() * 1000.0));
-            } else {
-                self.in_place_sent = Some((index, sent, work));
-            }
-        }
+        look_at_rate(gpu, &mut self.in_place_sent, &mut self.in_place_rate, self.as_on_gl);
         match self.in_place_rate_set.or(self.in_place_rate) {
-            Some(rate) if shown && self.in_place_paced => paced_most(rate, queued, self.in_place_held, IN_PLACE_LEAST),
+            Some(rate) if shown && self.in_place_paced => {
+                let set = self.in_place_rate_set.is_some();
+                paced_most(rate, queued, self.in_place_held, self.least_share(IN_PLACE_LEAST, Some(rate), set))
+            }
             _ => u64::MAX,
         }
     }
@@ -6170,15 +6278,12 @@ impl Canvas {
     /// The most work of stamps in a stroke's textures a render lays, as [`Canvas::in_place_most`]
     /// does for paint laid in place, [`DRY_LEAST`] at least.
     fn dry_most(&mut self, gpu: &Gpu, shown: bool, queued: u64) -> u64 {
-        if let Some((index, sent, work)) = self.dry_sent.take() {
-            if gpu.finished(&index) {
-                self.dry_rate = Some(seen_rate(work, sent.elapsed().as_secs_f64() * 1000.0));
-            } else {
-                self.dry_sent = Some((index, sent, work));
-            }
-        }
+        look_at_rate(gpu, &mut self.dry_sent, &mut self.dry_rate, self.as_on_gl);
         match self.dry_rate_set.or(self.dry_rate) {
-            Some(rate) if shown && self.dry_paced => paced_most(rate, queued, self.dry_held, DRY_LEAST),
+            Some(rate) if shown && self.dry_paced => {
+                let set = self.dry_rate_set.is_some();
+                paced_most(rate, queued, self.dry_held, self.least_share(DRY_LEAST, Some(rate), set))
+            }
             _ => u64::MAX,
         }
     }
@@ -8050,6 +8155,9 @@ impl Canvas {
     /// Records and submits everything queued, recomposites what changed and draws to `target`.
     /// Undoing a structural step puts the earlier document into `doc`.
     pub fn render(&mut self, gpu: &Gpu, doc: &mut Document, target: Option<Target<'_>>) {
+        let shown = target.is_some();
+        (self.render_laid, self.render_sent) = ((0, 0), 0);
+        let pieces = self.pieces_sent;
         // the work held back from a render goes on in renders of its own after it, one after
         // another: each in the one before, hundreds of a stroke's pieces laid at once (by a read,
         // say) overflowed the thread's stack
@@ -8057,6 +8165,45 @@ impl Canvas {
         while more {
             more = self.render_piece(gpu, doc, None);
         }
+        if shown {
+            self.last_render = RenderNote {
+                in_place: self.render_laid.0,
+                dry: self.render_laid.1,
+                sent: self.render_sent.saturating_add(self.pieces_sent.wrapping_sub(pieces)),
+                in_place_rate: self.in_place_rate_set.or(self.in_place_rate),
+                dry_rate: self.dry_rate_set.or(self.dry_rate),
+                left: self.relaying || self.catching_up,
+            };
+        }
+    }
+
+    /// What the last render that showed the canvas laid and sent, and how fast the GPU was last
+    /// seen to get through a stroke's stamps: for the log's line of a slow frame.
+    pub fn last_render(&self) -> RenderNote {
+        self.last_render
+    }
+
+    /// Paces a stroke's work as on OpenGL (ES) (`on`), as a canvas on OpenGL does: its least shares
+    /// held to what the GPU is seen to get through (see [`least_within`]) and a rate lowered while
+    /// the GPU is still at the work it was seen by (see [`look_at_rate`]); and so too by the rates a
+    /// test sets (see [`Canvas::set_dry_paced`], [`Canvas::set_in_place_rate`]), which elsewhere
+    /// leave the least shares as they are. For tests on any GPU.
+    #[doc(hidden)]
+    pub fn pace_as_on_gl(&mut self, on: bool) {
+        self.as_on_gl = on;
+        self.caps_set_rates = on;
+    }
+
+    /// A render's least share of a kind of a stroke's work (`least`), the GPU's rate at it as
+    /// `rate` (`set` by a test, else seen): on OpenGL within what the GPU gets through in a render's
+    /// while (see [`least_within`]), else as it is. As it is too while the open stroke is the shape
+    /// it snapped to, laid again in place of the stroke as drawn (see
+    /// [`Canvas::replace_drawn_with_shape`]): held to a rate seen beside the rest of a render's work,
+    /// it showed the stroke as drawn for a dozen renders on an Adreno's OpenGL ES; and by a rate a
+    /// test set (the least share is what such tests lay a render), unless the test paces as on
+    /// OpenGL.
+    fn least_share(&self, least: u64, rate: Option<f64>, set: bool) -> u64 {
+        if self.caps_now && (!set || self.caps_set_rates) { least_within(least, rate) } else { least }
     }
 
     /// [`Canvas::render`] once: whether work it held back is to be laid by a render after it at
@@ -8106,6 +8253,7 @@ impl Canvas {
         // carried from lot to lot rounds each piece's sums: cut only as it always is)
         let target_shown = target.is_some();
         let (queued_in_place, queued_dry) = paced_work(&ops, self.full());
+        self.caps_now = self.as_on_gl && !self.drawn_replaced;
         let dry_most = self.dry_most(gpu, target_shown, queued_dry);
         let most = self.work_at_once.min(relay_most);
         let ops = in_pieces(ops, self.full(), (self.work_at_once, most, most.min(dry_most)), most_stamps);
@@ -8326,9 +8474,14 @@ impl Canvas {
                 let work = stamps_work(instances, full, true);
                 let ms = in_place_rate.map_or(0.0, |rate| work as f64 / rate);
                 let past_own = in_place_laid > 0 && in_place_laid.saturating_add(work) > in_place_most;
+                // (a least share held to the GPU's rate still lets this kind's first lot through,
+                // whatever the other kind took: held back, a dual brush's second never began again
+                // while its paint laid in place took the render)
+                let least = self.least_share(IN_PLACE_LEAST, in_place_rate, self.in_place_rate_set.is_some());
                 let past_both = spent_ms > 0.0
                     && spent_ms + ms > PACED_MOST_MS
-                    && in_place_laid.saturating_add(work) > IN_PLACE_LEAST;
+                    && in_place_laid.saturating_add(work) > least
+                    && (in_place_laid > 0 || least == IN_PLACE_LEAST);
                 if past_own || past_both {
                     let rest: Vec<Op> = std::iter::once(op).chain(ops.by_ref()).collect();
                     self.hold_or_catch_up(&rest, relay_until.is_some());
@@ -8344,8 +8497,11 @@ impl Canvas {
                 let work = stamps_work(instances, full, false);
                 let ms = dry_rate.map_or(0.0, |rate| work as f64 / rate);
                 let past_own = dry_laid > 0 && dry_laid.saturating_add(work) > dry_most;
-                let past_both =
-                    spent_ms > 0.0 && spent_ms + ms > PACED_MOST_MS && dry_laid.saturating_add(work) > DRY_LEAST;
+                let least = self.least_share(DRY_LEAST, dry_rate, self.dry_rate_set.is_some());
+                let past_both = spent_ms > 0.0
+                    && spent_ms + ms > PACED_MOST_MS
+                    && dry_laid.saturating_add(work) > least
+                    && (dry_laid > 0 || least == DRY_LEAST);
                 if past_own || past_both {
                     let rest: Vec<Op> = std::iter::once(op).chain(ops.by_ref()).collect();
                     self.hold_or_catch_up(&rest, relay_until.is_some());
@@ -9656,6 +9812,9 @@ impl Canvas {
             self.dry_laid_most = self.dry_laid_most.max(dry_laid);
             self.paced_spent_most = self.paced_spent_most.max(spent_ms);
         }
+        self.render_laid =
+            (self.render_laid.0.saturating_add(in_place_laid), self.render_laid.1.saturating_add(dry_laid));
+        self.render_sent = self.render_sent.saturating_add(1);
         // what is left for the renders after: what comes before the next is what came since
         (self.in_place_held, self.dry_held) = paced_work(&self.ops, full);
         if relay_laid > 0
@@ -17671,6 +17830,34 @@ mod tests {
         // no more than the GPU gets through in PACED_MOST_MS
         assert_eq!(paced_most(100.0, 1 << 30, 0, least), (100.0 * PACED_MOST_MS) as u64);
         assert_eq!(paced_most(1.0, 1 << 30, 0, least), least);
+        // on OpenGL, the least share no more than the GPU gets through in PACED_MOST_MS either
+        let gl = |rate: f64| super::least_within(least, Some(rate));
+        assert_eq!(paced_most(1.0, 1 << 30, 0, gl(1.0)), PACED_MOST_MS as u64);
+        assert_eq!(paced_most(1.0, 10, 0, gl(1.0)), PACED_MOST_MS as u64);
+        assert_eq!(paced_most(0.0, 1 << 30, 0, gl(0.0)), 0, "the first piece is laid all the same");
+        assert_eq!(gl(1e6), least, "a fast GPU's least share as it is");
+        assert_eq!(super::least_within(least, None), least, "not seen yet");
+    }
+
+    /// A render's work seen done gives the GPU's rate; still being done (on OpenGL), the rate kept
+    /// from before is lowered to what the GPU has managed so far, and never raised by it: a light
+    /// brush's rate had a tablet's renders go on laying as much of a heavy one's paint while each
+    /// took seconds; and the least share it gives is within what the GPU gets through then.
+    #[test]
+    fn a_rate_from_before_is_lowered_while_the_gpu_is_still_at_its_work() {
+        use super::{PACED_MOST_MS, paced_most, rate_looked_at};
+        let work = 50u64 << 20;
+        assert_eq!(rate_looked_at(Some(1e6), work, 100.0, true), work as f64 / 100.0, "done: as seen");
+        assert_eq!(rate_looked_at(None, work, 100.0, true), work as f64 / 100.0);
+        // still at it after two seconds: no faster than that
+        let slow = rate_looked_at(Some(1e7), work, 2000.0, false);
+        assert_eq!(slow, work as f64 / 2000.0);
+        let least = super::least_within(64 << 20, Some(slow));
+        assert!(paced_most(slow, 1 << 40, 0, least) as f64 <= slow * PACED_MOST_MS + 1.0);
+        // not raised by a while too short to say
+        assert_eq!(rate_looked_at(Some(100.0), work, 1.0, false), 100.0);
+        // and none before: what it has managed so far
+        assert_eq!(rate_looked_at(None, work, 500.0, false), work as f64 / 500.0);
     }
 
     /// A stroke laid again over frames lays less a frame once the GPU is seen to fall well behind

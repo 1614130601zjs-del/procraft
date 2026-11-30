@@ -148,6 +148,8 @@ mod selection;
 mod sharp;
 mod side_bar;
 mod side_slider;
+#[cfg(test)]
+mod slow_gpu_tests;
 mod sound_file;
 #[cfg(test)]
 mod stack_tests;

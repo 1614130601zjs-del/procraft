@@ -2642,6 +2642,58 @@ fn wet_paint_mixes_with_what_is_under_it() {
 }
 
 #[test]
+fn paint_laid_in_place_comes_out_alike_cut_as_on_opengl_or_not() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    // long strokes of paint laid in place (dry in Uniform Blending, and wet), laid in one render:
+    // paced as on OpenGL, they go to the GPU in the same pieces as elsewhere and come out bit for
+    // bit as not paced so (cut finer, an Adreno's OpenGL ES laid them otherwise: the dry one 8,858
+    // pixels apart, the wet one even cut only where a pass of it began)
+    let dry = StrokeStyle {
+        rendering: Rendering::Gradual,
+        laid_in_place: true,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 0.6)
+    };
+    let wet = StrokeStyle {
+        wet_pull: Some(0.96),
+        dilution: 0.85,
+        load: 0.46,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.1, 0.1, 0.1], 1.0)
+    };
+    for (name, style) in [("dry", dry), ("wet", wet)] {
+        let laid = |as_on_gl: bool| {
+            let mut doc = Document::new(400, 64);
+            let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+            canvas.pace_as_on_gl(as_on_gl);
+            canvas.begin_stroke(doc.current(), style);
+            canvas.add_stamps(
+                &(0..600)
+                    .map(|i| {
+                        let t = i as f32;
+                        Stamp {
+                            time_ms: f64::from(i) * 2.0,
+                            distance: t * 0.6,
+                            ..Stamp::round(
+                                Vec2::new(8.0 + t * 0.6, 32.0 + 12.0 * (t * 0.05).sin()),
+                                9.0,
+                                0.3 + 0.5 * (t * 0.07).sin().abs(),
+                            )
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            canvas.end_stroke();
+            canvas.render(&gpu, &mut doc, None);
+            canvas.read_layer(&gpu, doc.current()).unwrap()
+        };
+        let (cut, whole) = (laid(true), laid(false));
+        assert!(whole.chunks(4).filter(|p| p[3] > 0).count() > 4000, "{name}: laid");
+        let apart = cut.chunks(4).zip(whole.chunks(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(apart, 0, "{name}: {apart} pixels apart");
+    }
+}
+
+#[test]
 fn a_slower_wet_stroke_runs_out_sooner() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
