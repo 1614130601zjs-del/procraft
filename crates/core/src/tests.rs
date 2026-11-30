@@ -6711,6 +6711,39 @@ fn an_automatic_selection_reads_the_reference_layer_as_colordrop_does() {
     assert!(selected(50, 50) && selected(5, 5));
 }
 
+/// The Recent set is read for the app's thread at once while a frame holds the canvas (as last
+/// read), and afresh once it is free: a tablet's app thread waited 2.3 s for it behind a frame.
+#[test]
+fn the_recent_set_is_read_at_once_while_a_frame_holds_the_canvas() {
+    use std::time::{Duration, Instant};
+    let s = CanvasSession::new(64, 64);
+    let library = s.brush_library();
+    let set = library.iter().position(|set| set.brushes.len() > 1).expect("a set");
+    s.shared.lock().note_recent((set, 0));
+    let before = s.recent_brushes();
+    assert_eq!(before.first().map(|b| (b.set as usize, b.index)), Some((set, 0)), "{before:?}");
+    let (held, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+    let holder = {
+        let (s, held) = (std::sync::Arc::clone(&s), held.0);
+        std::thread::spawn(move || {
+            let _st = s.shared.lock();
+            let _ = held.send(());
+            let _ = go.1.recv_timeout(Duration::from_secs(5));
+        })
+    };
+    held.1.recv_timeout(Duration::from_secs(5)).expect("the other thread holds the canvas");
+    let t = Instant::now();
+    let busy = s.recent_brushes();
+    let quick = t.elapsed();
+    let _ = go.0.send(());
+    holder.join().expect("the holder ends");
+    assert_eq!(busy, before);
+    assert!(quick < Duration::from_millis(200), "{quick:?}");
+    // free again: read afresh
+    s.shared.lock().note_recent((set, 1));
+    assert_eq!(s.recent_brushes().first().map(|b| (b.set as usize, b.index)), Some((set, 1)));
+}
+
 /// A ring on the bottom layer, made the reference (returned), and an empty layer above it, current.
 fn ring_under_an_empty_layer(s: &CanvasSession) -> u64 {
     s.set_brush_size(0.05);

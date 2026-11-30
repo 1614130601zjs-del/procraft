@@ -1359,24 +1359,31 @@ impl State {
     }
 }
 
+/// The Recent set in `st` (see [`CanvasSession::recent_brushes`]).
+fn recent_of(st: &crate::State) -> Vec<crate::brushes::RecentBrush> {
+    let named = |(s, i): (usize, usize), pinned: bool| {
+        let b = st.library.get(s)?.brushes.get(i)?;
+        Some(crate::brushes::RecentBrush {
+            set: u32::try_from(s).ok()?,
+            index: u32::try_from(i).ok()?,
+            name: b.name.clone(),
+            pinned,
+        })
+    };
+    let pinned = st.pinned_brushes.iter().filter_map(|&p| named(p, true));
+    let recent = st.recent_brushes.iter().rev().filter_map(|&p| named(p, false));
+    pinned.chain(recent).collect()
+}
+
 #[uniffi::export]
 impl CanvasSession {
     /// The Recent set: the pinned brushes (as they were pinned), then those last painted with,
-    /// the latest first.
+    /// the latest first. Read for the app's own thread as it draws the library: while a frame holds
+    /// the canvas, as last read (see [`crate::Shared::read_seen`]). A tablet's app thread waited
+    /// 2.3 s for it behind a frame laying a heavy brush's paint, and the system was near to closing
+    /// the app as not responding.
     pub fn recent_brushes(&self) -> Vec<crate::brushes::RecentBrush> {
-        let st = self.shared.lock();
-        let named = |(s, i): (usize, usize), pinned: bool| {
-            let b = st.library.get(s)?.brushes.get(i)?;
-            Some(crate::brushes::RecentBrush {
-                set: u32::try_from(s).ok()?,
-                index: u32::try_from(i).ok()?,
-                name: b.name.clone(),
-                pinned,
-            })
-        };
-        let pinned = st.pinned_brushes.iter().filter_map(|&p| named(p, true));
-        let recent = st.recent_brushes.iter().rev().filter_map(|&p| named(p, false));
-        pinned.chain(recent).collect()
+        self.shared.read_seen(recent_of, |seen| &mut seen.recent_brushes)
     }
 
     /// Pins a brush of the Recent set there (out of the brushes that give way), or unpins it

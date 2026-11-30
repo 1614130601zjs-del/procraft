@@ -1958,14 +1958,16 @@ struct Glass {
 }
 
 /// What the interface reads of the canvas each frame while the view settles (where the view is,
-/// whether it still moves, the guide's lines, the snapped shape's handles), as last read: what it
-/// is told while something holds the canvas a while (see [`Shared::read_seen`]).
+/// whether it still moves, the guide's lines, the snapped shape's handles) and as it draws the
+/// brush library (the Recent set), as last read: what it is told while something holds the canvas
+/// a while (see [`Shared::read_seen`]).
 #[derive(Default)]
 pub(crate) struct Seen {
     pub(crate) view_matrix: Option<Vec<f32>>,
     pub(crate) view_moving: Option<bool>,
     pub(crate) guide: Option<guide::GuideInfo>,
     pub(crate) shape: Option<Option<quickshape::QuickShapeInfo>>,
+    pub(crate) recent_brushes: Option<Vec<brushes::RecentBrush>>,
 }
 
 /// Pen input waiting for the canvas (see [`Shared::queued`]): the stroke's samples in order (those
