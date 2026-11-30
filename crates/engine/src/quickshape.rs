@@ -299,7 +299,10 @@ impl Shape {
         }
         match kind {
             ShapeKind::Circle => {
-                let (c, a, b) = self.ellipse_frame();
+                // an ellipse's own frame; any other kind has none (a curve's first nodes taken for
+                // one made a small flat ellipse), so the ellipse the stroke is taken onto
+                let round = if self.kind == ShapeKind::Ellipse { self.clone() } else { fit_round(stroke) };
+                let (c, a, b) = round.ellipse_frame();
                 let r = (a.length() + b.length()) * 0.5;
                 // along the ellipse's axes, so the outline still starts where the stroke began
                 axes_shape(
@@ -1829,5 +1832,41 @@ mod tests {
         let s = e.as_kind(ShapeKind::Square, &pts);
         assert!((s.nodes[0].distance(s.nodes[1]) - s.nodes[0].distance(s.nodes[3])).abs() < 1e-3);
         assert!(recognise(&[Vec2::ZERO]).is_empty());
+    }
+
+    /// A curve (a closed one a plugin fitted to a round loop) chosen as a circle becomes the circle
+    /// its stroke is round, the same as chosen from its ellipse: its first nodes are no ellipse's
+    /// centre and axes, and taken for them made a small flat ellipse (#480).
+    #[test]
+    fn a_curve_chosen_as_a_circle_is_its_stroke_s_circle() {
+        let pts = wobbly_circle(100.0, 0.9, 80);
+        // a closed curve through the loop, as plugins lay them: anchor, control, control, anchor...
+        let mut nodes = Vec::new();
+        for k in 0..8 {
+            let t = k as f32 / 8.0 * TAU;
+            let at = |t: f32| Vec2::new(200.0 + 100.0 * t.cos(), 200.0 + 90.0 * t.sin());
+            nodes.push(at(t));
+            nodes.push(at(t + TAU / 24.0));
+            nodes.push(at(t + 2.0 * TAU / 24.0));
+        }
+        nodes.push(nodes[0]);
+        let curve = Shape { kind: ShapeKind::Curve, nodes };
+        let circle = curve.as_kind(ShapeKind::Circle, &pts);
+        assert_eq!(circle.kind, ShapeKind::Circle);
+        let ellipse = recognise(&pts).into_iter().find(|s| s.kind == ShapeKind::Ellipse).expect("an ellipse");
+        let from_ellipse = ellipse.as_kind(ShapeKind::Circle, &pts);
+        let (c, a, b) = circle.ellipse_frame();
+        let (c2, a2, _) = from_ellipse.ellipse_frame();
+        assert!(c.distance(Vec2::new(200.0, 200.0)) < 5.0, "centre {c:?}");
+        assert!((a.length() - b.length()).abs() < 1e-3, "round: {} vs {}", a.length(), b.length());
+        assert!((a.length() - 95.0).abs() < 6.0, "radius {}", a.length());
+        assert!(c.distance(c2) < 1e-3 && (a.length() - a2.length()).abs() < 1e-3);
+        // every other kind it can be shown as fits the stroke too, never the curve's nodes
+        for kind in [ShapeKind::Ellipse, ShapeKind::Circle] {
+            let shape = curve.as_kind(kind, &pts);
+            let outline = shape.outline();
+            let far = pts.iter().map(|&p| shape.edge_distance(p)).fold(0.0f32, f32::max);
+            assert!(far < 8.0 && outline.len() > 8, "{kind:?}: {far}");
+        }
     }
 }

@@ -3277,6 +3277,58 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A loop bending in and out (a heart, a cloud) snaps to the plugin's closed curve; chosen as a
+    /// circle straight from it, it is the circle its stroke is round, as chosen from the ellipse
+    /// first. It was a small flat ellipse, and only a turn through Ellipse gave the circle (#480).
+    #[test]
+    fn a_curve_chosen_as_a_circle_is_the_loop_s_circle() {
+        use crate::QuickShapeKind;
+        let Some(s) = session() else { return };
+        let dir = store("curves-circle");
+        let plugins = brush_extras(&dir, "quickshape_curves");
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(plugins.set_on(SOUNDS.to_owned(), true));
+        // round (120 across) with five bumps in and out, held at its end
+        let looped = |s: &CanvasSession, t0: f64| {
+            let n = 120;
+            let samples: Vec<PenSample> = (0..=n)
+                .map(|i| {
+                    let t = i as f32 / n as f32 * std::f32::consts::TAU;
+                    let r = 60.0 + 15.0 * (5.0 * t).sin();
+                    sample(100.0 + r * t.cos(), 100.0 + r * t.sin(), t0 + f64::from(i) * 8.0)
+                })
+                .collect();
+            s.stroke_begin(PointerKind::Finger, samples[..1].to_vec());
+            s.stroke_add(samples[1..].to_vec());
+            s.quickshape_hold()
+        };
+        // a circle's centre and radius from its handles (the ends of its axes, screen points)
+        let round = |handles: &[f32]| -> (f32, f32, f32) {
+            let points: Vec<(f32, f32)> = handles.chunks(2).map(|p| (p[0], p[1])).collect();
+            let n = points.len() as f32;
+            let (cx, cy) = points.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 / n, y + p.1 / n));
+            let r = points.iter().map(|p| (p.0 - cx).hypot(p.1 - cy)).sum::<f32>() / n;
+            (cx, cy, r)
+        };
+        let shape = looped(&s, 0.0).expect("it snaps");
+        assert_eq!(shape.kind, QuickShapeKind::Curve, "{shape:?}");
+        assert!(shape.choices.contains(&QuickShapeKind::Circle), "{:?}", shape.choices);
+        let direct = s.quickshape_choose(QuickShapeKind::Circle).expect("a circle");
+        assert_eq!(direct.kind, QuickShapeKind::Circle);
+        let (cx, cy, r) = round(&direct.handles);
+        assert!((cx - 100.0).abs() < 4.0 && (cy - 100.0).abs() < 4.0, "centre ({cx}, {cy})");
+        assert!((r - 60.0).abs() < 8.0, "radius {r}");
+        // the same circle as by way of the ellipse
+        s.quickshape_choose(QuickShapeKind::Curve);
+        s.quickshape_choose(QuickShapeKind::Ellipse);
+        let by_ellipse = s.quickshape_choose(QuickShapeKind::Circle).expect("a circle");
+        let (ex, ey, er) = round(&by_ellipse.handles);
+        assert!((ex - cx).abs() < 0.5 && (ey - cy).abs() < 0.5 && (er - r).abs() < 0.5, "{er} vs {r}");
+        s.quickshape_done();
+        s.stroke_end(vec![]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_stroke_bending_twice_snaps_to_a_curve_while_a_plugin_says_so() {
         use crate::{QuickShapeAnchor, QuickShapeKind};

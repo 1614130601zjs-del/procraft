@@ -260,15 +260,27 @@ impl Mask {
     }
 }
 
-/// How far apart two colours may be added up (the four channels' differences, 0..255 each) and
-/// still be within a threshold: twice 255. Farther ones are kept as one more.
-const APART_MOST: u16 = 510;
+/// How far apart two colours may be: a channel's whole range.
+const APART_MOST: u16 = 255;
+
+/// How far apart colours `a` and `b` are (premultiplied RGBA8): the most any of the four channels
+/// differs by, as ColorDrop measures them. Added up against twice a channel's range instead, black
+/// ink on a clear layer was within a threshold at twice the cover it is (fully covering at a half),
+/// and a textured pencil's line, never covering fully, let the selection through it (#480).
+fn channels_apart(a: &[u8; 4], b: &[u8; 4]) -> u16 {
+    a.iter().zip(b).map(|(x, y)| u16::from(x.abs_diff(*y))).max().unwrap_or(0)
+}
+
+/// The farthest apart (see [`channels_apart`]) a pixel is within `threshold` (0..1): a channel's
+/// range times it, the fraction dropped.
+fn threshold_cut(threshold: f32) -> u16 {
+    (threshold.clamp(0.0, 1.0) * f32::from(APART_MOST)) as u16
+}
 
 /// An automatic selection's measure of a layer from a seed, kept while its threshold is dragged:
-/// each pixel's colour difference from the seed's (the four channels' differences added up), and,
-/// once worked out on a thread of its own, each pixel's reach (the least difference at which the
-/// selection gets to it, see [`crate::fill::reaches`]): with it a selection is one pass, until
-/// then a flood.
+/// each pixel's colour difference from the seed's (see [`channels_apart`]), and, once worked out
+/// on a thread of its own, each pixel's reach (the least difference at which the selection gets to
+/// it, see [`crate::fill::reaches`]): with it a selection is one pass, until then a flood.
 pub struct ColourFlood {
     width: u32,
     height: u32,
@@ -293,8 +305,7 @@ impl ColourFlood {
         let mut apart = vec![0u16; w * h];
         by_bands(&mut apart, w, |first, rows| {
             for (n, p) in rows.iter_mut().zip(colours.iter().skip(first * w)) {
-                let sum: u16 = p.iter().zip(&target).map(|(a, b)| u16::from(a.abs_diff(*b))).sum();
-                *n = sum.min(APART_MOST + 1);
+                *n = channels_apart(p, &target);
             }
         });
         Some(ColourFlood { width, height, seed, apart: Arc::new(apart), reach: Arc::new(OnceLock::new()) })
@@ -325,8 +336,7 @@ impl ColourFlood {
 
     /// The pixels joined to the seed whose colour is within `threshold` (0..1) of the seed's.
     pub fn mask(&self, threshold: f32) -> Mask {
-        // the differences added up, at most this
-        let cut = (threshold.clamp(0.0, 1.0) * 2.0 * 255.0).floor() as u16;
+        let cut = threshold_cut(threshold);
         match self.reach.get() {
             Some(reach) => {
                 let mut m = Mask::empty(self.width, self.height);
@@ -768,13 +778,13 @@ mod tests {
     /// An automatic selection the plain way: the pixels joined to the seed through pixels whose
     /// colour, the four channels' differences added up, is within the threshold.
     fn selected(w: usize, h: usize, pixels: &[u8], seed: (usize, usize), threshold: f32) -> Vec<u8> {
-        let limit = threshold.clamp(0.0, 1.0) * 2.0 * 255.0;
+        let limit = (threshold.clamp(0.0, 1.0) * 255.0).floor();
         let i = (seed.1 * w + seed.0) * 4;
         let target = [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]];
         let near = |j: usize| {
             let p = &pixels[j * 4..j * 4 + 4];
-            let apart: u32 = p.iter().zip(&target).map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
-            apart as f32 <= limit
+            let apart = p.iter().zip(&target).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            f32::from(apart) <= limit
         };
         let mut m = vec![0u8; w * h];
         let mut stack = vec![seed];
@@ -806,12 +816,7 @@ mod tests {
             let bands = start.elapsed().as_secs_f64() * 1000.0;
             let start = std::time::Instant::now();
             let target = [100u8, 2, 90, 255];
-            let one: Vec<u16> = px
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|p| p.iter().zip(&target).map(|(a, b)| u16::from(a.abs_diff(*b))).sum::<u16>().min(APART_MOST + 1))
-                .collect();
+            let one: Vec<u16> = px.as_chunks::<4>().0.iter().map(|p| channels_apart(p, &target)).collect();
             std::hint::black_box(one);
             println!("measured in bands {bands:.1} ms, on one thread {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
         }
@@ -841,7 +846,7 @@ mod tests {
             let _ = flood.reach.set(reach);
             for threshold in [0.0f32, 0.05, 0.1, 0.3, 0.5, 0.9, 1.0] {
                 let plain = selected(w as usize, h as usize, &px, (start.0 as usize, start.1 as usize), threshold);
-                let cut = (threshold * 2.0 * 255.0).floor() as u16;
+                let cut = threshold_cut(threshold);
                 assert_eq!(flood.by_runs(cut).data, plain, "seed {seed} threshold {threshold}");
                 let here = flood.by_scanlines(cut, usize::MAX).map(|m| m.data);
                 assert_eq!(here, Some(plain.clone()), "seed {seed} threshold {threshold}");
@@ -1064,5 +1069,46 @@ mod tests {
         let all = Mask::by_colour(6, 1, &px, (0, 0), 1.0);
         assert!(all.data.iter().all(|&v| v == 255));
         assert!(Mask::by_colour(6, 1, &px, (9, 0), 0.5).is_empty());
+    }
+
+    /// #480: a ring of black ink at more than half cover all round (grainy: 140 to 255, as a firm
+    /// pencil's line) holds an automatic selection at a half, measured by the most different channel
+    /// (the selection's threshold a share of a channel's range, as ColorDrop's); a slit in it under
+    /// half cover lets it through at a half, not at a quarter. Added up against twice a channel's
+    /// range (as before), black of any cover was within a half of clear: nothing held it.
+    #[test]
+    fn a_grainy_line_over_half_cover_holds_an_automatic_selection() {
+        let side = 64u32;
+        let ring = |slit: Option<u8>| -> Vec<u8> {
+            let mut px = vec![0u8; (side * side * 4) as usize];
+            let mut state = 7u32;
+            for y in 0..side {
+                for x in 0..side {
+                    let d = ((x as f32 - 32.0).powi(2) + (y as f32 - 32.0).powi(2)).sqrt();
+                    if (18.0..23.0).contains(&d) {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let grain = 140 + ((state >> 8) % 116) as u8;
+                        let a = match slit {
+                            Some(a) if (31..34).contains(&x) && y < 32 => a,
+                            _ => grain,
+                        };
+                        px[((y * side + x) * 4 + 3) as usize] = a;
+                    }
+                }
+            }
+            px
+        };
+        let inside = (32 * side + 32) as usize;
+        let grainy = ring(None);
+        let m = Mask::by_colour(side, side, &grainy, (32, 32), 0.5);
+        assert_eq!((m.data[inside], m.data[0]), (255, 0), "the ring holds it");
+        assert_eq!(m.data.iter().filter(|&&v| v == 255).count(), 1005, "the ring's inside");
+        // as before: every pixel added up within twice a channel's range at a half
+        assert!(grainy.chunks(4).all(|p| p.iter().map(|&v| u32::from(v)).sum::<u32>() <= 255));
+        // a slit at 100 of 255 lets it through at a half (127), not at a quarter (63)
+        let slit = ring(Some(100));
+        assert_eq!(Mask::by_colour(side, side, &slit, (32, 32), 0.5).data[0], 255, "through the slit");
+        let m = Mask::by_colour(side, side, &slit, (32, 32), 0.25);
+        assert_eq!((m.data[inside], m.data[0]), (255, 0), "held at a quarter");
     }
 }
