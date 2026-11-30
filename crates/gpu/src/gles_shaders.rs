@@ -237,6 +237,19 @@ fn the_float_reads_check_translates_for_opengl_es_3_1_and_3_2() {
     assert!(failed.is_empty(), "failed for OpenGL ES:\n{}", failed.join("\n"));
 }
 
+/// The rule pass of a GPU without compute passes takes its rule as a constant, a pipeline for
+/// each, as the compute passes do, never from the part's list: read there, inside the loop over a
+/// tile's stamps, the Adreno 750's compiler (Vulkan and OpenGL ES alike) laid every stroke there
+/// fainter, a plain one by up to 50 steps of 8 bits and a faint build-up at little over half (the
+/// canvas's and 3D painting's old-GPU tests, run on one).
+#[test]
+fn the_fragment_rule_pass_takes_its_rule_as_a_constant() {
+    let source = include_str!("shaders/stamp_rule_frag.wgsl");
+    assert!(source.contains("override RULE: u32"));
+    assert!(source.contains("rule_laid(start, px, at, RULE)"));
+    assert!(!source.contains("rule_word(3u)"), "the rule read from the list");
+}
+
 /// The canvases' pipelines on a device held to the storage buffers an OpenGL ES device has (8 a
 /// stage) are made without an error, compute passes and all (a layout asking for more fails).
 #[test]

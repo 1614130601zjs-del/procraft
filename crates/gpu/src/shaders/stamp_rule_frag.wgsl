@@ -8,6 +8,12 @@
 // the stroke is in 8 bits a channel, its half floats beside it (else it is in half floats itself)
 override EIGHT: bool = true;
 
+// The rule the pass lays by (see rule_laid: 0 over, 1 gradual, 2 towards the transfer, 3 the
+// strongest), set as its pipeline is made, a pipeline for each, as the compute passes take it: read
+// from the part's list, the Adreno 750's compiler laid every stroke here fainter (Vulkan and OpenGL
+// ES alike), a plain one by up to 50 steps of 8 bits and a faint build-up at little over half.
+override RULE: u32 = 0u;
+
 // the stamps, 7 vectors each (as RULE_STAMP_FLOATS floats)
 struct RuleStamps {
     v: array<vec4<f32>, 1008>,
@@ -61,7 +67,7 @@ fn fs_stamp_rule(@builtin(position) pos: vec4<f32>) -> RuleOut {
         start = select(shown, built, same);
     }
     // (rounded to half floats here, as they are kept)
-    let paint = halves(rule_laid(start, px, at, rule_word(3u)));
+    let paint = halves(rule_laid(start, px, at, RULE));
     var out: RuleOut;
     out.halves = vec2<u32>(pack2x16float(paint.rg), pack2x16float(paint.ba));
     out.eight = paint;

@@ -869,3 +869,87 @@ fn on_an_old_gpu_a_mirror_shows_bright_light_as_on_a_full_one() {
     }
     assert_eq!(old.errors(), 0);
 }
+
+/// A diagnosis, run by hand on a device (`--ignored old_gpu_stages`): the stroke `painted_model`
+/// carries, and what it lays, on GPUs lacking one thing or another (distances in bytes, no compute
+/// passes, an old GPU), each against a full GPU, told stage by stage: the screen's stroke as its
+/// canvas keeps it, the texture laid, its footprint, the model shown. (It told an Adreno 750's
+/// fragment rule pass, not 3D painting, from the old GPU's 57 steps.)
+#[test]
+#[ignore]
+fn old_gpu_stages() {
+    use procraft_engine::document::Document;
+    use procraft_engine::geom::Vec2;
+    use procraft_engine::stroke::Stamp;
+    use procraft_gpu::{Canvas, StrokeStyle, StrokeTool};
+    let screen_stroke = |gpu: &Gpu| {
+        let mut doc = Document::new(SIDE, SIDE);
+        doc.background_visible = false;
+        let mut screen = Canvas::new(gpu, &doc).unwrap();
+        let style = StrokeStyle { hardness: 0.2, ..StrokeStyle::new(StrokeTool::Paint, [1.0, 0.2, 0.0], 0.9) };
+        screen.begin_stroke(doc.current(), style);
+        let middle = SIDE as f32 / 2.0;
+        let stamps: Vec<Stamp> =
+            (0..8).map(|i| Stamp::round(Vec2::new(middle - 8.0 + 2.0 * i as f32, middle), 6.0, 0.6)).collect();
+        screen.add_stamps(&stamps);
+        screen.render(gpu, &mut doc, None);
+        screen.end_stroke();
+        screen.render(gpu, &mut doc, None);
+        screen.read_layer(gpu, doc.current()).unwrap()
+    };
+    let no_compute = wgpu::Limits { max_storage_buffers_per_shader_stage: 0, ..wgpu::Limits::downlevel_defaults() };
+    let Some(full) = gpu() else { return };
+    let gpus: Vec<(&str, Gpu)> = [
+        ("full", Gpu::headless().ok()),
+        (
+            "distances in bytes",
+            Gpu::headless().ok().inspect(|g| g.settle_float_reads(wgpu::TextureFormat::R32Float, false)),
+        ),
+        ("no compute", Gpu::headless_limited(no_compute).ok()),
+        ("old", Gpu::headless_old().ok()),
+    ]
+    .into_iter()
+    .filter_map(|(name, gpu)| gpu.map(|g| (name, g)))
+    .collect();
+    let (laid, footprint, shown, _) = painted_model(&full);
+    let stroke = screen_stroke(&full);
+    let alpha = |p: &[u8]| p.chunks(4).map(|p| p[3]).max().unwrap_or(0);
+    let painted = |p: &[u8]| p.chunks(4).filter(|p| p[3] > 8).count();
+    eprintln!(
+        "{:?} {}: full: stroke alpha {} over {}; laid alpha {} over {}",
+        full.adapter.get_info().backend,
+        full.adapter.get_info().name,
+        alpha(&stroke),
+        painted(&stroke),
+        alpha(&laid),
+        painted(&laid)
+    );
+    for (name, gpu) in &gpus {
+        let (g_laid, g_footprint, g_shown, g_floats) = painted_model(gpu);
+        let g_stroke = screen_stroke(gpu);
+        eprintln!(
+            "{name}: computes {} half floats {} distances in floats {g_floats:?}; stroke {:?} (alpha {} over {}); \
+             laid {:?} (alpha {} over {}); footprint same {}; shown {:?}; errors {}",
+            gpu.computes(),
+            gpu.draws_half_floats(),
+            differ(&stroke, &g_stroke),
+            alpha(&g_stroke),
+            painted(&g_stroke),
+            differ(&laid, &g_laid),
+            alpha(&g_laid),
+            painted(&g_laid),
+            footprint == g_footprint,
+            differ(&shown, &g_shown),
+            gpu.errors()
+        );
+        // where the laid textures differ most
+        let worst = laid
+            .chunks(4)
+            .zip(g_laid.chunks(4))
+            .enumerate()
+            .max_by_key(|(_, (a, b))| a.iter().zip(b.iter()).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0));
+        if let Some((i, (a, b))) = worst {
+            eprintln!("  worst texel ({}, {}): full {a:?}, {name} {b:?}", i % 64, i / 64);
+        }
+    }
+}

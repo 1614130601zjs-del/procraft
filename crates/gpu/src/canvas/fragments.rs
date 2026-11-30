@@ -66,7 +66,9 @@ const RULE_ROW: u32 = 1024;
 /// The pipelines such a GPU lays strokes with in place of the compute passes: the rule's, and a
 /// smudge's and wet paint's (see `smudge_frag.wgsl`), each with what it is given.
 pub(crate) struct FragmentPipelines {
-    rule: wgpu::RenderPipeline,
+    /// The rule's pass for each rule, which it takes as a constant (see `stamp_rule_frag.wgsl`):
+    /// over, gradual, towards the transfer, the strongest.
+    rule: [wgpu::RenderPipeline; 4],
     rule_layout: wgpu::BindGroupLayout,
     /// What strokes are in: 8 bits a channel (their half floats kept beside them), or half floats.
     stroke_format: wgpu::TextureFormat,
@@ -155,7 +157,7 @@ impl FragmentPipelines {
             })
         };
         let eight = stroke_format == LAYER_FORMAT;
-        let constants = [("EIGHT", if eight { 1.0 } else { 0.0 })];
+        let eight_constant = ("EIGHT", if eight { 1.0 } else { 0.0 });
         let pipeline_with = |label,
                              layout: &wgpu::PipelineLayout,
                              module: &wgpu::ShaderModule,
@@ -216,14 +218,17 @@ impl FragmentPipelines {
                 include_str!("../shaders/stamp_rule_frag.wgsl")
             ),
         );
-        let rule = pipeline_with(
-            "stamp rule in fragments",
-            &layout("stamp rule in fragments", &[Some(&rule_layout), Some(brush_layout)]),
-            &rule_module,
-            ("vs_rule", "fs_stamp_rule"),
-            &[target(stroke_format), if eight { target(BUILT_FORMAT) } else { None }],
-            &constants,
-        );
+        let rule_groups = layout("stamp rule in fragments", &[Some(&rule_layout), Some(brush_layout)]);
+        let rule = [0u32, 1, 2, 3].map(|rule| {
+            pipeline_with(
+                "stamp rule in fragments",
+                &rule_groups,
+                &rule_module,
+                ("vs_rule", "fs_stamp_rule"),
+                &[target(stroke_format), if eight { target(BUILT_FORMAT) } else { None }],
+                &[eight_constant, ("RULE", f64::from(rule))],
+            )
+        });
         // a smudge's: the uniforms, the window as it stands, a dual brush's second, the layer as it
         // was, as the last pass left it and the image as last shown (see the shader); the brush
         // images; and what the brush carries
@@ -638,6 +643,7 @@ impl Canvas {
         let device = &gpu.device;
         let pipelines = std::sync::Arc::clone(&self.pipelines);
         let Some(fragments) = pipelines.fragments.as_ref() else { return };
+        let Some(rule_pass) = usize::try_from(rule).ok().and_then(|r| fragments.rule.get(r)) else { return };
         let part = super::RULE_PART;
         let outs = self.fragments.rule_out.get_or_insert_with(|| {
             [fragments.stroke_format, BUILT_FORMAT].map(|format| {
@@ -702,7 +708,7 @@ impl Canvas {
                             multiview_mask: None,
                         });
                         pass.set_scissor_rect(0, 0, rect.width(), rect.height());
-                        pass.set_pipeline(&fragments.rule);
+                        pass.set_pipeline(rule_pass);
                         pass.set_bind_group(0, &bind, &[uniform]);
                         pass.set_bind_group(1, brush, &[]);
                         pass.draw(0..3, 0..1);
