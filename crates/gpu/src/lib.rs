@@ -35,9 +35,9 @@ pub use canvas::plugin_picture::{PictureCode, PictureProgram, PictureStop, read_
 pub use canvas::{
     Backdrop, Canvas, CanvasBorder, DisplayLut, FillPreview, Filter, FineThumbnail, LayerStore, LayerThumbnailStep,
     LiquifyMode, LiquifyStamp, MOST_TIPS, PendingAlphas, PendingThumbnail, Readback, ReadyToPark, RemakeStats,
-    Resample, STORE_LIT, SecondStroke, SelectionLook, SharedStroke, SmallScene, Stripes, StrokeStyle, StrokeTool,
-    SurroundGrid, Target, Thumbnail, TipKind, VEIL_GRID, VeilCell, VeilCells, grey_levels, most_resident, read_texture,
-    start_reading, textures_bytes,
+    RenderNote, Resample, STORE_LIT, SecondStroke, SelectionLook, SharedStroke, SmallScene, Stripes, StrokeStyle,
+    StrokeTool, SurroundGrid, Target, Thumbnail, TipKind, VEIL_GRID, VeilCell, VeilCells, grey_levels, most_resident,
+    read_texture, start_reading, textures_bytes,
 };
 pub use canvas::{CanvasPaper, CarryFault, GREY_LOOK, PYRAMID_LEVELS, STROKES_AT_ONCE, ViewLook, pyramid_levels};
 pub use choice::{
@@ -88,6 +88,16 @@ std::thread_local! {
     // (already const: clippy 1.99 asks for it again when built for Android)
     #[allow(clippy::missing_const_for_thread_local)]
     static CATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How long this thread has waited on the GPU in all (see [`gpu_waited_here`]).
+    #[allow(clippy::missing_const_for_thread_local)]
+    static WAITED_HERE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// How long this thread has waited on the GPU so far, in all (every wait goes through [`poll`]):
+/// two looks around a frame tell how much of it went on waiting for the GPU to get through what
+/// was sent before (a slow frame's line in the log says so).
+pub fn gpu_waited_here() -> std::time::Duration {
+    WAITED_HERE.with(std::cell::Cell::get)
 }
 
 /// Whether this thread is in a call into wgpu whose panic is caught and taken for an error: a poll
@@ -114,6 +124,17 @@ fn caught<T>(call: impl FnOnce() -> T) -> std::thread::Result<T> {
 /// never will (a hung driver), and what waits on it (an export, a save) fails, saying so, rather
 /// than wait for good.
 pub fn poll(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStatus, GpuError> {
+    let waits = matches!(how, wgpu::PollType::Wait { .. });
+    let began = std::time::Instant::now();
+    let polled = poll_as(device, how);
+    if waits {
+        WAITED_HERE.with(|waited| waited.set(waited.get().saturating_add(began.elapsed())));
+    }
+    polled
+}
+
+/// [`poll`], its wait not counted.
+fn poll_as(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStatus, GpuError> {
     let submission_index = match how {
         wgpu::PollType::Wait { submission_index, timeout: None } => submission_index,
         wgpu::PollType::Wait { submission_index, timeout: Some(limit) } => {

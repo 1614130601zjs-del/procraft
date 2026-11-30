@@ -299,7 +299,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             // frosted panels told meanwhile
             shared.take_queued_input(st);
             shared.take_glass(st);
+            let waited = procraft_gpu::gpu_waited_here();
             st.draw_frame(&view, format, size, profile, started);
+            let waited = procraft_gpu::gpu_waited_here().saturating_sub(waited);
             shared.lands_on.note(st);
             shared.frame_notes.note(st);
             let now = Instant::now();
@@ -311,7 +313,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             let took = held.elapsed();
             if took > SLOW_FRAME {
                 let note = shared.frame_notes.said(Instant::now());
-                log::warn!("a frame held the canvas {} ms{note}", took.as_millis());
+                log::warn!("{}{note}", slow_frame_line(took, waited));
             }
             // a second display showing the canvas draws it again now
             shared.wake.notify_all();
@@ -331,6 +333,18 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         // what the frame laid (a stroke committed) may be new to save
         shared.nudge.nudge();
         presented();
+    }
+}
+
+/// The start of a slow frame's line in the log: how long it held the canvas, `took`, and how much
+/// of that went on waiting for the GPU to get through work sent before (`waited`, where any did: a
+/// GPU fallen behind, rather than work the frame itself recorded).
+pub(crate) fn slow_frame_line(took: Duration, waited: Duration) -> String {
+    let waited = waited.min(took).as_millis();
+    if waited > 0 {
+        format!("a frame held the canvas {} ms ({waited} ms of it waiting for the GPU)", took.as_millis())
+    } else {
+        format!("a frame held the canvas {} ms", took.as_millis())
     }
 }
 
@@ -354,3 +368,41 @@ fn retry(shared: &Shared, failures: &mut u32) {
 
 /// Asks in a row that gave nothing after which the log says so (once each run of them).
 const RETRIES_LOGGED: u32 = 50;
+
+#[cfg(test)]
+mod tests {
+    use super::slow_frame_line;
+    use std::time::Duration;
+
+    /// A slow frame's line says how much of its hold went on waiting for the GPU (a tablet's GPU
+    /// fallen seconds behind held frames 2 to 5 s while their own work was small), and nothing of
+    /// it where it waited for none.
+    #[test]
+    fn a_slow_frame_says_how_long_it_waited_for_the_gpu() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            slow_frame_line(ms(5240), ms(4980)),
+            "a frame held the canvas 5240 ms (4980 ms of it waiting for the GPU)"
+        );
+        assert_eq!(slow_frame_line(ms(249), Duration::ZERO), "a frame held the canvas 249 ms");
+        assert_eq!(slow_frame_line(ms(249), Duration::from_micros(300)), "a frame held the canvas 249 ms");
+        // (never more than the hold)
+        assert_eq!(
+            slow_frame_line(ms(300), ms(900)),
+            "a frame held the canvas 300 ms (300 ms of it waiting for the GPU)"
+        );
+    }
+
+    /// Each wait on the GPU counts for the thread that waits: two looks around a frame tell how
+    /// long it waited.
+    #[test]
+    fn a_wait_on_the_gpu_counts_for_the_thread_that_waits() {
+        let Ok(gpu) = procraft_gpu::Gpu::headless() else { return };
+        let before = procraft_gpu::gpu_waited_here();
+        let other = std::thread::spawn(procraft_gpu::gpu_waited_here).join().expect("a thread");
+        let _ = gpu.wait();
+        let after = procraft_gpu::gpu_waited_here();
+        assert!(after >= before, "{after:?} {before:?}");
+        assert_eq!(other, Duration::ZERO, "another thread's count is its own");
+    }
+}

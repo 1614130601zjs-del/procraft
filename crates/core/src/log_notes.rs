@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use procraft_engine::document::{Document, LayerId, LayerKind};
+use procraft_gpu::RenderNote;
 
 use crate::{CanvasSession, State, ToolKind};
 
@@ -79,6 +80,23 @@ pub(crate) struct BrushNote {
     pub(crate) dual: bool,
     /// It mixes its paint wet with what is under it.
     pub(crate) wet: bool,
+    /// How its stamps go down where that is a way of its own (see [`laid_way`]); empty otherwise.
+    pub(crate) laid: &'static str,
+}
+
+/// How `brush`'s stamps go down, for the log, where that is a way of its own: dry paint laid in
+/// place (Uniform Blending, a pass of the GPU's for each lot of stamps), or built up by its rule
+/// (the Glazes that cap or ease each pixel's paint, a pass for each part of the canvas a lot
+/// reaches); else nothing. On a tablet whose GPU is slow at such passes, it says why a frame was.
+pub(crate) fn laid_way(brush: &procraft_engine::brush::Brush) -> &'static str {
+    use procraft_engine::brush::Rendering;
+    if brush.laid_in_place() {
+        "laid in place"
+    } else if !brush.mixes_wet() && matches!(brush.rendering, Rendering::Gradual | Rendering::Capped) {
+        "built up by its rule"
+    } else {
+        ""
+    }
 }
 
 impl BrushNote {
@@ -96,6 +114,7 @@ impl BrushNote {
             size: brush.diameter(st.shown_sliders().size) * st.brush_scale(),
             dual: brush.secondary.is_some(),
             wet: brush.mixes_wet(),
+            laid: laid_way(brush),
         }
     }
 }
@@ -115,6 +134,9 @@ impl std::fmt::Display for BrushNote {
         }
         if self.wet {
             f.write_str(", wet")?;
+        }
+        if !self.laid.is_empty() {
+            write!(f, ", {}", self.laid)?;
         }
         Ok(())
     }
@@ -186,14 +208,16 @@ pub(crate) fn layers_shown(doc: &Document) -> (usize, usize) {
 }
 
 /// What a slow frame's line says after its time (see [`FrameNotes::said`]): what it was drawn
-/// with, `painting` (or that it is as last told, if `again`), the stamps new to it, and the memory
-/// the app held resident when last looked at (MB), where known.
-fn slow_note(painting: &str, stamps: u64, again: bool, resident: Option<u64>) -> String {
+/// with, `painting` (or that it is as last told, if `again`), the stamps new to it, what its
+/// render laid of a stroke's stamps (where it laid or left any), and the memory the app held
+/// resident when last looked at (MB), where known.
+fn slow_note(painting: &str, stamps: u64, again: bool, laid: Option<&RenderNote>, resident: Option<u64>) -> String {
     let held = resident.map_or_else(String::new, |mb| format!("; {mb} MB resident"));
+    let laid = laid.filter(|n| n.in_place > 0 || n.dry > 0 || n.left).map_or_else(String::new, |n| format!("; {n}"));
     if again {
-        format!("; brush and canvas as before; {stamps} new stamps{held}")
+        format!("; brush and canvas as before; {stamps} new stamps{laid}{held}")
     } else {
-        format!("; {painting}; {stamps} new stamps{held}")
+        format!("; {painting}; {stamps} new stamps{laid}{held}")
     }
 }
 
@@ -203,8 +227,10 @@ pub(crate) struct FrameNotes(parking_lot::Mutex<Notes>);
 
 #[derive(Default)]
 struct Notes {
-    /// What the last frame noted was drawn with, and the stamps new to it.
+    /// What the last frame noted was drawn with, and the stamps new to it; and what its render laid
+    /// of strokes' stamps (none without a canvas).
     last: Option<(Painting, u64)>,
+    laid: Option<RenderNote>,
     /// The canvas's stamps queued so far, as the last frame was noted.
     queued: u64,
     /// What a slow frame's line last told in full, and when.
@@ -240,6 +266,7 @@ impl FrameNotes {
             }
         }
         notes.last = Some((painting, stamps));
+        notes.laid = st.canvas.as_deref().map(procraft_gpu::Canvas::last_render);
     }
 
     /// What a slow frame's line says after its time at `now`: what the last frame noted was drawn
@@ -253,7 +280,7 @@ impl FrameNotes {
             .told
             .as_ref()
             .is_some_and(|(told, at)| *told == painting && now.saturating_duration_since(*at) < TOLD_AGAIN_AFTER);
-        let line = slow_note(&painting, stamps, again, notes.resident);
+        let line = slow_note(&painting, stamps, again, notes.laid.as_ref(), notes.resident);
         if !again {
             notes.told = Some((painting, now));
         }
@@ -276,7 +303,7 @@ mod tests {
     use super::*;
 
     fn pencil() -> BrushNote {
-        BrushNote { tool: ToolKind::Paint, name: Arc::from("6B Pencil"), size: 24.4, dual: true, wet: true }
+        BrushNote { tool: ToolKind::Paint, name: Arc::from("6B Pencil"), size: 24.4, dual: true, wet: true, laid: "" }
     }
 
     /// An artwork's canvas made says how big it is and its dots per inch, beside what it said
@@ -303,6 +330,51 @@ mod tests {
         assert_eq!(chosen_line(&dry), r#"brush chosen: "6B Pencil" (erase) 2.3 px"#);
         let odd = BrushNote { tool: ToolKind::Smudge, name: Arc::from("say \"hi\"\nthere"), wet: false, ..pencil() };
         assert_eq!(chosen_line(&odd), r#"brush chosen: "say \"hi\"\nthere" (smudge) 24 px, dual"#);
+    }
+
+    /// A brush whose stamps go down a way of their own says so as it is chosen and beside a slow
+    /// frame: dry paint in Uniform Blending is laid in place, a dry Glaze that caps or eases each
+    /// pixel is built up by its rule; and a slow frame's line says what its render laid of a
+    /// stroke's work, in how many submissions, and how fast the GPU was last seen to get through
+    /// it (a tester's frames of 2 to 5 s with brushes brought in from elsewhere said none of it).
+    #[test]
+    fn a_slow_frame_says_how_its_brush_lays_and_what_its_render_laid() {
+        let mut brush = procraft_engine::brush::Brush::round_pen();
+        assert_eq!(laid_way(&brush), "");
+        brush.set_setting("rendering_mode", 4.0);
+        brush.set_setting("blend_mode", 0.0);
+        assert_eq!(laid_way(&brush), "laid in place");
+        brush.set_setting("rendering_mode", 3.0);
+        assert_eq!(laid_way(&brush), "built up by its rule");
+        brush.set_setting("rendering_mode", 1.0);
+        assert_eq!(laid_way(&brush), "built up by its rule");
+        let chisel = BrushNote {
+            name: Arc::from("72 Chisel"),
+            size: 17.0,
+            dual: false,
+            wet: false,
+            laid: "laid in place",
+            ..pencil()
+        };
+        assert_eq!(chosen_line(&chisel), r#"brush chosen: "72 Chisel" (paint) 17 px, laid in place"#);
+        let laid = RenderNote {
+            in_place: 53_500_000,
+            dry: 1_200,
+            sent: 3,
+            in_place_rate: Some(10_000.0),
+            dry_rate: None,
+            left: true,
+        };
+        assert_eq!(
+            slow_note("brush x", 197, true, Some(&laid), Some(812)),
+            "; brush and canvas as before; 197 new stamps; laid 53.5M work in place and 1k in the stroke's \
+             textures in 3 submissions, more left; the GPU seen at 10k a ms in place, unseen; 812 MB resident"
+        );
+        // a render that laid none of a stroke's work and left none says nothing of it
+        assert_eq!(
+            slow_note("brush x", 0, true, Some(&RenderNote::default()), None),
+            "; brush and canvas as before; 0 new stamps"
+        );
     }
 
     /// A slow frame's line says the brush, the canvas, the zoom, the layers visible and the stamps
@@ -349,10 +421,10 @@ mod tests {
         assert_eq!(resident_in("Name:\tprocraft\n"), None);
         assert_eq!(resident_in("VmRSS:\t lots kB\n"), None);
         assert_eq!(
-            slow_note("brush x", 345, true, Some(2048)),
+            slow_note("brush x", 345, true, None, Some(2048)),
             "; brush and canvas as before; 345 new stamps; 2048 MB resident"
         );
-        assert_eq!(slow_note("brush x", 345, false, None), "; brush x; 345 new stamps");
+        assert_eq!(slow_note("brush x", 345, false, None, None), "; brush x; 345 new stamps");
         assert_eq!(
             memory_line(3072, 274, 14, "brush x"),
             "the app holds 3072 MB resident: the canvas 274 MB in its textures and work buffers, 14 MB in its undo \
@@ -416,6 +488,10 @@ mod tests {
         if wet {
             want += ", wet";
         }
+        let laid = laid_way(s.shared.lock().brush(ToolKind::Erase));
+        if !laid.is_empty() {
+            want += &format!(", {laid}");
+        }
         want += &format!("; canvas 300×200, zoom {}%, 2 of 2 layers visible; 0 new stamps", short(info.zoom * 100.0));
         assert_eq!(without_resident(&s.slow_frame_note()), want);
         // the brush chosen line says the same of the brush
@@ -465,10 +541,10 @@ mod tests {
     /// left out, and a note without it is compared whole.
     #[test]
     fn a_slow_frames_note_is_compared_without_the_memory_some_systems_add() {
-        let told = slow_note("brush \"Pen\" (paint) 4 px", 3, false, Some(526));
+        let told = slow_note("brush \"Pen\" (paint) 4 px", 3, false, None, Some(526));
         assert_eq!(told, "; brush \"Pen\" (paint) 4 px; 3 new stamps; 526 MB resident");
         assert_eq!(without_resident(&told), "; brush \"Pen\" (paint) 4 px; 3 new stamps");
-        let plain = slow_note("brush \"Pen\" (paint) 4 px", 3, true, None);
+        let plain = slow_note("brush \"Pen\" (paint) 4 px", 3, true, None, None);
         assert_eq!(without_resident(&plain), plain);
     }
 
