@@ -144,6 +144,7 @@ mod reference_window;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod render;
 mod reveal;
+mod row_drag;
 mod run_ends;
 mod scene3d;
 mod selection;
@@ -333,6 +334,7 @@ pub use reference_window::{
     ReferencePictureSize, ReferencePlace, ReferenceShows, ReferenceSize, ReferenceWindowState, reference_picture_size,
     reference_window_first_size, reference_window_fitted, reference_window_size,
 };
+pub use row_drag::{ROW_HOLD_STILL, RowAside, RowDragNow, RowDragging};
 pub use run_ends::{
     CRASH_TARGET, CrashLine, Ended, LoggedRun, RUN_CRASHED, RUN_ENDING, RUN_STARTING_AGAIN, RUN_STOPPED,
     last_runs_in_folder, last_runs_said, log_of_run, run_end_in_folder, runs_in_log,

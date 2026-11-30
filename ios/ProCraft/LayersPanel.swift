@@ -104,37 +104,6 @@ final class FrameLoop: NSObject {
     }
 }
 
-/// How far row `id` stands aside while the rows of `unit` are dragged: the rows between where they
-/// were and where they land (`place`) take the room they left, so the gap shows where they will
-/// land; held onto a row, or over their own place, none moves.
-private func makingWay(_ id: UInt64, unit: Set<UInt64>, place: RowDrop?, rows: [UInt64: CGRect], gap: CGFloat) -> CGFloat {
-    guard !unit.contains(id), let row = rows[id] else { return 0 }
-    let moved = unit.compactMap { rows[$0] }
-    guard let top = moved.map(\.minY).min(), let bottom = moved.map(\.maxY).max() else { return 0 }
-    let room = bottom - top + gap
-    // the line between the rows they land between
-    let slot: CGFloat
-    switch place {
-    case let .above(target)?:
-        guard let r = rows[target] else { return 0 }
-        slot = r.minY
-    case let .below(target)?:
-        guard let r = rows[target] else { return 0 }
-        slot = r.maxY
-    case .bottom?:
-        slot = .infinity
-    default:
-        return 0
-    }
-    if row.maxY <= top, row.minY >= slot {
-        return room
-    }
-    if row.minY >= bottom, row.maxY <= slot {
-        return -room
-    }
-    return 0
-}
-
 /// Two rows being pinched: each moved a share of its finger's way, the upper on top.
 private struct Squeeze {
     let upper: UInt64
@@ -182,12 +151,9 @@ private final class LayersUi {
     /// The finger's way since the row was picked up, and how far the list has scrolled under it.
     @ObservationIgnored private var fingerWay: CGFloat = 0
     @ObservationIgnored private var scrolled: CGFloat = 0
-    /// The row under the dragged one's middle and since when (held there a moment, what is let go
-    /// goes onto it), and the row held over long enough.
-    @ObservationIgnored private var over: (id: UInt64, since: CFTimeInterval)?
-    @ObservationIgnored private var heldOver: UInt64?
-    /// Where it was last placed: placed again only when it moves or a hold comes due.
-    @ObservationIgnored private var placedFor: (y: CGFloat, held: UInt64?)?
+    /// The drag as the shared core follows it: where it lands (by the rows where they show, the
+    /// gap open; kept still over a row a moment, onto it), and how far the other rows stand aside.
+    @ObservationIgnored private var following: RowDragging?
     @ObservationIgnored private let dragLoop = FrameLoop()
     @ObservationIgnored private var blendJob: DispatchWorkItem?
     /// The dragged row was lifted out of the panel: the finger holds its layers now.
@@ -233,9 +199,7 @@ private final class LayersUi {
         swiped = nil
         fingerWay = 0
         scrolled = 0
-        over = nil
-        heldOver = nil
-        placedFor = nil
+        following = model.dragRows(l)
         lifted = false
         dragLoop.start { [weak self, weak model] seconds in
             guard let self, let model else { return false }
@@ -269,27 +233,17 @@ private final class LayersUi {
         guard dragId == l.id else { return false }
         guard let frame = rows[l.id] else { return true }
         let y = frame.midY + dragOffset
-        let now = CACurrentMediaTime()
-        let under = rows.first { !dragUnit.contains($0.key) && y >= $0.value.minY && y < $0.value.maxY }?.key
-        if under != over?.id {
-            over = under.map { ($0, now) }
-        }
-        heldOver = over.flatMap { now - $0.since >= Double(rowHoldSeconds()) ? $0.id : nil }
-        if placedFor?.y != y || placedFor?.held != heldOver {
-            placedFor = (y, heldOver)
-            let place = model.rowDrop(l, rows: rows, y: y, held: heldOver)
+        let gap = Float(rowGap * Interface.shared.scale)
+        if let step = following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(y), now: CACurrentMediaTime()) {
             var way: [UInt64: CGFloat] = [:]
-            for id in rows.keys {
-                let by = makingWay(id, unit: dragUnit, place: place, rows: rows, gap: rowGap * Interface.shared.scale)
-                if by != 0 {
-                    way[id] = by
-                }
+            for a in step.aside {
+                way[a.id] = CGFloat(a.by)
             }
             if way != aside {
                 withAnimation(rowAside) { aside = way }
             }
             var onto: UInt64?
-            if case let .onto(target) = place {
+            if case let .onto(target) = step.place {
                 onto = target
             }
             if onto != heldTarget {
@@ -334,7 +288,11 @@ private final class LayersUi {
             lifted = false
             return
         }
-        let place = rows[l.id].map { model.rowDrop(l, rows: rows, y: $0.midY + dragOffset, held: heldOver) }
+        let gap = Float(rowGap * Interface.shared.scale)
+        let place = rows[l.id].flatMap { frame in
+            following?.moved(rows: model.shownRows(rows), gap: gap, y: Float(frame.midY + dragOffset), now: CACurrentMediaTime()).place
+        }
+        following = nil
         withAnimation(Motion.rowMove) {
             dragId = nil
             dragOffset = 0
@@ -342,9 +300,6 @@ private final class LayersUi {
             aside = [:]
             heldTarget = nil
         }
-        over = nil
-        heldOver = nil
-        placedFor = nil
         if let place {
             model.dropRow(l, place)
         }
@@ -353,6 +308,7 @@ private final class LayersUi {
     /// The panel gone mid-drag: nothing moves.
     func stopDrag() {
         dragLoop.stop()
+        following = nil
         dragId = nil
         dragOffset = 0
         dragUnit = []

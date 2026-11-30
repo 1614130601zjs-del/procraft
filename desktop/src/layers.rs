@@ -16,9 +16,9 @@ use std::time::Instant;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
 use procraft_core::{
-    BlendModeInfo, CanvasSession, LayerInfo, LayerOption, LayerOptionRow, LayerType, ModelInfo, NoticeKind, RowDrop,
-    ScrollMotion, ShownRow, ThumbnailImage, blend_centred, blend_coast, blend_coast_at, blend_pull_for, blend_pulled,
-    blend_tap, blend_tap_at, scroll_drag_velocity,
+    BlendModeInfo, CanvasSession, LayerInfo, LayerOption, LayerOptionRow, LayerType, ModelInfo, NoticeKind, RowDragNow,
+    RowDragging, RowDrop, ScrollMotion, ShownRow, ThumbnailImage, blend_centred, blend_coast, blend_coast_at,
+    blend_pull_for, blend_pulled, blend_tap, blend_tap_at, scroll_drag_velocity,
 };
 use resvg::tiny_skia;
 
@@ -127,8 +127,7 @@ enum Way {
 }
 
 /// A press on a row, followed until let go: whose, where and when it went down, what it became,
-/// how far the row was slid as it went down, how far it has been dragged down, and whether it is a
-/// mouse's (not a finger's).
+/// how far the row was slid as it went down, and whether it is a mouse's (not a finger's).
 #[derive(Clone, Copy)]
 struct RowPress {
     id: u64,
@@ -136,7 +135,6 @@ struct RowPress {
     since: Instant,
     way: Way,
     start: f32,
-    dy: f32,
     mouse: bool,
 }
 
@@ -239,13 +237,18 @@ pub struct Layers {
     press: Option<RowPress>,
     slid: HashMap<u64, f32>,
     swiped: Option<u64>,
-    /// The rows that go with a dragged one (its mask, a group's layers), where the rows lay last
-    /// frame, the list's box, and how far to scroll it.
+    /// The rows that go with a dragged one (its mask, a group's layers), and where each lay as the
+    /// drag began (they are drawn from there, as far as the pointer has gone since: under it,
+    /// wherever the list lays them).
     dragged_rows: Vec<u64>,
-    /// Where the dragged row lands if let go now, and the row under its middle and since when
-    /// (held over it a moment, it goes onto it).
-    drop_at: Option<RowDrop>,
-    over: Option<(u64, Instant)>,
+    drag_starts: HashMap<u64, Rect>,
+    /// The drag as the core follows it, and where the rows land if let go now, how far each other
+    /// row stands aside to show it, and a row held over (outlined).
+    dragging: Option<std::sync::Arc<RowDragging>>,
+    drag_now: Option<RowDragNow>,
+    /// Where the dragged row was drawn last (for the tests to see it under the pointer).
+    #[cfg(test)]
+    dragged_drawn: Option<Rect>,
     /// Each closed group's layers, as the list would show them open, with how far in each sits
     /// under it: drawn small in its window.
     closed_contents: HashMap<u64, Vec<(LayerInfo, u32)>>,
@@ -515,6 +518,8 @@ impl Layers {
         let mut plus = Rect::NOTHING;
         // the only layer (masks aside) is cleared rather than deleted
         let alone = layers.iter().filter(|l| l.kind != LayerType::Mask).count() == 1;
+        // where the pointer is, for rows dragged under it
+        let pointer = ctx.input(|i| i.pointer.interact_pos()).map(|p| panel::in_panel(ctx, p));
 
         area.show(ctx, |ui| {
             match hang {
@@ -607,7 +612,7 @@ impl Layers {
                                 cube: (model.is_some() && l.kind != LayerType::Mask)
                                     .then_some(l.current && chosen_tile),
                                 chosen,
-                                held: self.drop_at == Some(RowDrop::Onto { target: l.id }),
+                                held: self.drag_now.as_ref().is_some_and(|n| n.place == RowDrop::Onto { target: l.id }),
                             };
                             if self.dragged_rows.contains(&l.id) {
                                 // held and dragged: drawn where it is dragged to, over the rest
@@ -636,8 +641,7 @@ impl Layers {
                                     let way = Way::Undecided;
                                     // a tablet's pen moving the mouse pointer goes as a finger
                                     let mouse = !ui.input(|i| i.any_touches()) && crate::pen::mouse_pen().is_none();
-                                    self.press =
-                                        Some(RowPress { id: l.id, origin, since, way, start: slide, dy: 0.0, mouse });
+                                    self.press = Some(RowPress { id: l.id, origin, since, way, start: slide, mouse });
                                 }
                                 let mut row_ui = ui.new_child(UiBuilder::new().max_rect(row));
                                 row_ui.set_clip_rect(row.intersect(ui.clip_rect()));
@@ -687,8 +691,14 @@ impl Layers {
                             let mut row_ui = ui.new_child(UiBuilder::new().max_rect(at));
                             self.draw_row(&mut row_ui, look, session, l, at, looks, &modes, &mut read);
                         }
+                        // the dragged rows under the pointer, wherever the list lays them
+                        let moved = self.press.zip(pointer).map_or(0.0, |(p, at)| at.y - p.origin.y);
                         for (l, row, looks) in dragged {
-                            let at = row.translate(vec2(0.0, self.press.map_or(0.0, |p| p.dy)));
+                            let at = self.drag_starts.get(&l.id).map_or(row, |r| r.translate(vec2(0.0, moved)));
+                            #[cfg(test)]
+                            if self.press.is_some_and(|p| p.id == l.id) {
+                                self.dragged_drawn = Some(at);
+                            }
                             let mut row_ui = ui.new_child(UiBuilder::new().max_rect(at));
                             self.draw_row(&mut row_ui, look, session, l, at, looks, &modes, &mut read);
                         }
@@ -1315,36 +1325,19 @@ impl Layers {
         }
     }
 
+    /// No rows are dragged now.
+    fn end_drag(&mut self) {
+        self.dragged_rows.clear();
+        self.drag_starts.clear();
+        self.dragging = None;
+        self.drag_now = None;
+    }
+
     /// How far row `id` stands aside for the rows being dragged: between where they were and where
-    /// they land it takes the room they left, so the gap shows where they will land.
+    /// they land it takes the room they left, so the gap shows where they will land (the core's).
     fn making_way(&self, id: u64) -> f32 {
-        let Some(row) = self.last_rows.get(&id) else { return 0.0 };
-        if self.press.is_none() || self.dragged_rows.contains(&id) {
-            return 0.0;
-        }
-        let moved: Vec<&Rect> = self.dragged_rows.iter().filter_map(|r| self.last_rows.get(r)).collect();
-        if moved.is_empty() {
-            return 0.0;
-        }
-        let top = moved.iter().fold(f32::INFINITY, |t, r| t.min(r.top()));
-        let bottom = moved.iter().fold(f32::NEG_INFINITY, |b, r| b.max(r.bottom()));
-        let room = bottom - top + ROW_GAP;
-        // the line between the rows they land between; held onto a row, or over their own place,
-        // none moves
-        let slot = match self.drop_at {
-            Some(RowDrop::Above { target }) => self.last_rows.get(&target).map(|r| r.top()),
-            Some(RowDrop::Below { target }) => self.last_rows.get(&target).map(|r| r.bottom()),
-            Some(RowDrop::Bottom) => Some(f32::INFINITY),
-            _ => None,
-        };
-        let Some(slot) = slot else { return 0.0 };
-        if row.bottom() <= top && row.top() >= slot {
-            room
-        } else if row.top() >= bottom && row.bottom() <= slot {
-            -room
-        } else {
-            0.0
-        }
+        let Some(now) = self.drag_now.as_ref().filter(|_| self.press.is_some()) else { return 0.0 };
+        now.aside.iter().find(|a| a.id == id).map_or(0.0, |a| a.by)
     }
 
     /// Where layers let go at window point `at` land by the panel's rows (`layer`: the one of
@@ -1354,21 +1347,6 @@ impl Layers {
             return None;
         }
         Some(session.row_drop(layer, shown_rows(&self.rows_on_window), at.y, None))
-    }
-
-    /// The row under the dragged row's middle at `y`, held over since when, and the row held
-    /// over long enough to go onto it, if any.
-    fn held_over(&mut self, rows: &HashMap<u64, Rect>, y: f32) -> Option<u64> {
-        let under = rows
-            .iter()
-            .find(|(id, r)| !self.dragged_rows.contains(id) && y >= r.top() && y < r.bottom())
-            .map(|(id, _)| *id);
-        if self.over.map(|(id, _)| id) != under {
-            self.over = under.map(|id| (id, Instant::now()));
-        }
-        self.over
-            .filter(|(_, since)| since.elapsed().as_secs_f32() >= procraft_core::ROW_HOLD_SECONDS)
-            .map(|(id, _)| id)
     }
 
     /// Layer `id`'s thumbnail as the panel shows it, if it has been read, and its row on the window.
@@ -1422,6 +1400,9 @@ impl Layers {
                             if !self.dragged_rows.contains(&p.id) {
                                 self.dragged_rows.push(p.id);
                             }
+                            self.drag_starts =
+                                self.dragged_rows.iter().filter_map(|id| Some((*id, *rows.get(id)?))).collect();
+                            self.dragging = Some(session.drag_rows(Some(p.id)));
                         } else {
                             p.way = Way::Ignored;
                         }
@@ -1442,18 +1423,13 @@ impl Layers {
                     if x < panel_box.left() - LIFT_REACH || x > panel_box.right() + LIFT_REACH {
                         self.lifted = Some(p.id);
                         self.press = None;
-                        self.dragged_rows.clear();
-                        (self.drop_at, self.over) = (None, None);
+                        self.end_drag();
                         return;
                     }
-                    // the row scrolled with the list stays under the pointer
-                    let scrolled =
-                        self.last_rows.get(&p.id).zip(rows.get(&p.id)).map_or(0.0, |(was, row)| was.top() - row.top());
-                    p.origin.y -= scrolled;
-                    p.dy = d.y + scrolled;
+                    // its middle under the pointer, wherever the list lays it
+                    let middle = self.drag_starts.get(&p.id).map(|r| r.center().y + d.y);
                     // held near an end of the list it scrolls, faster the nearer
-                    if let (Some(list), Some(row)) = (self.list, rows.get(&p.id)) {
-                        let y = row.center().y + p.dy;
+                    if let (Some(list), Some(y)) = (self.list, middle) {
                         let towards = if y < list.top() + DRAG_EDGE {
                             (y - list.top() - DRAG_EDGE) / DRAG_EDGE
                         } else if y > list.bottom() - DRAG_EDGE {
@@ -1464,10 +1440,9 @@ impl Layers {
                         self.scroll_by = towards.clamp(-1.0, 1.0) * DRAG_SCROLL * ctx.input(|i| i.stable_dt);
                     }
                     // where it lands if let go now: the gap opens there, or a row held over is outlined
-                    if let Some(row) = rows.get(&p.id) {
-                        let y = row.center().y + p.dy;
-                        let held = self.held_over(rows, y);
-                        self.drop_at = Some(session.row_drop(Some(p.id), shown_rows(rows), y, held));
+                    if let (Some(drag), Some(y)) = (&self.dragging, middle) {
+                        let now = drag.moved(shown_rows(rows), ROW_GAP, y, ctx.input(|i| i.time));
+                        self.drag_now = Some(now);
                     }
                     ctx.request_repaint();
                 }
@@ -1482,8 +1457,9 @@ impl Layers {
             return;
         }
         self.press = None;
-        self.dragged_rows.clear();
-        self.drop_at = None;
+        let dragging = self.dragging.take();
+        let middle = self.drag_starts.get(&p.id).map(|r| r.center().y + d.y);
+        self.end_drag();
         match p.way {
             Way::Swipe => {
                 let slide = self.slid.get(&p.id).copied().unwrap_or(0.0);
@@ -1498,11 +1474,9 @@ impl Layers {
             }
             Way::Reorder => {
                 // dropped where its middle came to rest, placed as the core places it
-                let Some(row) = rows.get(&p.id) else { return };
-                let y = row.center().y + p.dy;
-                let held = self.held_over(rows, y);
-                self.over = None;
-                session.drop_row(p.id, session.row_drop(Some(p.id), shown_rows(rows), y, held));
+                let (Some(drag), Some(y)) = (dragging, middle) else { return };
+                let place = drag.moved(shown_rows(rows), ROW_GAP, y, ctx.input(|i| i.time)).place;
+                session.drop_row(p.id, place);
             }
             Way::Scroll => {
                 let velocity = panel::in_panel_by(ctx, ctx.input(|i| i.pointer.velocity())).y;
@@ -3072,12 +3046,86 @@ mod tests {
         assert_eq!(tap_background_row(true), (false, false), "the box: hidden, no colour asked");
     }
 
+    /// The layers panel hung from a button in a 1200 x 800 window, shown a frame at a time, 60 a
+    /// second, with the mouse.
+    struct PanelRun {
+        ctx: egui::Context,
+        look: Look,
+        session: std::sync::Arc<CanvasSession>,
+        layers: Layers,
+        colours: Colours,
+        step: u32,
+    }
+
+    impl PanelRun {
+        fn new(session: std::sync::Arc<CanvasSession>) -> PanelRun {
+            let (ctx, look) = (egui::Context::default(), Look::default());
+            crate::look::install_fonts(&ctx);
+            let (layers, colours) = (Layers::default(), Colours::default());
+            let mut run = PanelRun { ctx, look, session, layers, colours, step: 0 };
+            for _ in 0..12 {
+                run.frame(Vec::new());
+            }
+            run
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
+                time: Some(f64::from(self.step) / 60.0),
+                events,
+                ..RawInput::default()
+            };
+            self.step += 1;
+            let PanelRun { ctx, look, session, layers, colours, .. } = self;
+            let button = Rect::from_min_size(pos2(1000.0, 10.0), vec2(40.0, 40.0));
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                layers.show(ui.ctx(), look, session, colours, crate::panel::Hang::Button(button), &mut Vec::new());
+            });
+            output.textures_delta.clear();
+        }
+
+        /// The mouse's button pressed, or let go, at `at`.
+        fn button(&mut self, at: Pos2, pressed: bool) {
+            let button = PointerButton::Primary;
+            self.frame(vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE },
+            ]);
+        }
+
+        /// The mouse moved to `at`, `frames` frames running (held still after the first).
+        fn hold(&mut self, at: Pos2, frames: u32) {
+            for _ in 0..frames {
+                self.frame(vec![Event::PointerMoved(at)]);
+            }
+        }
+
+        /// A click at `at`, and two frames after it.
+        fn tap(&mut self, at: Pos2) {
+            self.button(at, true);
+            self.button(at, false);
+            self.hold(at, 2);
+        }
+
+        fn row(&self, id: u64) -> Rect {
+            self.layers.last_rows.get(&id).copied().unwrap_or(Rect::NOTHING)
+        }
+
+        /// The ids top down, and each one's group.
+        fn stack(&self) -> Vec<(u64, Option<u64>)> {
+            self.session.layers().iter().map(|l| (l.id, l.parent)).collect()
+        }
+
+        fn place(&self) -> Option<RowDrop> {
+            self.layers.drag_now.as_ref().map(|n| n.place)
+        }
+    }
+
     /// Top down: x, a closed group (c, b), z. Then x's row dragged with a mouse until its middle is
-    /// `into` the way down the group's row (0 its top, 1 its bottom), held there `hold`, and let
-    /// go. Returns the group x ends up in, the ids top down, and the group's id.
-    fn drag_by_a_closed_group(into: f32, hold: std::time::Duration) -> (Option<u64>, Vec<u64>, u64) {
-        let (ctx, mut look) = (egui::Context::default(), Look::default());
-        crate::look::install_fonts(&ctx);
+    /// `into` the way down the group's row (0 its top, 1 its bottom), held there `hold` frames, and
+    /// let go. Returns the group x ends up in, the ids top down, and the group's id.
+    fn drag_by_a_closed_group(into: f32, hold: u32) -> (Option<u64>, Vec<u64>, u64) {
         let session = CanvasSession::new(64, 64);
         session.add_layer();
         let c = session.add_layer();
@@ -3085,69 +3133,149 @@ mod tests {
         session.select_layer(group);
         let x = session.add_layer();
         session.set_group_collapsed(group, true);
-        let (mut layers, mut colours) = (Layers::default(), Colours::default());
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
-        let button = Rect::from_min_size(pos2(1000.0, 10.0), vec2(40.0, 40.0));
-        let mut step = 0;
-        let mut frame = |layers: &mut Layers, events: Vec<Event>| {
-            let raw = RawInput {
-                screen_rect: Some(screen),
-                time: Some(f64::from(step) / 60.0),
-                events,
-                ..RawInput::default()
-            };
-            step += 1;
-            let mut output = ctx.clone().run_ui(raw, |ui| {
-                layers.show(
-                    ui.ctx(),
-                    &mut look,
-                    &session,
-                    &mut colours,
-                    crate::panel::Hang::Button(button),
-                    &mut Vec::new(),
-                );
-            });
-            output.textures_delta.clear();
-        };
-        for _ in 0..12 {
-            frame(&mut layers, Vec::new());
-        }
-        let (from, to) = (layers.last_rows[&x], layers.last_rows[&group]);
+        let mut run = PanelRun::new(session);
+        let (from, to) = (run.row(x), run.row(group));
         assert!(to.height() > GROUP_HEIGHT + 30.0, "a closed group's row is taller: {to:?}");
-        let press = |pos, pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
         let mut at = from.center();
-        frame(&mut layers, vec![Event::PointerMoved(at), press(at, true)]);
+        run.button(at, true);
         let goal = to.top() + to.height() * into;
         for _ in 0..20 {
             at.y += (goal - from.center().y) / 20.0;
-            frame(&mut layers, vec![Event::PointerMoved(at)]);
+            run.hold(at, 1);
         }
-        let until = Instant::now() + hold;
-        while Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            frame(&mut layers, vec![Event::PointerMoved(at)]);
-        }
-        frame(&mut layers, vec![Event::PointerMoved(at)]);
-        frame(&mut layers, vec![press(at, false)]);
-        for _ in 0..2 {
-            frame(&mut layers, Vec::new());
-        }
-        let after = session.layers();
+        run.hold(at, hold + 1);
+        run.button(at, false);
+        run.hold(at, 2);
+        let after = run.session.layers();
         let parent = after.iter().find(|l| l.id == x).and_then(|l| l.parent);
         (parent, after.iter().map(|l| l.id).collect(), group)
     }
 
     #[test]
     fn a_row_let_go_under_a_closed_group_stays_out_of_it_and_held_onto_it_goes_in() {
-        let (parent, order, group) = drag_by_a_closed_group(0.75, std::time::Duration::ZERO);
+        let (parent, order, group) = drag_by_a_closed_group(0.75, 0);
         assert_eq!(parent, None, "under the group's middle: out of it, under it ({order:?})");
         assert_eq!(order.iter().position(|id| *id == group), Some(0));
-        let (parent, order, group) = drag_by_a_closed_group(0.75, std::time::Duration::from_millis(700));
+        // left there a while: the group stood aside, so it waited in the gap, and goes in no group
+        let (parent, order, group) = drag_by_a_closed_group(0.75, 42);
+        assert_eq!(parent, None, "waiting in the gap: out of it ({order:?})");
+        assert_eq!(order.iter().position(|id| *id == group), Some(0));
+        // held still over the group's row, as it shows: in it
+        let (parent, order, group) = drag_by_a_closed_group(0.25, 42);
         assert_eq!(parent, Some(group), "held over its row: in it ({order:?})");
+    }
+
+    /// Top down: four layers, d c b a.
+    fn four_layers() -> (PanelRun, [u64; 4]) {
+        let session = CanvasSession::new(64, 64);
+        let a = session.layers().first().map(|l| l.id).unwrap_or_default();
+        let b = session.add_layer();
+        let c = session.add_layer();
+        let d = session.add_layer();
+        (PanelRun::new(session), [d, c, b, a])
+    }
+
+    #[test]
+    fn a_row_dragged_slowly_by_the_mouse_stays_under_it_and_rests_in_its_gaps_without_grouping() {
+        let (mut run, [d, c, b, a]) = four_layers();
+        let start = run.row(d);
+        let origin = start.center();
+        run.button(origin, true);
+        // down at 30 points a second until its middle is past b's, resting a second each time the
+        // gap moves
+        let goal = run.row(b).center().y + 10.0;
+        let (mut y, mut gap, mut rests) = (origin.y, Vec::new(), 0);
+        while y < goal {
+            y += 0.5;
+            run.hold(pos2(origin.x, y), 1);
+            // (a mouse's press moves its row once it has gone a little way)
+            let Some(now) = run.layers.drag_now.clone() else {
+                assert!(y - origin.y < SLOP + 2.0, "at {y}");
+                continue;
+            };
+            // drawn under the pointer every frame, wherever the list lays it
+            let drawn = run.layers.dragged_drawn.unwrap_or(Rect::NOTHING);
+            assert!((drawn.top() - (start.top() + y - origin.y)).abs() < 1e-3, "at {y}: {drawn:?} from {start:?}");
+            assert!(!matches!(now.place, RowDrop::Onto { .. }), "at {y}: {now:?}");
+            if now.aside != gap {
+                gap = now.aside.clone();
+                for _ in 0..60 {
+                    run.hold(pos2(origin.x, y), 1);
+                    let rest = run.layers.drag_now.clone().unwrap();
+                    assert_eq!((rest.place, &rest.aside), (now.place, &now.aside), "resting at {y}");
+                }
+                rests += 1;
+            }
+        }
+        assert_eq!((run.place(), rests), (Some(RowDrop::Above { target: a }), 2), "under c, then under b");
+        run.button(pos2(origin.x, y), false);
+        run.hold(pos2(origin.x, y), 2);
+        assert_eq!(run.stack(), [(c, None), (b, None), (d, None), (a, None)]);
+    }
+
+    #[test]
+    fn a_row_held_still_over_another_by_the_mouse_is_outlined_and_goes_onto_it_the_rows_staying() {
+        let (mut run, [d, c, ..]) = four_layers();
+        let origin = run.row(d).center();
+        run.button(origin, true);
+        // into c's upper half (the gap stays where d was), then held there
+        let over_c = pos2(origin.x, run.row(c).top() + 12.0);
+        for k in 1..=10 {
+            run.hold(origin + (over_c - origin) * (k as f32 / 10.0), 1);
+        }
+        assert_eq!(run.place(), Some(RowDrop::Above { target: c }));
+        run.hold(over_c, 28);
+        assert_eq!(run.place(), Some(RowDrop::Above { target: c }), "not yet");
+        run.hold(over_c, 3);
+        let now = run.layers.drag_now.clone().unwrap();
+        assert_eq!((now.place, now.aside), (RowDrop::Onto { target: c }, Vec::new()));
+        run.button(over_c, false);
+        run.hold(over_c, 2);
+        let stack = run.session.layers();
+        let group = stack.iter().find(|l| l.id == c).and_then(|l| l.parent);
+        assert!(group.is_some() && stack.iter().find(|l| l.id == d).and_then(|l| l.parent) == group);
+    }
+
+    #[test]
+    fn a_group_s_options_ungroup_it_and_its_row_slid_open_by_the_mouse_deletes_it() {
+        let session = CanvasSession::new(64, 64);
+        let a = session.layers().first().map(|l| l.id).unwrap_or_default();
+        let b = session.add_layer();
+        let c = session.add_layer();
+        let group = session.combine_down(c).unwrap();
+        let mut run = PanelRun::new(session);
+        assert_eq!(run.stack(), [(group, None), (c, Some(group)), (b, Some(group)), (a, None)]);
+        // tapped, it is the current one; tapped again, its options, Ungroup among them
+        let row = run.row(group);
+        let on_row = pos2(row.left() + 150.0, row.center().y);
+        run.tap(on_row);
+        assert!(run.session.layers().iter().any(|l| l.id == group && l.current));
+        run.tap(on_row);
+        assert!(run.layers.options_menu.is_open());
+        let options = run.session.layer_options(group);
+        let k = options.iter().position(|o| o.option == LayerOption::Ungroup).unwrap();
+        let panel = run.layers.box_on_window.unwrap();
+        let height = (7.0 * 2.0 + menu::OPTION_HEIGHT * options.len() as f32).max(64.0);
+        let top = (row.center().y - height / 2.0).max(OPTIONS_TOP);
+        let left = panel.left() + OPTIONS_LEFT;
+        let ungroup = menu::option_rows(left, top + 7.0, OPTIONS_WIDTH, options.len()).nth(k).unwrap();
+        // (once the menu has opened)
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        run.hold(ungroup.center(), 2);
+        run.tap(ungroup.center());
+        assert_eq!(run.stack(), [(c, None), (b, None), (a, None)], "ungrouped");
+        // grouped again, and its row slid left by the mouse: Delete takes it with what is in it
+        let group = run.session.combine_down(c).unwrap();
+        run.hold(pos2(5.0, 5.0), 2);
+        let row = run.row(group);
+        let from = pos2(row.left() + 150.0, row.center().y);
+        run.button(from, true);
+        for k in 1..=10 {
+            run.hold(from - vec2(30.0 * k as f32, 0.0), 1);
+        }
+        run.button(from - vec2(300.0, 0.0), false);
+        run.hold(pos2(5.0, 5.0), 20);
+        run.tap(pos2(row.right() - SWIPE_BUTTON / 2.0, row.center().y));
+        assert_eq!(run.stack(), [(a, None)], "deleted with what was in it");
     }
 }

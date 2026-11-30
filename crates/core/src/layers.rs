@@ -188,11 +188,11 @@ impl RowDrop {
 /// The shown row as [`place_drop`] weighs it: where it is laid out (if it is), whether it is the
 /// last shown of the group it is in, and whether a drag held over it lets go onto it.
 #[derive(Clone, Copy, Debug)]
-struct DropRow {
-    id: u64,
-    span: Option<(f32, f32)>,
-    last_in_group: bool,
-    holdable: bool,
+pub(crate) struct DropRow {
+    pub(crate) id: u64,
+    pub(crate) span: Option<(f32, f32)>,
+    pub(crate) last_in_group: bool,
+    pub(crate) holdable: bool,
 }
 
 /// Where a drag lets go at `y`, by `rows` (the panel's rows shown, top down, without the ones
@@ -201,7 +201,7 @@ struct DropRow {
 /// half of the last row of a group, under it in that group; otherwise just above the first row
 /// whose middle is at or under `y` (out of a group by its row's upper half, into an open one by
 /// its row's lower half), or at the bottom.
-fn place_drop(rows: &[DropRow], y: f32, over_own: bool, held: Option<u64>) -> RowDrop {
+pub(crate) fn place_drop(rows: &[DropRow], y: f32, over_own: bool, held: Option<u64>) -> RowDrop {
     let within = |r: &DropRow| r.span.is_some_and(|(top, bottom)| y >= top && y < bottom);
     if let Some(r) = held.and_then(|h| rows.iter().find(|r| r.id == h)).filter(|r| r.holdable && within(r)) {
         return RowDrop::Onto { target: r.id };
@@ -713,10 +713,32 @@ impl CanvasSession {
         self.merge_chosen(Some((LayerId(a), LayerId(b))))
     }
 
+    /// Removes layer `id` with its mask, or a group with everything in it (one undo step); never a
+    /// locked one. The canvas keeps a layer: a group holding every layer goes with an empty layer
+    /// taking its place, and the last layer stays.
     pub fn delete_layer(&self, id: u64) -> bool {
         self.change("delete layer", |d| {
-            let unlocked = d.layer(LayerId(id)).is_some() && !d.is_locked(LayerId(id));
-            (unlocked && d.delete_layer(LayerId(id))).then_some(())
+            let id = LayerId(id);
+            if d.layer(id).is_none() || d.is_locked(id) {
+                return None;
+            }
+            if d.delete_layer(id) {
+                return Some(());
+            }
+            if d.layer(id).is_none_or(|l| l.kind != LayerKind::Group) {
+                return None;
+            }
+            let mut trial = d.clone();
+            trial.set_current(id);
+            // (above the group, in the group holding it)
+            let empty = trial.add_layer();
+            if !trial.delete_layer(id) {
+                return None;
+            }
+            let name = format!("Layer {}", trial.layers().len());
+            trial.rename(empty, &name);
+            *d = trial;
+            Some(())
         })
         .is_some()
     }
@@ -801,40 +823,21 @@ impl CanvasSession {
     /// left out), `held` the row the drag has been held over for [`ROW_HOLD_SECONDS`], if any.
     /// With no `id`, for layers brought in from elsewhere.
     pub fn row_drop(&self, id: Option<u64>, rows: Vec<ShownRow>, y: f32, held: Option<u64>) -> RowDrop {
-        let layers = self.layers();
-        let unit = id.and_then(|id| moving(&layers, id)).map(|(unit, _)| unit).unwrap_or_default();
-        let by_id: std::collections::HashMap<u64, &LayerInfo> = layers.iter().map(|l| (l.id, l)).collect();
-        let by_id = &by_id;
-        // the groups a row is in, innermost first (a mask's, its layer's)
-        let groups = |l: &LayerInfo| {
-            let mut at =
-                if l.kind == LayerType::Mask { l.parent.and_then(|p| by_id.get(&p)?.parent) } else { l.parent };
-            std::iter::from_fn(move || {
-                let g = at?;
-                at = by_id.get(&g).and_then(|o| o.parent);
-                Some(g)
-            })
-            .take(layers.len())
-        };
-        let closed = |g: u64| by_id.get(&g).is_some_and(|o| o.collapsed);
-        let shown: Vec<&LayerInfo> =
-            layers.iter().filter(|l| !unit.contains(&l.id) && !groups(l).any(closed)).collect();
-        let span = |id: u64| rows.iter().find(|r| r.id == id).map(|r| (r.top, r.bottom));
-        let drop_rows: Vec<DropRow> = shown
-            .iter()
-            .enumerate()
-            .map(|(k, l)| {
-                let next = shown.get(k + 1);
-                DropRow {
-                    id: l.id,
-                    span: span(l.id),
-                    last_in_group: groups(l).next().is_some_and(|g| next.is_none_or(|n| !groups(n).any(|o| o == g))),
-                    holdable: l.kind != LayerType::Mask,
-                }
-            })
-            .collect();
+        let (unit, mut drop_rows) = self.drop_order(id);
+        for r in &mut drop_rows {
+            r.span = rows.iter().find(|s| s.id == r.id).map(|s| (s.top, s.bottom));
+        }
         let over_own = rows.iter().any(|r| unit.contains(&r.id) && y >= r.top && y < r.bottom);
         place_drop(&drop_rows, y, over_own, held)
+    }
+
+    /// Rows dragged in the panel from now on: layer `id` with what goes with it (see
+    /// [`CanvasSession::moving_with`]), or with no `id` layers brought in from elsewhere. It follows
+    /// where they would land as they move, the rows standing aside to show it, and a row held over
+    /// (see [`crate::RowDragging`]).
+    pub fn drag_rows(&self, id: Option<u64>) -> std::sync::Arc<crate::RowDragging> {
+        let (unit, order) = self.drop_order(id);
+        crate::row_drag::RowDragging::new(unit, order)
     }
 
     /// Moves layer `id` to `place` (as [`CanvasSession::row_drop`] gives it) with what goes with
@@ -1702,6 +1705,44 @@ fn unit_of(layers: &[LayerInfo], l: &LayerInfo) -> std::collections::HashSet<u64
 }
 
 impl CanvasSession {
+    /// What a drop of layer `id` (none: layers brought in) is weighed by: the rows it takes along,
+    /// and the panel's other rows shown (a closed group's layers left out), top down, without
+    /// their spans.
+    fn drop_order(&self, id: Option<u64>) -> (std::collections::HashSet<u64>, Vec<DropRow>) {
+        let layers = self.layers();
+        let unit = id.and_then(|id| moving(&layers, id)).map(|(unit, _)| unit).unwrap_or_default();
+        let by_id: std::collections::HashMap<u64, &LayerInfo> = layers.iter().map(|l| (l.id, l)).collect();
+        let by_id = &by_id;
+        // the groups a row is in, innermost first (a mask's, its layer's)
+        let groups = |l: &LayerInfo| {
+            let mut at =
+                if l.kind == LayerType::Mask { l.parent.and_then(|p| by_id.get(&p)?.parent) } else { l.parent };
+            std::iter::from_fn(move || {
+                let g = at?;
+                at = by_id.get(&g).and_then(|o| o.parent);
+                Some(g)
+            })
+            .take(layers.len())
+        };
+        let closed = |g: u64| by_id.get(&g).is_some_and(|o| o.collapsed);
+        let shown: Vec<&LayerInfo> =
+            layers.iter().filter(|l| !unit.contains(&l.id) && !groups(l).any(closed)).collect();
+        let order = shown
+            .iter()
+            .enumerate()
+            .map(|(k, l)| {
+                let next = shown.get(k + 1);
+                DropRow {
+                    id: l.id,
+                    span: None,
+                    last_in_group: groups(l).next().is_some_and(|g| next.is_none_or(|n| !groups(n).any(|o| o == g))),
+                    holdable: l.kind != LayerType::Mask,
+                }
+            })
+            .collect();
+        (unit, order)
+    }
+
     /// A new empty layer above the current one, as [`CanvasSession::add_layer`] adds, telling no
     /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
     /// layer, a plugin's own).
@@ -1952,6 +1993,50 @@ mod tests {
         // layers brought in from elsewhere: nothing of theirs to stay by
         let rows = laid_out(&s, &[]);
         assert_eq!(s.row_drop(None, rows, 30.0, None), Above { target: x });
+    }
+
+    #[test]
+    fn a_group_made_by_a_drop_offers_ungroup_and_is_ungrouped_or_deleted_whole() {
+        let (s, [x, a, g, c1, c2, b]) = grouped();
+        // x held onto a: a new group of the two
+        assert!(s.drop_row(x, Onto { target: a }));
+        let made = parent(&s, a).unwrap();
+        let options: Vec<_> = s.layer_options(made).into_iter().map(|o| o.option).collect();
+        assert!(options.contains(&super::LayerOption::Ungroup), "{options:?}");
+        assert!(s.ungroup(made));
+        assert_eq!((parent(&s, x), parent(&s, a)), (None, None));
+        assert_eq!(order(&s), [x, a, g, c1, c2, b]);
+        // a locked group stays; unlocked, it goes with what is in it, other layers beside it
+        s.set_layer_locked(g, true);
+        assert!(!s.delete_layer(g));
+        s.set_layer_locked(g, false);
+        assert!(s.delete_layer(g));
+        assert_eq!(order(&s), [x, a, b]);
+    }
+
+    #[test]
+    fn a_group_holding_every_layer_is_deleted_an_empty_layer_taking_its_place() {
+        // (on a GPU, for the step to undo)
+        let Some(s) = crate::tests::session(64, 64) else { return };
+        // two layers dragged one onto the other: the group holds every layer
+        let bottom = s.layers().first().map(|l| l.id).unwrap_or_default();
+        let top = s.add_layer();
+        assert!(s.drop_row(top, Onto { target: bottom }));
+        let g = parent(&s, top).unwrap();
+        assert!(s.delete_layer(g));
+        let layers = s.layers();
+        assert_eq!(layers.len(), 1, "{layers:?}");
+        let left = &layers[0];
+        assert!(left.kind == LayerType::Paint && left.parent.is_none() && left.current, "{left:?}");
+        assert!(![g, top, bottom].contains(&left.id));
+        assert_eq!(left.name, "Layer 1");
+        // one step: undone, the group is back with both
+        assert!(s.undo().is_some());
+        assert_eq!(order(&s), [g, top, bottom]);
+        // the last layer itself still stays
+        let s = CanvasSession::new(64, 64);
+        let only = s.layers().first().map(|l| l.id).unwrap_or_default();
+        assert!(!s.delete_layer(only));
     }
 
     #[test]

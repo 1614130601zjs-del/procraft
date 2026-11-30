@@ -45,8 +45,19 @@ extension CanvasModel {
     /// are the panel's rows where they are on the screen, `held` the row held over a moment, if
     /// any (the shared core decides).
     func rowDrop(_ l: LayerInfo, rows: [UInt64: CGRect], y: CGFloat, held: UInt64?) -> RowDrop {
-        let shown = rows.map { ShownRow(id: $0.key, top: Float($0.value.minY), bottom: Float($0.value.maxY)) }
-        return session.rowDrop(id: l.id, rows: shown, y: Float(y), held: held)
+        session.rowDrop(id: l.id, rows: shownRows(rows), y: Float(y), held: held)
+    }
+
+    /// The panel's `rows` where they are on the screen, as the shared core takes them.
+    func shownRows(_ rows: [UInt64: CGRect]) -> [ShownRow] {
+        rows.map { ShownRow(id: $0.key, top: Float($0.value.minY), bottom: Float($0.value.maxY)) }
+    }
+
+    /// `l` dragged in the layers panel with what goes with it, followed by the shared core: told
+    /// where its middle is each frame, it says where it lands, how far the other rows stand aside
+    /// to show it, and a row held over.
+    func dragRows(_ l: LayerInfo) -> RowDragging {
+        session.dragRows(id: l.id)
     }
 
     /// Moves `l` (with what goes with it) to `place`, as `rowDrop` placed it; a chosen layer with

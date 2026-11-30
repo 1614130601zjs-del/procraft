@@ -1,7 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
 import androidx.compose.ui.geometry.Rect
-import io.github.artcraftandroid.procraft.core.RowDrop
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -86,7 +85,7 @@ class RowDragTest {
     }
 
     @Test
-    fun scrolledAwayItsOwnPlaceIsWhereItBelongsSoTheRightRowsMakeWay() {
+    fun scrolledAwayItsOwnPlaceIsWhereItBelongs() {
         val held = 0
         var drag = RowDrag(held.toULong(), mapOf(held.toULong() to rect(belongs(held, 0f))))
         // scrolled 12 rows: rows 12 to 21 show; the finger over row 18's upper half
@@ -97,9 +96,8 @@ class RowDragTest {
         val now = drag.rowsNow(laidRows)
         assertEquals("its own place, scrolled away above", belongs(held, s), now.getValue(held.toULong()).top, 0.01f)
         assertTrue("the list laid it just above the rows shown", laidRows.getValue(held.toULong()).top > now.getValue(held.toULong()).top + 10 * pitch)
-        // let go above 18: the rows shown between its place and there (12 to 17) go up into the room it left
-        val aside = (12 until 22).map { makingWay(it.toULong(), setOf(held.toULong()), RowDrop.Above(18uL), now, 1f) }
-        assertEquals(List(6) { -pitch } + List(4) { 0f }, aside)
+        // (so the rows shown between its place and where it lands stand aside: the shared core's,
+        // given these rows)
         // the finger over the row it is held over, not rows further on
         assertTrue(drag.middle() >= laidRows.getValue(18uL).top && drag.middle() < laidRows.getValue(18uL).bottom)
     }

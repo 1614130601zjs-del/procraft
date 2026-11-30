@@ -200,10 +200,11 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
     var drag by remember { mutableStateOf<RowDrag?>(null) }
     // the rows that go with the dragged one (its mask, a group's layers)
     var dragUnit by remember { mutableStateOf(emptySet<ULong>()) }
-    // where the dragged row lands if let go now, and the row it has been held over long enough to
-    // go onto it (its thumbnail outlined)
+    // the drag as the shared core follows it: where the dragged row lands if let go now (held onto
+    // a row, its thumbnail outlined), and how far each other row stands aside to show it
+    val rowDragging = remember { arrayOfNulls<io.github.artcraftandroid.procraft.core.RowDragging>(1) }
     var dropAt by remember { mutableStateOf<RowDrop?>(null) }
-    var heldOver by remember { mutableStateOf<ULong?>(null) }
+    var asides by remember { mutableStateOf(emptyMap<ULong, Float>()) }
     // where each row is in the window: for dropping a dragged row and placing the options
     val rows = remember { mutableMapOf<ULong, Rect>() }
     // where layers held out of a panel drop: on its rows, within its box
@@ -283,11 +284,6 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
         LaunchedEffect(dragId) {
             val id = dragId ?: return@LaunchedEffect
             var last = androidx.compose.runtime.withFrameNanos { it }
-            // the row under the dragged one's middle, and since when
-            var over: ULong? = null
-            var overSince = last
-            // placed again only when it moves, the list scrolls under it or a hold comes due
-            var placedFor: Triple<Float, Float, ULong?>? = null
             while (true) {
                 val now = androidx.compose.runtime.withFrameNanos { it }
                 val seconds = (now - last) / 1e9f
@@ -295,16 +291,11 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                 val d = drag?.takeIf { it.id == id } ?: continue
                 // under the finger, wherever the list lays the row
                 val y = d.middle()
-                // held over one row a moment, it goes onto it when let go
-                val under = rows.entries.firstOrNull { (k, r) -> k !in dragUnit && y >= r.top && y < r.bottom }?.key
-                if (under != over) {
-                    over = under
-                    overSince = now
-                }
-                heldOver = over.takeIf { (now - overSince) / 1e9f >= vm.rowHoldSeconds }
-                if (placedFor != Triple(y, d.scrolled, heldOver)) {
-                    placedFor = Triple(y, d.scrolled, heldOver)
-                    dropAt = vm.rowDrop(id, d.rowsNow(rows), y, heldOver)
+                // where it lands, by the rows where they show (the gap open); kept still over one a
+                // moment, it goes onto it
+                rowDragging[0]?.moved(vm.shownRows(d.rowsNow(rows)), rowGap, y, now / 1e9)?.let { step ->
+                    dropAt = step.place
+                    asides = step.aside.associate { it.id to it.by }
                 }
                 val box = listBox[0]
                 val towards = when {
@@ -346,13 +337,9 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                 // scrolled out of the list as it is dragged, the row stays, its gesture going on
                 val pinnable = androidx.compose.ui.layout.LocalPinnableContainer.current
                 val pinned = remember { arrayOfNulls<androidx.compose.ui.layout.PinnableContainer.PinnedHandle>(1) }
+                // standing aside to open the gap where the dragged rows land
                 val aside by androidx.compose.animation.core.animateFloatAsState(
-                    remember(l.id) {
-                        androidx.compose.runtime.derivedStateOf {
-                            val d = drag
-                            if (dragId == null || d == null) 0f else makingWay(l.id, dragUnit, dropAt, d.rowsNow(rows), rowGap)
-                        }
-                    }.value,
+                    if (dragId == null || dragging) 0f else asides[l.id] ?: 0f,
                     Motion.rowFade(),
                 )
                 Column(
@@ -397,8 +384,10 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                                     dragId = l.id
                                     drag = RowDrag(l.id, unit.mapNotNull { k -> rows[k]?.let { k to it } }.toMap())
                                     dragUnit = unit
+                                    rowDragging[0]?.close()
+                                    rowDragging[0] = vm.dragRows(l.id)
                                     dropAt = null
-                                    heldOver = null
+                                    asides = emptyMap()
                                     swiped = null
                                     pinned[0] = pinnable?.pin()
                                 },
@@ -416,12 +405,17 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                                 onDragEnd = {
                                     // where its middle came to rest under the finger, placed as the core places it,
                                     // by the other rows where they are and its own where its place is now
-                                    drag?.takeIf { it.id == l.id }?.let { d -> vm.dropRow(l, vm.rowDrop(l.id, d.rowsNow(rows), d.middle(), heldOver)) }
+                                    drag?.takeIf { it.id == l.id }?.let { d ->
+                                        val at = System.nanoTime() / 1e9
+                                        rowDragging[0]?.moved(vm.shownRows(d.rowsNow(rows)), rowGap, d.middle(), at)?.let { vm.dropRow(l, it.place) }
+                                    }
                                     dragId = null
                                     drag = null
                                     dragUnit = emptySet()
+                                    rowDragging[0]?.close()
+                                    rowDragging[0] = null
                                     dropAt = null
-                                    heldOver = null
+                                    asides = emptyMap()
                                     pinned[0]?.release()
                                     pinned[0] = null
                                 },
@@ -429,8 +423,10 @@ fun LayersPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier, 
                                     dragId = null
                                     drag = null
                                     dragUnit = emptySet()
+                                    rowDragging[0]?.close()
+                                    rowDragging[0] = null
                                     dropAt = null
-                                    heldOver = null
+                                    asides = emptyMap()
                                     pinned[0]?.release()
                                     pinned[0] = null
                                 },
@@ -694,32 +690,6 @@ private fun NewLayerMenu(
 private val MenuBadgeWidth = 28.8.dp
 private val MenuBadgeHeight = 22.4.dp
 private val MenuBadgeLine = 2.4.dp
-
-/**
- * How far row [id] stands aside while the rows of [unit] are dragged: the rows between where they
- * were and where they land ([place]) take the room they left, so the gap shows where they will
- * land; held onto a row ([RowDrop.Onto]), or over their own place, none moves.
- */
-internal fun makingWay(id: ULong, unit: Set<ULong>, place: RowDrop?, rows: Map<ULong, Rect>, gap: Float): Float {
-    if (id in unit) return 0f
-    val row = rows[id] ?: return 0f
-    val moved = unit.mapNotNull { rows[it] }
-    if (moved.isEmpty()) return 0f
-    val (top, bottom) = moved.minOf { it.top } to moved.maxOf { it.bottom }
-    val room = bottom - top + gap
-    // the line between the rows they land between
-    val slot = when (place) {
-        is RowDrop.Above -> rows[place.target]?.top ?: return 0f
-        is RowDrop.Below -> rows[place.target]?.bottom ?: return 0f
-        is RowDrop.Bottom -> Float.POSITIVE_INFINITY
-        else -> return 0f
-    }
-    return when {
-        row.bottom <= top && row.top >= slot -> room
-        row.top >= bottom && row.bottom <= slot -> -room
-        else -> 0f
-    }
-}
 
 /**
  * A row that slides left to show Lock, Duplicate (not for a mask) and Delete, or a little right to
