@@ -1080,6 +1080,11 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
                 model.drop.filled()
             case let .quickMenu(x, y):
                 model.toggleQuickMenu(at: CGPoint(x: CGFloat(x) / model.pixels, y: CGFloat(y) / model.pixels))
+            // the touch that opened it aims at its buttons, and lifted taps the one it aims at
+            case let .quickMenuAim(x, y):
+                model.aimQuickMenu(at: CGPoint(x: CGFloat(x) / model.pixels, y: CGFloat(y) / model.pixels))
+            case let .quickMenuLetGo(x, y, run):
+                model.quickMenuLetGo(at: CGPoint(x: CGFloat(x) / model.pixels, y: CGFloat(y) / model.pixels), run: run)
             case .adjustChanged:
                 model.adjustModesOpen = false
                 model.readAdjust()

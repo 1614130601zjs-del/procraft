@@ -1640,6 +1640,12 @@ impl Interface {
                 TouchCommand::CopyPaste => self.copy_paste = true,
                 TouchCommand::LayerSelect { x, y } => self.layer_select(ctx, session, x, y),
                 TouchCommand::QuickMenu { x, y } => self.quick_menu.toggle(egui::pos2(x, y) / ctx.pixels_per_point()),
+                // the touch that opened it aims at its buttons, and lifted taps the one it aims at
+                TouchCommand::QuickMenuAim { x, y } => self.quick_menu.aim(egui::pos2(x, y) / ctx.pixels_per_point()),
+                TouchCommand::QuickMenuLetGo { x, y, run } => {
+                    self.quick_menu.let_go(session, egui::pos2(x, y) / ctx.pixels_per_point(), run);
+                    ctx.request_repaint();
+                }
                 // a pen button set to a QuickMenu action in Pen buttons
                 TouchCommand::Run { action, x, y } => {
                     self.run_quick(ctx, session, action, egui::pos2(x, y) / ctx.pixels_per_point());

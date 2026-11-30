@@ -341,6 +341,20 @@ pub enum TouchCommand {
         x: f32,
         y: f32,
     },
+    /// The touch that opened the QuickMenu (Touch, □ + Touch, □ + Pen, Touch and hold) is still
+    /// down, now at (x, y): the app shows the button it aims at ([`crate::quick_menu_aim`]) as
+    /// pressed. Other touches landing meanwhile are the menu's: the canvas does nothing with them.
+    QuickMenuAim {
+        x: f32,
+        y: f32,
+    },
+    /// That touch lifted at (x, y): the app taps the button it aims at, if any (none, the menu
+    /// stays open). Called off (`run` false), it taps none.
+    QuickMenuLetGo {
+        x: f32,
+        y: f32,
+        run: bool,
+    },
     LayerSelect {
         x: f32,
         y: f32,
@@ -534,6 +548,10 @@ enum Mode {
     Held,
     /// The guide editor's touch: it drags the guide's handle it took, if any.
     Guide,
+    /// The touch that opened the QuickMenu: it aims at the menu's buttons as it moves and taps the
+    /// one it aims at as it lifts (the app tells which). Others landing meanwhile are on the menu,
+    /// so they do nothing here.
+    QuickMenu,
 }
 
 /// A drag on perspective blur's puck: it moves the puck (held this far from its centre, window
@@ -1526,6 +1544,11 @@ impl CanvasSession {
         // fit it with a quick pinch in
         let locked = |part| hooks.as_ref().is_some_and(|hooks| hooks.gesture_lock(part));
         (t.turn_locked, t.fit_locked) = (locked(crate::hooks::GESTURE_TURN), locked(crate::hooks::GESTURE_FIT));
+        // the QuickMenu's touch held, a touch landing is on the menu (held on a button, its Set
+        // Action opens): it is no second finger of a gesture, which would turn, zoom or undo
+        if t.mode == Mode::QuickMenu {
+            return out;
+        }
         // the guide editor: a touch takes a handle, more fingers move the view
         if t.guide_editing {
             if t.down.len() == 1 {
@@ -1560,6 +1583,14 @@ impl CanvasSession {
                 return out;
             }
             let purpose = if is_pen(kind) { t.settings.modify_pen } else { t.settings.modify_touch };
+            // the QuickMenu opened so is aimed at by the touch, as one Touch opens
+            if purpose == Some(GestureAction::QuickMenu) {
+                t.modify_used = true;
+                drop(t);
+                self.end_shape(&mut out);
+                Self::quick_menu_touch(&mut self.touches(), id, (first.x, first.y), &mut out);
+                return out;
+            }
             if let Some(purpose) = purpose {
                 t.modify_used = true;
                 t.modify_pointer = Some((id, purpose));
@@ -1860,6 +1891,7 @@ impl CanvasSession {
                 out.push(TouchCommand::AdjustChanged);
             }
             Mode::Pick => out.push(TouchCommand::Pick { x: at.0, y: at.1 }),
+            Mode::QuickMenu if id == t.stroke_pointer => out.push(TouchCommand::QuickMenuAim { x: at.0, y: at.1 }),
             Mode::Companion if id == t.stroke_pointer => {
                 let last = std::mem::replace(&mut t.companion_last, at);
                 let (dx, dy) = (at.0 - last.0, at.1 - last.1);
@@ -2220,6 +2252,13 @@ impl CanvasSession {
                 let painting = t.mode == Mode::Finger;
                 let at = t.down_at;
                 t.mode = if purpose == GestureAction::Eyedropper { Mode::Pick } else { Mode::Idle };
+                // the QuickMenu opened by the finger held: it goes on to aim at its buttons
+                if purpose == GestureAction::QuickMenu
+                    && let [held] = t.down.as_slice()
+                {
+                    t.stroke_pointer = held.id;
+                    t.mode = Mode::QuickMenu;
+                }
                 t.pick_pen = false;
                 let tool = t.tool_before.take();
                 drop(t);
@@ -2553,9 +2592,13 @@ impl CanvasSession {
                     out.push(TouchCommand::Pick { x: at.0, y: at.1 });
                     return;
                 }
+                // the QuickMenu opens under the finger, which goes on to aim at its buttons
+                Some(GestureAction::QuickMenu) => {
+                    Self::quick_menu_touch(t, id, at, out);
+                    return;
+                }
                 Some(
-                    a @ (GestureAction::QuickMenu
-                    | GestureAction::CopyPaste
+                    a @ (GestureAction::CopyPaste
                     | GestureAction::FullScreen
                     | GestureAction::LayerSelect
                     | GestureAction::QuickShape),
@@ -2762,8 +2805,14 @@ impl CanvasSession {
             return out;
         }
         let Some(i) = t.down.iter().position(|d| d.id == id) else { return out };
-        t.down.remove(i);
+        let gone = t.down.remove(i);
         let now = last_of(&samples).map_or(t.tap_start, |s| s.time_ms);
+        // the QuickMenu's touch lifted: the app taps the button it aims at there
+        let quick_menu_let_go = TouchCommand::QuickMenuLetGo {
+            x: last_of(&samples).map_or(gone.at.0, |s| s.x),
+            y: last_of(&samples).map_or(gone.at.1, |s| s.y),
+            run: !cancelled,
+        };
         // the touch made while the modify button is held ends
         if let Some((pointer, purpose)) = t.modify_pointer
             && pointer == id
@@ -2794,6 +2843,17 @@ impl CanvasSession {
             return out;
         }
         if !t.down.is_empty() {
+            // the touches on the menu lift doing nothing; the QuickMenu's own lifting first, they
+            // do nothing more until they lift
+            if t.mode == Mode::QuickMenu {
+                if id == t.stroke_pointer {
+                    t.mode = Mode::Idle;
+                    t.tap_done = true;
+                    t.pan_last = None;
+                    out.push(quick_menu_let_go);
+                }
+                return out;
+            }
             // one pointer taken back: a stroke of its goes, and what is left is no tap
             if cancelled {
                 t.tap_moved = f32::INFINITY;
@@ -2987,6 +3047,7 @@ impl CanvasSession {
                 }
             }
             Mode::Opacity => self.opacity_lifted(&mut t),
+            Mode::QuickMenu if id == t.stroke_pointer => out.push(quick_menu_let_go),
             Mode::Held => {
                 t.held = None;
                 if !cancelled {
@@ -3315,6 +3376,14 @@ impl CanvasSession {
     fn current_is_text(&self) -> bool {
         let st = self.shared.lock();
         st.doc.layer(st.doc.current()).is_some_and(|l| l.text.is_some())
+    }
+
+    /// Touch `id` opens the QuickMenu at `at` (or closes it, if open), and goes on aiming at its
+    /// buttons until it lifts.
+    fn quick_menu_touch(t: &mut Touches, id: u64, at: (f32, f32), out: &mut Vec<TouchCommand>) {
+        t.stroke_pointer = id;
+        t.mode = Mode::QuickMenu;
+        Self::act(GestureAction::QuickMenu, at, out);
     }
 
     /// What a gesture set to `action` does at `at`, for the app.
@@ -6283,5 +6352,165 @@ mod tests {
             let out = tap(&s, 3000.0, false);
             assert!(redid_once(&out), "hovering {hovering}, after: {out:?}");
         }
+    }
+
+    /// What the touches asked of the app about the QuickMenu, and whether they did anything else
+    /// a second finger would (undo, redo, move the view, paint).
+    fn quick_menu_said(out: &[TouchCommand]) -> (Vec<TouchCommand>, bool) {
+        let said = out
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    TouchCommand::QuickMenu { .. }
+                        | TouchCommand::QuickMenuAim { .. }
+                        | TouchCommand::QuickMenuLetGo { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        let other = out.iter().any(|c| {
+            matches!(
+                c,
+                TouchCommand::Undo
+                    | TouchCommand::Redo
+                    | TouchCommand::ViewMoved
+                    | TouchCommand::Fit
+                    | TouchCommand::StrokeEnded
+                    | TouchCommand::Cursor { .. }
+            )
+        });
+        (said, other)
+    }
+
+    fn touch_opens_the_quick_menu() -> std::sync::Arc<CanvasSession> {
+        let s = session();
+        s.set_display_scale(2.0);
+        s.set_touch_settings(TouchSettings { touch: Some(GestureAction::QuickMenu), ..TouchSettings::default() });
+        s
+    }
+
+    /// The finger that opened the QuickMenu (Touch) goes on to aim at its buttons and, lifted,
+    /// has the app tap the one it aims at (a tap and a flick): it paints nothing on the way.
+    #[test]
+    fn the_touch_that_opens_the_quick_menu_aims_at_its_buttons_until_it_lifts() {
+        let s = touch_opens_the_quick_menu();
+        let (said, other) = quick_menu_said(&s.touch_down(1, PointerKind::Finger, at(600.0, 600.0, 0.0)));
+        assert_eq!((said, other), (vec![TouchCommand::QuickMenu { x: 600.0, y: 600.0 }], false));
+        let mut all = Vec::new();
+        for k in 1..=10 {
+            all.extend(s.touch_move(1, at(600.0 + 40.0 * k as f32, 600.0 - 8.0 * k as f32, 8.0 * k as f64)));
+        }
+        let (said, other) = quick_menu_said(&all);
+        assert_eq!(said.len(), 10, "{all:?}");
+        assert_eq!(said.last(), Some(&TouchCommand::QuickMenuAim { x: 1000.0, y: 520.0 }));
+        assert!(!other, "{all:?}");
+        let out = s.touch_up(1, at(1000.0, 520.0, 90.0));
+        let (said, other) = quick_menu_said(&out);
+        assert_eq!(said, vec![TouchCommand::QuickMenuLetGo { x: 1000.0, y: 520.0, run: true }]);
+        assert!(!other, "{out:?}");
+        assert!(s.touches().down.is_empty());
+        // a tap: let go where it landed (the app finds it aims at nothing, and the menu stays)
+        s.touch_down(1, PointerKind::Finger, at(600.0, 600.0, 1000.0));
+        let (said, _) = quick_menu_said(&s.touch_up(1, at(600.0, 600.0, 1060.0)));
+        assert_eq!(said, vec![TouchCommand::QuickMenuLetGo { x: 600.0, y: 600.0, run: true }]);
+    }
+
+    /// Before, the finger that opened the QuickMenu was left doing nothing on the canvas, and a
+    /// second touch on the menu (a button or the middle held) made the two a gesture: the canvas
+    /// turned and zoomed, and two held still undid again and again. The menu's touches are its own.
+    #[test]
+    fn touches_on_the_quick_menu_while_its_touch_is_held_do_nothing_to_the_canvas() {
+        let s = touch_opens_the_quick_menu();
+        s.touch_down(1, PointerKind::Finger, at(600.0, 600.0, 0.0));
+        // a second finger held on a button for a second and a half, a little wobble on it
+        let mut out = s.touch_down(2, PointerKind::Finger, at(980.0, 520.0, 300.0));
+        for k in 0..150 {
+            let (u, v) = ((k as f32 * 2.4).sin(), (k as f32 * 3.7).cos());
+            let ms = 300.0 + 10.0 * k as f64;
+            out.extend(s.touch_move(2, at(980.0 + u, 520.0 + v, ms)));
+            if let Some(due) = s.touch_deadline().filter(|due| *due <= ms) {
+                out.extend(s.touch_tick(due));
+            }
+        }
+        out.extend(s.touch_tick(1900.0));
+        out.extend(s.touch_up(2, at(980.0, 520.0, 1800.0)));
+        let (said, other) = quick_menu_said(&out);
+        assert!(said.is_empty() && !other, "{out:?}");
+        // a quick tap of a second finger: no undo either
+        let mut out = s.touch_down(2, PointerKind::Finger, at(600.0, 440.0, 2000.0));
+        out.extend(s.touch_up(2, at(600.0, 440.0, 2060.0)));
+        assert_eq!(quick_menu_said(&out), (Vec::new(), false), "{out:?}");
+        // pinched apart: the view stays
+        let view = s.shared.lock().view.map(|v| v.zoom());
+        let mut out = s.touch_down(2, PointerKind::Finger, at(700.0, 600.0, 2200.0));
+        for k in 1..=20 {
+            out.extend(s.touch_moves(vec![
+                TouchMove { id: 1, samples: at(600.0 - 10.0 * k as f32, 600.0, 2200.0 + 10.0 * k as f64) },
+                TouchMove { id: 2, samples: at(700.0 + 10.0 * k as f32, 600.0, 2200.0 + 10.0 * k as f64) },
+            ]));
+        }
+        let (said, other) = quick_menu_said(&out);
+        assert!(!other, "{out:?}");
+        assert!(said.iter().all(|c| matches!(c, TouchCommand::QuickMenuAim { .. })), "{said:?}");
+        assert_eq!(s.shared.lock().view.map(|v| v.zoom()), view);
+        // the menu's touch still aims, and lifts to tap; the other then does nothing until it lifts
+        let (said, _) = quick_menu_said(&s.touch_up(1, at(400.0, 600.0, 2500.0)));
+        assert_eq!(said, vec![TouchCommand::QuickMenuLetGo { x: 400.0, y: 600.0, run: true }]);
+        let mut out = s.touch_move(2, at(950.0, 600.0, 2550.0));
+        out.extend(s.touch_down(3, PointerKind::Finger, at(300.0, 300.0, 2560.0)));
+        out.extend(s.touch_up(3, at(300.0, 300.0, 2600.0)));
+        out.extend(s.touch_up(2, at(950.0, 600.0, 2610.0)));
+        assert_eq!(quick_menu_said(&out), (Vec::new(), false), "{out:?}");
+        assert!(s.touches().down.is_empty());
+        // and the next touch opens the menu again
+        let (said, _) = quick_menu_said(&s.touch_down(1, PointerKind::Finger, at(500.0, 500.0, 3000.0)));
+        assert_eq!(said, vec![TouchCommand::QuickMenu { x: 500.0, y: 500.0 }]);
+    }
+
+    /// Opened by a finger held still (Touch and hold), or by a touch with the modify button held
+    /// (□ + Touch, □ + Pen), the menu is aimed at by that touch alike; called off, it taps nothing.
+    #[test]
+    fn every_touch_that_opens_the_quick_menu_aims_at_it() {
+        // held still
+        let s = session();
+        s.set_touch_settings(TouchSettings { hold: Some(GestureAction::QuickMenu), ..TouchSettings::default() });
+        s.touch_down(7, PointerKind::Finger, at(200.0, 200.0, 0.0));
+        let (said, _) = quick_menu_said(&s.touch_tick(400.0));
+        assert_eq!(said, vec![TouchCommand::QuickMenu { x: 200.0, y: 200.0 }]);
+        let (said, _) = quick_menu_said(&s.touch_move(7, at(260.0, 120.0, 450.0)));
+        assert_eq!(said, vec![TouchCommand::QuickMenuAim { x: 260.0, y: 120.0 }]);
+        assert_eq!(
+            quick_menu_said(&s.touch_down(8, PointerKind::Finger, at(300.0, 200.0, 460.0))),
+            (Vec::new(), false)
+        );
+        assert_eq!(quick_menu_said(&s.touch_up(8, at(300.0, 200.0, 500.0))), (Vec::new(), false));
+        let (said, _) = quick_menu_said(&s.touch_up(7, at(260.0, 120.0, 520.0)));
+        assert_eq!(said, vec![TouchCommand::QuickMenuLetGo { x: 260.0, y: 120.0, run: true }]);
+        // the modify button held: a finger, and the pen
+        for kind in [PointerKind::Finger, PointerKind::Stylus] {
+            let s = session();
+            s.set_touch_settings(TouchSettings {
+                modify_touch: Some(GestureAction::QuickMenu),
+                modify_pen: Some(GestureAction::QuickMenu),
+                ..TouchSettings::default()
+            });
+            s.set_modify_held(true);
+            let (said, other) = quick_menu_said(&s.touch_down(1, kind, at(50.0, 60.0, 0.0)));
+            assert_eq!((said, other), (vec![TouchCommand::QuickMenu { x: 50.0, y: 60.0 }], false), "{kind:?}");
+            let (said, other) = quick_menu_said(&s.touch_move(1, at(150.0, 60.0, 40.0)));
+            assert_eq!((said, other), (vec![TouchCommand::QuickMenuAim { x: 150.0, y: 60.0 }], false), "{kind:?}");
+            let (said, _) = quick_menu_said(&s.touch_up(1, at(150.0, 60.0, 60.0)));
+            assert_eq!(said, vec![TouchCommand::QuickMenuLetGo { x: 150.0, y: 60.0, run: true }], "{kind:?}");
+            // a touch used the button: its tap does nothing
+            assert!(s.set_modify_held(false), "{kind:?}");
+        }
+        // called off by the system: it taps nothing
+        let s = touch_opens_the_quick_menu();
+        s.touch_down(1, PointerKind::Finger, at(600.0, 600.0, 0.0));
+        s.touch_move(1, at(700.0, 600.0, 30.0));
+        let (said, _) = quick_menu_said(&s.touch_cancel());
+        assert_eq!(said, vec![TouchCommand::QuickMenuLetGo { x: 700.0, y: 600.0, run: false }]);
+        assert!(s.touches().down.is_empty());
     }
 }

@@ -15,6 +15,9 @@ private let ringSlots: [CGPoint] = [
 ]
 private let ringReachX: CGFloat = 191
 private let ringReachY: CGFloat = 69
+/// How long a button is held before its Set Action opens, and the middle before the menus' list
+/// does, seconds (the core's): either opens while still held. Let go sooner, it was a tap.
+private var quickHold: Double { Double(quickMenuHoldMs()) / 1000 }
 
 // the picker (as measured): a dark panel 220 wide, corners 30, an arrow 14 tall; capsule rows 47
 // tall on a 50 pitch, 8.5 in from its sides, under a 55.5 tall title
@@ -59,7 +62,8 @@ private let deleteFill = Color(argb: 0xFFFE_4346)
 
 /// The QuickMenu: its name in the middle of where it was opened, its six actions round it; an
 /// action tapped runs and closes it, a tap anywhere else closes it, and a button held lists the
-/// actions it can be set to.
+/// actions it can be set to (the middle held, the menus), while still held. The touch that opened
+/// it, still down, aims at the buttons (the one it aims at shows pressed) and lifted taps that one.
 struct QuickMenuView: View {
     let model: CanvasModel
     let screen: CGSize
@@ -73,10 +77,32 @@ struct QuickMenuView: View {
     @State private var menusOpen = false
     @State private var fresh: [Int] = []
     @State private var marked: Int?
+    /// The button held down (the middle: -1); it shows pressed, as the one the touch aims at does.
+    @State private var pressed: Int?
 
     private func closeMenus() {
         menusOpen = false
         fresh = []
+    }
+
+    private func openMenus() {
+        menusOpen = true
+        marked = QuickMenus.shared.active
+    }
+
+    /// Where the ring's middle is drawn around `point`: kept on the screen.
+    private func centre(_ point: CGPoint) -> CGPoint {
+        CGPoint(
+            x: min(max(point.x, ringReachX + ringWidth / 2), screen.width - ringReachX - ringWidth / 2),
+            y: min(max(point.y, ringReachY + ringHeight), screen.height - ringReachY - ringHeight)
+        )
+    }
+
+    /// The ring's middle while its buttons take aim (no button's Set Action nor the menus' list
+    /// showing), for the touch that opened it.
+    private var aimingRing: CGPoint? {
+        guard let point = model.quickMenuAt, choosing == nil, !menusOpen else { return nil }
+        return centre(point)
     }
 
     /// A tap elsewhere closes the picker or the menus if open, else the menu.
@@ -109,6 +135,9 @@ struct QuickMenuView: View {
         }
         .frame(width: screen.width, height: screen.height, alignment: .topLeading)
         .allowsHitTesting(model.quickMenuAt != nil)
+        .onChange(of: aimingRing, initial: true) { _, ring in
+            model.quickRing = ring
+        }
         .onChange(of: model.quickMenuAt, initial: true) { _, target in
             if let target {
                 if at != nil {
@@ -148,28 +177,35 @@ struct QuickMenuView: View {
 
     private func ring(_ point: CGPoint) -> some View {
         // kept on the screen
-        let centre = CGPoint(
-            x: min(max(point.x, ringReachX + ringWidth / 2), screen.width - ringReachX - ringWidth / 2),
-            y: min(max(point.y, ringReachY + ringHeight), screen.height - ringReachY - ringHeight)
-        )
+        let centre = self.centre(point)
         let menus = QuickMenus.shared
         let slots = menus.menu?.slots ?? []
+        let middlePressed = pressed == -1
         return ZStack(alignment: .topLeading) {
-            // tapped, it lists the menus
+            // tapped, it lists the menus (or closes the list); held, the list opens while it is held
             Text(verbatim: menus.menu?.name ?? "")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(titleInk)
+                .foregroundStyle(middlePressed ? Color.white : titleInk)
                 .lineLimit(1)
                 .frame(width: ringWidth, height: ringHeight)
-                .background(Capsule().fill(titleFill))
+                .background(Capsule().fill(middlePressed ? Pc.accent : titleFill))
                 .contentShape(Capsule())
                 .onTapGesture {
                     guard choosing == nil else { return }
                     if menusOpen {
                         closeMenus()
                     } else {
-                        menusOpen = true
-                        marked = menus.active
+                        openMenus()
+                    }
+                }
+                .onLongPressGesture(minimumDuration: quickHold) {
+                    guard choosing == nil, !menusOpen else { return }
+                    openMenus()
+                } onPressingChanged: { down in
+                    if down, choosing == nil {
+                        pressed = -1
+                    } else if pressed == -1 {
+                        pressed = nil
                     }
                 }
                 .opacity(shown)
@@ -228,15 +264,17 @@ struct QuickMenuView: View {
     }
 
     private func button(_ i: Int, at point: CGPoint, centre: CGPoint) -> some View {
-        Text(verbatim: model.quickSlotLabel(i))
+        let lit = pressed == i || (aimingRing != nil && model.quickMenuAimed == i)
+        return Text(verbatim: model.quickSlotLabel(i))
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(buttonInk)
             .lineLimit(1)
             .multilineTextAlignment(.center)
             .frame(width: ringWidth, height: ringHeight)
-            .background(Capsule().fill(buttonFill))
-            .overlay(Capsule().strokeBorder(buttonEdge, lineWidth: 1))
+            .background(Capsule().fill(lit ? Pc.accent : buttonFill))
+            .overlay(Capsule().strokeBorder(lit ? Pc.accent : buttonEdge, lineWidth: 1))
             .contentShape(Capsule())
+            // tapped, it runs; held, its Set Action opens while it is held
             .onTapGesture {
                 if menusOpen {
                     closeMenus()
@@ -245,9 +283,15 @@ struct QuickMenuView: View {
                     model.runQuickSlot(i, at: point)
                 }
             }
-            .onLongPressGesture(minimumDuration: 0.4) {
+            .onLongPressGesture(minimumDuration: quickHold) {
                 if !menusOpen {
                     choosing = i
+                }
+            } onPressingChanged: { down in
+                if down {
+                    pressed = i
+                } else if pressed == i {
+                    pressed = nil
                 }
             }
             .opacity(shown)

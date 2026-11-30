@@ -260,6 +260,12 @@ final class CanvasModel {
 
     /// The QuickMenu, open around this window point (in points); the Copy & Paste panel.
     var quickMenuAt: CGPoint?
+    /// The button the touch that opened the QuickMenu aims at while it is still down (it shows
+    /// pressed).
+    var quickMenuAimed: Int?
+    /// Where the QuickMenu's ring is drawn (its middle, in points) while its buttons take aim: none
+    /// while a button's Set Action or the menus' list shows. Set by the ring as it is laid out.
+    @ObservationIgnored var quickRing: CGPoint?
     var copyPasteOpen = false
 
     /// The adjustment open, its values as the core has them, the menu a tap on the canvas opened

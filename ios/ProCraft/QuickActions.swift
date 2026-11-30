@@ -88,6 +88,35 @@ extension CanvasModel {
             QuickMenus.shared.shown = QuickMenus.shared.active
         }
         quickMenuAt = quickMenuAt == nil ? at : nil
+        quickMenuAimed = nil
+    }
+
+    /// The touch that opened the QuickMenu, still down, is at window point `at` (in points): the
+    /// button it aims at shows pressed (the core's aim, read in points from the ring's middle: once
+    /// the touch has gone a little way from where it opened the menu, the button it is on, else the
+    /// one its way points to).
+    func aimQuickMenu(at: CGPoint) {
+        guard let opened = quickMenuAt, let middle = quickRing else {
+            quickMenuAimed = nil
+            return
+        }
+        let aimed = quickMenuAim(
+            x: Float(at.x - middle.x), y: Float(at.y - middle.y),
+            fromX: Float(opened.x - middle.x), fromY: Float(opened.y - middle.y)
+        )
+        quickMenuAimed = aimed.map { Int($0) }
+    }
+
+    /// That touch let go at window point `at` (in points): the button it aims at is tapped, which
+    /// closes the menu; aiming at none (a tap), the menu stays open. Called off (`run` false),
+    /// nothing is tapped.
+    func quickMenuLetGo(at: CGPoint, run: Bool) {
+        aimQuickMenu(at: at)
+        let slot = run ? quickMenuAimed : nil
+        quickMenuAimed = nil
+        guard let opened = quickMenuAt, let slot else { return }
+        quickMenuAt = nil
+        runQuickSlot(slot, at: opened)
     }
 
     /// The brush button `i` of the ring gives the current tool, if it is set to one still in the

@@ -315,10 +315,10 @@ pub use project::{
 pub use project::{PackageTimeLapse, artwork_plays, artwork_preview_png, package_time_lapse, preview_side};
 pub use project::{PagesOutcome, PsdOutcome, import_pages, import_psd};
 pub use quick_menu::{
-    QuickAction, QuickMenuSet, pen_button_actions, pen_button_actions_saved, pen_button_choices,
-    pen_button_plugin_actions, pen_buttons_saved, quick_action_adjusts, quick_action_label, quick_actions_listed,
-    quick_adjustments_listed, quick_menu_active_after, quick_menu_added, quick_menu_renamed, quick_menu_saved,
-    quick_menu_slots, quick_menus, quick_menus_saved,
+    QUICK_BUTTON, QUICK_HOLD_MS, QUICK_SLOTS, QuickAction, QuickMenuSet, pen_button_actions, pen_button_actions_saved,
+    pen_button_choices, pen_button_plugin_actions, pen_buttons_saved, quick_action_adjusts, quick_action_label,
+    quick_actions_listed, quick_adjustments_listed, quick_menu_active_after, quick_menu_added, quick_menu_aim,
+    quick_menu_hold_ms, quick_menu_renamed, quick_menu_saved, quick_menu_slots, quick_menus, quick_menus_saved,
 };
 pub use quickshape::{QuickShapeAnchor, QuickShapeInfo, QuickShapeKind};
 pub use reference_view::{

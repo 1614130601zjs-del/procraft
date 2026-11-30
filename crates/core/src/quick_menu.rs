@@ -386,6 +386,60 @@ pub fn quick_menu_active_after(active: u32, removed: u32) -> u32 {
     if removed < active || (removed == active && active > 0) { active - 1 } else { active }
 }
 
+/// The ring as the apps draw it, in points from its middle: a button's width and height, and
+/// where the six buttons' centres are, clockwise from the top.
+pub const QUICK_BUTTON: (f32, f32) = (171.0, 48.0);
+pub const QUICK_SLOTS: [(f32, f32); 6] =
+    [(0.0, -69.0), (191.0, -39.0), (191.0, 39.0), (0.0, 69.0), (-191.0, 39.0), (-191.0, -39.0)];
+
+/// How long a button is held before its Set Action opens, and the middle before the menus' list
+/// does, ms: either opens while still held. Let go sooner, it was a tap.
+pub const QUICK_HOLD_MS: u32 = 250;
+
+/// How far the touch that opened the menu goes from where it opened it (points) before it aims at
+/// a button. (Every button is further than this from the ring's middle: the nearest, the top's and
+/// the bottom's, 45. It keeps a ring moved to stay on the screen, with a button where the touch
+/// opened it, from aiming at that button before the touch moves.)
+const AIM_REACH: f32 = 40.0;
+
+/// The ways each button is aimed at: from and to, in degrees anticlockwise from the right (up on
+/// the screen up), and the button. The top and the bottom take a quarter turn each, the four at
+/// the sides an eighth each, from level up or down. A way on a border goes to the first listed.
+const AIM_WAYS: [(f32, f32, usize); 6] =
+    [(45.0, 135.0, 0), (135.0, 180.0, 5), (180.0, 225.0, 4), (225.0, 315.0, 3), (315.0, 360.0, 2), (0.0, 45.0, 1)];
+
+/// How long a QuickMenu button, or its middle, is held before what it opens shows (see
+/// [`QUICK_HOLD_MS`]).
+#[uniffi::export]
+pub fn quick_menu_hold_ms() -> u32 {
+    QUICK_HOLD_MS
+}
+
+/// The button the touch that opened the QuickMenu aims at, being at (`x`, `y`) points from the
+/// ring's middle, having opened it at (`from_x`, `from_y`) (the middle, unless the ring was moved
+/// to stay on the screen): none until it has gone [`AIM_REACH`] from there; then the button it is
+/// on, else the one its way from there points to (a flick). The button aimed at shows as pressed,
+/// and the touch let go taps it; let go aiming at none, the menu stays open.
+#[uniffi::export]
+pub fn quick_menu_aim(x: f32, y: f32, from_x: f32, from_y: f32) -> Option<u32> {
+    let (dx, dy) = (x - from_x, y - from_y);
+    // (a point not a number goes nowhere)
+    let gone = dx.hypot(dy);
+    if gone.is_nan() || gone <= AIM_REACH {
+        return None;
+    }
+    let (half_w, half_h) = (QUICK_BUTTON.0 / 2.0, QUICK_BUTTON.1 / 2.0);
+    if let Some(on) = QUICK_SLOTS.iter().position(|&(cx, cy)| (x - cx).abs() <= half_w && (y - cy).abs() <= half_h) {
+        return u32::try_from(on).ok();
+    }
+    // in (0, 360]: straight right is 360
+    let mut way = (-dy).atan2(dx).to_degrees();
+    if way <= 0.0 {
+        way += 360.0;
+    }
+    AIM_WAYS.iter().find(|&&(from, to, _)| from <= way && way <= to).and_then(|&(_, _, slot)| u32::try_from(slot).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,6 +551,70 @@ mod tests {
         assert_eq!(both, "plugin:org.example.palette.open,");
         // as before with none
         assert_eq!(pen_buttons_saved(vec![None, Some(QuickAction::Undo)], vec![]), ",UNDO");
+    }
+
+    #[test]
+    fn the_touch_that_opened_the_menu_aims_at_the_button_it_is_on() {
+        // on each button, at its middle and near its ends, whichever way it came
+        for (i, &(cx, cy)) in QUICK_SLOTS.iter().enumerate() {
+            let i = Some(i as u32);
+            assert_eq!(quick_menu_aim(cx, cy, 0.0, 0.0), i);
+            assert_eq!(quick_menu_aim(cx + 84.0, cy - 23.0, 0.0, 0.0), i);
+            assert_eq!(quick_menu_aim(cx - 84.0, cy + 23.0, 0.0, 0.0), i);
+        }
+        // the top button's right end, though its way from the middle is an eighth's
+        assert_eq!(quick_menu_aim(80.0, -50.0, 0.0, 0.0), Some(0));
+        // still on the middle, or near where it opened the menu: none (a tap leaves it open)
+        assert_eq!(quick_menu_aim(0.0, 0.0, 0.0, 0.0), None);
+        assert_eq!(quick_menu_aim(30.0, 20.0, 0.0, 0.0), None);
+        assert_eq!(quick_menu_aim(39.0, 0.0, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_flick_aims_at_the_button_its_way_points_to() {
+        // just past 40 points each way: the top and bottom a quarter turn each, the sides an eighth
+        let at = |degrees: f32| {
+            let r = degrees.to_radians();
+            quick_menu_aim(41.0 * r.cos(), -41.0 * r.sin(), 0.0, 0.0)
+        };
+        let ways = [(90.0, 0), (46.0, 0), (134.0, 0), (30.0, 1), (1.0, 1), (-1.0, 2), (-30.0, 2)];
+        let more = [(-89.0, 3), (-46.0, 3), (-134.0, 3), (-150.0, 4), (-179.0, 4), (179.0, 5), (150.0, 5)];
+        for (way, slot) in ways.into_iter().chain(more) {
+            assert_eq!(at(way), Some(slot), "{way}°");
+        }
+        // straight up, down and right (on a border: level right is the lower right's)
+        assert_eq!(quick_menu_aim(0.0, -41.0, 0.0, 0.0), Some(0));
+        assert_eq!(quick_menu_aim(0.0, 41.0, 0.0, 0.0), Some(3));
+        assert_eq!(quick_menu_aim(41.0, 0.0, 0.0, 0.0), Some(2));
+        // short of the reach, no way counts
+        assert_eq!(quick_menu_aim(0.0, -40.0, 0.0, 0.0), None);
+        // nothing numbered aims nowhere
+        assert_eq!(quick_menu_aim(f32::NAN, 0.0, 0.0, 0.0), None);
+        assert_eq!(quick_menu_aim(f32::INFINITY, f32::NAN, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_ring_moved_onto_the_screen_aims_from_where_the_touch_opened_it() {
+        // opened near the left edge, the ring drawn 400 points to its right: the touch still where
+        // it opened the menu aims at nothing, and its way goes from there
+        let from = (-400.0, 0.0);
+        assert_eq!(quick_menu_aim(from.0, from.1, from.0, from.1), None);
+        assert_eq!(quick_menu_aim(from.0 + 5.0, from.1 - 60.0, from.0, from.1), Some(0));
+        // the way from the middle would have been the upper left's
+        assert_eq!(quick_menu_aim(from.0 + 5.0, from.1 - 60.0, 0.0, 0.0), Some(5));
+        // on a button, that button, wherever it opened the menu
+        assert_eq!(quick_menu_aim(191.0, 39.0, from.0, from.1), Some(2));
+        // opened near the top edge, on where the top button is drawn once the ring moves down: not
+        // aimed at until the touch has gone 40 points, then (still on it) it is
+        let from = (30.0, -60.0);
+        assert_eq!(quick_menu_aim(from.0, from.1, from.0, from.1), None);
+        assert_eq!(quick_menu_aim(60.0, -80.0, from.0, from.1), None);
+        assert_eq!(quick_menu_aim(75.0, -80.0, from.0, from.1), Some(0));
+    }
+
+    #[test]
+    fn a_hold_opens_what_it_lists_in_a_quarter_second() {
+        assert_eq!(quick_menu_hold_ms(), 250);
     }
 
     #[test]

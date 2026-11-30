@@ -12,7 +12,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -30,7 +29,15 @@ import io.github.artcraftandroid.procraft.core.BrushInfo
 import io.github.artcraftandroid.procraft.core.BrushSetInfo
 import io.github.artcraftandroid.procraft.core.QuickAction
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import io.github.artcraftandroid.procraft.canvas.QUICK_HOLD_MS
+import io.github.artcraftandroid.procraft.canvas.QuickRing
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.StrokeCap
@@ -77,10 +84,28 @@ private val Slots = listOf(0 to -69, 191 to -39, 191 to 39, 0 to 69, -191 to 39,
 private val RingReachX = 191.dp
 private val RingReachY = 69.dp
 
+/** The middle, as the button held down. */
+private const val MIDDLE = -1
+
+/** How a press on the ring ended: lifted on it soon (a tap), still down once the hold's time was up, or gone off it first. */
+private enum class Press { TAPPED, HELD, GONE }
+
+/** Waits on a press just come down: lifted on it within [holdMs], a tap; still down then, a hold; else (it slid off) neither. */
+private suspend fun AwaitPointerEventScope.pressFor(holdMs: Long): Press {
+    var press = Press.HELD
+    withTimeoutOrNull(holdMs) {
+        val up = waitForUpOrCancellation()
+        up?.consume()
+        press = if (up != null) Press.TAPPED else Press.GONE
+    }
+    return press
+}
+
 /**
  * The QuickMenu: its name in the middle of where it was opened, its six actions round it; an action
  * tapped runs and closes it, a tap anywhere else closes it, and a button held lists the actions it
- * can be set to.
+ * can be set to (the middle held, the menus), while still held. The touch that opened it, still
+ * down, aims at the buttons (the one it aims at shows pressed) and lifted taps that one.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -113,6 +138,12 @@ fun BoxScope.QuickMenu(vm: CanvasViewModel) {
         menusOpen = false
         fresh.clear()
     }
+    val openMenus = {
+        menusOpen = true
+        marked = vm.quickMenuActive
+    }
+    // where it was opened, as the buttons' presses read it when they end
+    val opened by rememberUpdatedState(at)
     // a tap elsewhere closes the picker or the menus if open, else the menu
     BoxWithConstraints(
         Modifier.fillMaxSize().pointerInput(Unit) {
@@ -127,44 +158,77 @@ fun BoxScope.QuickMenu(vm: CanvasViewModel) {
     ) {
         // kept on the screen (in a window too small for the ring, in its middle)
         val c = with(density) { ringCentre(at.x.toDp(), at.y.toDp(), maxWidth, maxHeight) }
+        // the touch that opened it aims at the buttons, against the ring as drawn, while no button's
+        // Set Action or the menus' list shows
+        val middle = with(density) { Offset(c.first.toPx(), c.second.toPx()) }
+        val aiming = target != null && choosing == null && !menusOpen
+        SideEffect { vm.quickRing = if (aiming) QuickRing(middle, density.density) else null }
+        // the button or middle held down (it shows pressed, as the one the touch aims at does)
+        var pressed by remember { mutableStateOf<Int?>(null) }
+        val middlePressed = pressed == MIDDLE
         Box(
             Modifier.offset(x = c.first - RingButtonWidth / 2, y = c.second - RingButtonHeight / 2).size(RingButtonWidth, RingButtonHeight)
-                .graphicsLayer { alpha = shown.coerceIn(0f, 1f) }.clip(CircleShape).background(TitleFill)
-                // tapped, it lists the menus
+                .graphicsLayer { alpha = shown.coerceIn(0f, 1f) }.clip(CircleShape).background(if (middlePressed) Pc.Accent else TitleFill)
+                // tapped, it lists the menus (or closes the list); held, the list opens while it is held
                 .pointerInput(Unit) {
-                    detectTapGestures {
-                        if (choosing != null) return@detectTapGestures
-                        if (menusOpen) {
-                            closeMenus()
-                        } else {
-                            menusOpen = true
-                            marked = vm.quickMenuActive
+                    awaitEachGesture {
+                        awaitFirstDown().consume()
+                        if (choosing != null) return@awaitEachGesture
+                        pressed = MIDDLE
+                        try {
+                            when (pressFor(QUICK_HOLD_MS)) {
+                                Press.TAPPED -> if (menusOpen) closeMenus() else openMenus()
+                                Press.HELD -> {
+                                    if (!menusOpen) openMenus()
+                                    waitForUpOrCancellation()?.consume()
+                                }
+                                Press.GONE -> Unit
+                            }
+                        } finally {
+                            pressed = null
                         }
                     }
                 },
             contentAlignment = Alignment.Center,
         ) {
-            Text(vm.quickMenus.getOrNull(vm.quickMenuShown)?.name.orEmpty(), color = TitleInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(
+                vm.quickMenus.getOrNull(vm.quickMenuShown)?.name.orEmpty(), color = if (middlePressed) Color.White else TitleInk, fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold, maxLines = 1,
+            )
         }
         val slots = vm.quickMenuSlots
         slots.forEachIndexed { i, _ ->
             val (dx, dy) = Slots.getOrNull(i) ?: return@forEachIndexed
             val x = c.first + dx.dp * shown - RingButtonWidth / 2
             val y = c.second + dy.dp * shown - RingButtonHeight / 2
+            val lit = pressed == i || (aiming && vm.quickMenuAimed == i)
             Box(
                 Modifier.offset(x = x, y = y).size(RingButtonWidth, RingButtonHeight).graphicsLayer { alpha = shown.coerceIn(0f, 1f) }.clip(CircleShape)
-                    .background(ButtonFill).border(1.dp, ButtonEdge, CircleShape)
-                    .combinedClickable(
-                        onClick = {
-                            if (menusOpen) {
-                                closeMenus()
-                            } else {
-                                vm.quickMenuAt = null
-                                vm.runQuickSlot(i, at)
+                    .background(if (lit) Pc.Accent else ButtonFill).border(1.dp, if (lit) Pc.Accent else ButtonEdge, CircleShape)
+                    // tapped, it runs; held, its Set Action opens while it is held
+                    .pointerInput(i) {
+                        awaitEachGesture {
+                            awaitFirstDown().consume()
+                            pressed = i
+                            try {
+                                when (pressFor(QUICK_HOLD_MS)) {
+                                    Press.TAPPED -> if (menusOpen) {
+                                        closeMenus()
+                                    } else {
+                                        vm.quickMenuAt = null
+                                        vm.runQuickSlot(i, opened)
+                                    }
+                                    Press.HELD -> {
+                                        if (!menusOpen) choosing = i
+                                        waitForUpOrCancellation()?.consume()
+                                    }
+                                    Press.GONE -> Unit
+                                }
+                            } finally {
+                                pressed = null
                             }
-                        },
-                        onLongClick = { if (!menusOpen) choosing = i },
-                    ),
+                        }
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(vm.quickSlotLabel(i), color = ButtonInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, textAlign = TextAlign.Center)

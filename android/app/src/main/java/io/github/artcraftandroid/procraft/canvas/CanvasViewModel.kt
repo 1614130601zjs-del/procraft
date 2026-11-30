@@ -5115,6 +5115,37 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleQuickMenu(at: Offset) {
         if (quickMenuAt == null) quickMenuShown = quickMenuActive
         quickMenuAt = if (quickMenuAt == null) at else null
+        quickMenuAimed = null
+    }
+
+    /**
+     * Where the QuickMenu's ring is drawn while its buttons take aim (none while a button's Set
+     * Action or the menus' list shows): set by the ring as it lays out.
+     */
+    var quickRing: QuickRing? = null
+
+    /** The button the touch that opened the QuickMenu aims at (it shows pressed). */
+    var quickMenuAimed by mutableStateOf<Int?>(null)
+        private set
+
+    /** The touch that opened the QuickMenu, still down, is at window point [at]. */
+    fun aimQuickMenu(at: Offset) {
+        val opened = quickMenuAt
+        quickMenuAimed = if (opened == null) null else quickRing?.aim(at, opened)
+    }
+
+    /**
+     * That touch let go at window point [at]: the button it aims at is tapped, which closes the
+     * menu; aiming at none (a tap), the menu stays open. Called off ([run] false), nothing is tapped.
+     */
+    fun quickMenuLetGo(at: Offset, run: Boolean) {
+        aimQuickMenu(at)
+        val slot = quickMenuAimed.takeIf { run }
+        quickMenuAimed = null
+        val opened = quickMenuAt ?: return
+        if (slot == null) return
+        quickMenuAt = null
+        runQuickSlot(slot, opened)
     }
 
     /** The Copy & Paste panel (three fingers swiped down) is open. */

@@ -261,6 +261,9 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.Fit -> vm.settleToFit()
             TouchCommand.CopyPaste -> vm.copyPasteOpen = true
             is TouchCommand.QuickMenu -> vm.toggleQuickMenu(Offset(c.x, c.y))
+            // the touch that opened it aims at its buttons, and lifted taps the one it aims at
+            is TouchCommand.QuickMenuAim -> vm.aimQuickMenu(Offset(c.x, c.y))
+            is TouchCommand.QuickMenuLetGo -> vm.quickMenuLetGo(Offset(c.x, c.y), c.run)
             is TouchCommand.LayerSelect -> vm.layerSelectAt(Offset(c.x, c.y))
             TouchCommand.QuickShapeLast -> vm.quickShapeLast()
             is TouchCommand.Pick -> vm.pickAt(c.x, c.y, pickSide)

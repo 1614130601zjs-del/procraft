@@ -1,15 +1,17 @@
 //! The QuickMenu, as the Android app's (ui/QuickMenuUi.kt): its name in the middle of where it was
 //! opened and its six actions round it, spreading out as it opens. An action tapped runs and
-//! closes it, a tap anywhere else closes it, and a button held lists the actions it can be set to.
+//! closes it, a tap anywhere else closes it, and a button held lists the actions it can be set to
+//! (the middle held, the menus), while still held. The touch that opened it, still down, aims at
+//! the buttons (the one it aims at shows pressed) and lifted taps that one.
 
 use crate::scroll::ScrollArea;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Shape, Stroke, UiBuilder, pos2, vec2};
 use procraft_core::{
-    BrushInfo, CanvasSession, QuickAction, QuickMenuSet, quick_action_label, quick_actions_listed,
-    quick_adjustments_listed, quick_menu_active_after, quick_menu_added, quick_menu_renamed, quick_menus,
-    quick_menus_saved,
+    BrushInfo, CanvasSession, QUICK_BUTTON, QUICK_HOLD_MS, QUICK_SLOTS, QuickAction, QuickMenuSet, quick_action_label,
+    quick_actions_listed, quick_adjustments_listed, quick_menu_active_after, quick_menu_added, quick_menu_aim,
+    quick_menu_renamed, quick_menus, quick_menus_saved,
 };
 
 use crate::icons;
@@ -21,14 +23,15 @@ const BUTTON_EDGE: u32 = 0x40FFFFFF;
 const BUTTON_INK: u32 = 0xFFF7F7F7;
 const TITLE_FILL: u32 = 0x94CFCFCF;
 const TITLE_INK: u32 = 0xFF0F0F0F;
-const BUTTON: (f32, f32) = (171.0, 48.0);
-/// Where the buttons' centres are from the middle, clockwise from the top.
-const SLOTS: [(f32, f32); 6] =
-    [(0.0, -69.0), (191.0, -39.0), (191.0, 39.0), (0.0, 69.0), (-191.0, 39.0), (-191.0, -39.0)];
+/// A button's size, and where the buttons' centres are from the middle, clockwise from the top.
+const BUTTON: (f32, f32) = QUICK_BUTTON;
+const SLOTS: [(f32, f32); 6] = QUICK_SLOTS;
 const REACH: (f32, f32) = (191.0, 69.0);
 const OPEN_SECS: f32 = 0.15;
 const CLOSE_SECS: f32 = 0.12;
-const HOLD: Duration = Duration::from_millis(400);
+const HOLD: Duration = Duration::from_millis(QUICK_HOLD_MS as u64);
+/// The middle, as the button pressed.
+const MIDDLE: usize = usize::MAX;
 
 // the picker (as measured): a dark panel 220 wide, corners 30, an arrow 14 tall; capsule rows 47
 // tall on a 50 pitch, 8.5 in from its sides, under a 55.5 tall title
@@ -90,8 +93,15 @@ pub struct QuickMenu {
     choosing: Option<usize>,
     page: Page,
     scroll_to: bool,
-    /// A button pressed and when (held long enough, it opens the picker and is not tapped).
+    /// A button (or the middle) pressed and when (held long enough, it opens the picker, or the
+    /// menus' list, and is not tapped).
     press: Option<(usize, Instant, bool)>,
+    /// Where the ring's middle is drawn (points) while its buttons take aim (no picker or menus'
+    /// list showing), the button the touch that opened it aims at, and what that touch let go
+    /// tapped, for the next frame to do.
+    ring: Option<Pos2>,
+    aimed: Option<usize>,
+    let_go: Option<Ran>,
     /// The menus (each six buttons, clockwise from the top), the one kept as active, and the one
     /// the ring shows this time (a menu just added shows without becoming the active one).
     menus: Vec<QuickMenuSet>,
@@ -122,6 +132,9 @@ impl Default for QuickMenu {
             page: Page::Actions,
             scroll_to: false,
             press: None,
+            ring: None,
+            aimed: None,
+            let_go: None,
             menus,
             active,
             shown_menu: active,
@@ -147,6 +160,33 @@ impl QuickMenu {
         self.from = 0.0;
         self.choosing = None;
         self.shown_menu = self.active;
+        self.ring = None;
+        self.aimed = None;
+    }
+
+    /// The touch that opened it, still down, is at `at` (points): the button it aims at shows
+    /// pressed.
+    pub fn aim(&mut self, at: Pos2) {
+        self.aimed = self.aim_at(at);
+    }
+
+    /// That touch let go at `at` (points): the button it aims at is tapped (done next frame) and
+    /// the menu closes; aiming at none (a tap), it stays open. Called off (`run` false), nothing is
+    /// tapped.
+    pub fn let_go(&mut self, session: &CanvasSession, at: Pos2, run: bool) {
+        let slot = self.aim_at(at).filter(|_| run);
+        self.aimed = None;
+        let (Some(i), Some(opened)) = (slot, self.at) else { return };
+        let Some(&action) = self.slots().get(i) else { return };
+        self.let_go = Some(self.slot_brush(session, i).map_or(Ran::Action(action, opened), Ran::Brush));
+        self.close();
+    }
+
+    /// The button a touch at `at` (points) aims at, the ring as last drawn.
+    fn aim_at(&self, at: Pos2) -> Option<usize> {
+        let (opened, c) = (self.at.filter(|_| self.open)?, self.ring?);
+        let aimed = quick_menu_aim(at.x - c.x, at.y - c.y, opened.x - c.x, opened.y - c.y)?;
+        usize::try_from(aimed).ok()
     }
 
     pub fn close(&mut self) {
@@ -198,11 +238,13 @@ impl QuickMenu {
         session: &CanvasSession,
         keep_brushes: &mut bool,
     ) -> Option<Ran> {
-        let at = self.at?;
+        // what the touch that opened it tapped as it let go
+        let tapped = self.let_go.take();
+        let Some(at) = self.at else { return tapped };
         let shown = self.shown();
         if !self.open && shown <= 0.0 {
             self.at = None;
-            return None;
+            return tapped;
         }
         // Escape closes the picker if it is open, else the menu, as a tap elsewhere does
         if self.open && crate::ui::escape(ctx) {
@@ -226,6 +268,9 @@ impl QuickMenu {
             ),
             at.y.clamp(REACH.1 + BUTTON.1, (screen.bottom() - REACH.1 - BUTTON.1).max(REACH.1 + BUTTON.1)),
         );
+        // the touch that opened it aims at the buttons against the ring as drawn, while no button's
+        // picker or the menus' list shows
+        self.ring = (self.open && self.choosing.is_none() && !self.menus_open).then_some(c);
         let alpha = shown.clamp(0.0, 1.0);
         let fade = |argb_colour: u32| argb(argb_colour).gamma_multiply(alpha);
         let mut ran = None;
@@ -241,19 +286,30 @@ impl QuickMenu {
                 }
             }
             let title = Rect::from_center_size(c, vec2(BUTTON.0, BUTTON.1));
-            ui.painter().rect_filled(title, BUTTON.1 / 2.0, fade(TITLE_FILL));
+            let middle_pressed = self.press.is_some_and(|(p, _, _)| p == MIDDLE);
+            ui.painter().rect_filled(title, BUTTON.1 / 2.0, fade(if middle_pressed { pc::ACCENT } else { TITLE_FILL }));
             let name = self.menus.get(self.shown_menu).map_or("", |m| m.name.as_str());
-            text(ui.painter(), c, Align2::CENTER_CENTER, name, 16.0, Weight::SemiBold, fade(TITLE_INK));
-            // the middle tapped lists the menus
-            if self.open
-                && self.choosing.is_none()
-                && ui.interact(title, ui.scope_id().with("quick title"), Sense::click()).clicked()
-            {
-                if self.menus_open {
-                    self.close_menus();
-                } else {
+            let ink = if middle_pressed { 0xFFFFFFFF } else { TITLE_INK };
+            text(ui.painter(), c, Align2::CENTER_CENTER, name, 16.0, Weight::SemiBold, fade(ink));
+            // the middle tapped lists the menus (or closes the list); held, the list opens while
+            // it is held
+            if self.open && self.choosing.is_none() {
+                let response = ui.interact(title, ui.scope_id().with("quick title"), Sense::click());
+                if response.is_pointer_button_down_on() && self.press_held(ctx, MIDDLE) && !self.menus_open {
                     self.menus_open = true;
                     self.marked = Some(self.active);
+                }
+                let held = self.press.is_some_and(|(p, _, held)| p == MIDDLE && held);
+                if response.clicked() && !held {
+                    if self.menus_open {
+                        self.close_menus();
+                    } else {
+                        self.menus_open = true;
+                        self.marked = Some(self.active);
+                    }
+                }
+                if !response.is_pointer_button_down_on() && self.press.is_some_and(|(p, _, _)| p == MIDDLE) {
+                    self.press = None;
                 }
             }
             let slots = self.slots().to_vec();
@@ -261,8 +317,10 @@ impl QuickMenu {
             for (i, (&(dx, dy), &action)) in SLOTS.iter().zip(&slots).enumerate() {
                 let centre = c + vec2(dx, dy) * shown;
                 let button = Rect::from_center_size(centre, vec2(BUTTON.0, BUTTON.1));
-                ui.painter().rect_filled(button, BUTTON.1 / 2.0, fade(BUTTON_FILL));
-                let edge = Stroke::new(1.0, fade(BUTTON_EDGE));
+                // pressed, or aimed at by the touch that opened the menu: blue
+                let lit = self.press.is_some_and(|(p, _, _)| p == i) || (self.ring.is_some() && self.aimed == Some(i));
+                ui.painter().rect_filled(button, BUTTON.1 / 2.0, fade(if lit { pc::ACCENT } else { BUTTON_FILL }));
+                let edge = Stroke::new(1.0, fade(if lit { pc::ACCENT } else { BUTTON_EDGE }));
                 ui.painter().rect_stroke(button, BUTTON.1 / 2.0, edge, egui::StrokeKind::Inside);
                 let brush = brushes.get(i).cloned().flatten();
                 let label = brush.as_ref().map_or_else(|| quick_action_label(action), |b| b.name.clone());
@@ -280,17 +338,11 @@ impl QuickMenu {
                 }
                 let response = ui.interact(button, ui.scope_id().with(("quick button", i)), Sense::click());
                 // held, it lists the actions it can be set to (and is not tapped)
-                if response.is_pointer_button_down_on() && !self.menus_open {
-                    let (_, since, held) = self.press.get_or_insert((i, Instant::now(), false));
-                    if !*held && since.elapsed() >= HOLD {
-                        *held = true;
-                        self.choosing = Some(i);
-                        let adjusts = slots.get(i).copied().is_some_and(procraft_core::quick_action_adjusts);
-                        self.page = if adjusts { Page::Adjustments } else { Page::Actions };
-                        self.scroll_to = true;
-                    } else if !*held {
-                        ctx.request_repaint_after(HOLD.saturating_sub(since.elapsed()));
-                    }
+                if response.is_pointer_button_down_on() && self.press_held(ctx, i) && !self.menus_open {
+                    self.choosing = Some(i);
+                    let adjusts = slots.get(i).copied().is_some_and(procraft_core::quick_action_adjusts);
+                    self.page = if adjusts { Page::Adjustments } else { Page::Actions };
+                    self.scroll_to = true;
                 }
                 let held = self.press.is_some_and(|(p, _, held)| p == i && held);
                 if response.clicked() && !held && self.choosing.is_none() && !self.menus_open {
@@ -335,6 +387,25 @@ impl QuickMenu {
             self.close();
         }
         ran
+    }
+
+    /// Button `i` (or the middle) pressed this frame: true the frame its hold's time runs out (it
+    /// is then held, and no tap). Pressed, it shows so, and the frame is drawn again when the time
+    /// runs out.
+    fn press_held(&mut self, ctx: &egui::Context, i: usize) -> bool {
+        if self.press.is_some_and(|(p, _, _)| p != i) {
+            self.press = None;
+        }
+        let (_, since, held) = self.press.get_or_insert((i, Instant::now(), false));
+        if *held {
+            return false;
+        }
+        if since.elapsed() >= HOLD {
+            *held = true;
+            return true;
+        }
+        ctx.request_repaint_after(HOLD.saturating_sub(since.elapsed()));
+        false
     }
 
     /// The brush button `i` of the ring gives the current tool, if it is set to one still in the
