@@ -97,11 +97,14 @@ private fun Modifier.tap(enabled: Boolean = true, onClick: () -> Unit): Modifier
     clickable(remember { MutableInteractionSource() }, indication = null, enabled = enabled, onClick = onClick)
 }
 
-/** The bar across the top of the canvas: artwork actions on the left, painting tools on the right. */
+/**
+ * The bar across the top of the canvas: artwork actions on the left, painting tools on the right; its
+ * buttons [drop] lower, below a cutout over them (a camera's: see [Cutouts]), its glass up over it.
+ */
 @Composable
-fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
+fun TopBar(vm: CanvasViewModel, modifier: Modifier = Modifier, drop: Dp = 0.dp) {
     // (a press on the bar between its buttons is the bar's: never a dot on the canvas, nor a colour picked)
-    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight).background(Pc.Bar).keepsItsTouches()) {
+    BoxWithConstraints(modifier.fillMaxWidth().height(Pc.BarHeight + drop).background(Pc.Bar).keepsItsTouches().padding(top = drop)) {
         val fit = Pc.barFit(maxWidth)
         Row(
             Modifier.align(Alignment.CenterStart).padding(start = fit.margin),

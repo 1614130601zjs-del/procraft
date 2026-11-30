@@ -37,11 +37,23 @@ object Pc {
     /** How big [part] shows next to the rest of the interface. */
     fun partScale(part: InterfacePart): Float = partScales.getOrElse(part.ordinal) { 1f }
 
-    /** How far down the top bar reaches, as it shows: what hangs from it hangs from there. */
-    val barShown: Dp get() = BarHeight * partScale(InterfacePart.TOP_BAR)
+    /**
+     * How far the top bar's buttons sit below the window's top to clear a cutout over them (a
+     * camera's: see [Cutouts]); its glass reaches up over the cutout. Set by the canvas screen.
+     */
+    var barDrop by mutableStateOf(0.dp)
 
-    /** How wide the side bar is, as it shows: what keeps clear of it keeps clear of that. */
-    val sideBarShown: Dp get() = SideBarWidth * partScale(InterfacePart.SIDE_BAR)
+    /**
+     * How far in from its edge the side bar stands to clear a cutout beside it (see [Cutouts]). Set
+     * by the canvas screen.
+     */
+    var sideBarShift by mutableStateOf(0.dp)
+
+    /** How far down the top bar reaches, as it shows: what hangs from it hangs from there. */
+    val barShown: Dp get() = barDrop + BarHeight * partScale(InterfacePart.TOP_BAR)
+
+    /** How far in from its edge the side bar reaches, as it shows: what keeps clear of it keeps clear of that. */
+    val sideBarShown: Dp get() = sideBarShift + SideBarWidth * partScale(InterfacePart.SIDE_BAR)
 
     /** A plugin has the floating colour window show Classic's picker alone: no title or mode icons. */
     var floatingPickerOnly by mutableStateOf(false)

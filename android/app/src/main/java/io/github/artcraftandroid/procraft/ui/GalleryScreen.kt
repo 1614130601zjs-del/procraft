@@ -222,6 +222,16 @@ fun GalleryScreen(vm: CanvasViewModel) {
             vm.openStack != null,
         )
         val titleHeight = with(headerDensity) { titleSize.height.toDp() }
+        // a cutout over the title or the buttons (a camera's, on an upright phone): the title row and all
+        // under it go down below it, the menus hanging from the row with it
+        val cutouts = rememberCutouts(LocalClearance.current)
+        val headerDrop = galleryHeaderDrop(
+            cutouts,
+            if (vm.openStack != null && !selecting) 60f else 32f,
+            minOf(with(headerDensity) { titleSize.width.toDp().value } * fit.titleScale, fit.titleRoom),
+            fit.capsuleLeft,
+            fit.capsuleWidth,
+        ).dp
         // the middle of More in the title row, for its list to hang from
         val moreCentre = fit.capsuleLeft.dp + fit.buttons.takeWhile { it.action != GalleryAction.MORE }.sumOf { it.width.toDouble() }.toFloat().dp +
             (fit.buttons.firstOrNull { it.action == GalleryAction.MORE }?.width ?: 0f).dp / 2
@@ -242,7 +252,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     onStack = vm::dropOnto,
                     onFiles = vm::importFiles,
                 ),
-            ),
+            ).padding(top = headerDrop),
         ) {
             if (selecting) {
                 val pick = picked()
@@ -587,7 +597,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val newArrow = maxWidth - 49.dp - newLeft
         MenuPresence(newCanvas, androidx.compose.ui.graphics.TransformOrigin(newArrow / NewCanvasWidth, 0f)) { look ->
             NewCanvasPanel(
-                Modifier.offset(x = newLeft, y = 56.5.dp).then(look), arrowX = newArrow, presets = vm.canvasPresets,
+                Modifier.offset(x = newLeft, y = 56.5.dp + headerDrop).then(look), arrowX = newArrow, presets = vm.canvasPresets,
                 // Custom Canvas opens over the list, which is still there when it closes
                 onCustom = { vm.openCustomCanvas() },
                 onEdit = { vm.openCustomCanvas(it) },
@@ -656,7 +666,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                     }
                 }
             }
-            MoreOptions(Modifier.offset(x = place.left, y = 60.dp).then(look), place.arrowX, rows)
+            MoreOptions(Modifier.offset(x = place.left, y = 60.dp + headerDrop).then(look), place.arrowX, rows)
         }
         // Share's formats: beside a swiped artwork's Share, or under Select's
         var shown by remember { mutableStateOf<GalleryShare?>(null) }
@@ -667,7 +677,9 @@ fun GalleryScreen(vm: CanvasViewModel) {
             val from = share.from?.let { r -> androidx.compose.ui.geometry.Rect(r.left / density, r.top / density, r.right / density, r.bottom / density) }
             val place = formatsPlace(from, maxWidth, maxHeight, shareCentre)
             MenuPresence(sharing != null, place.origin) { look ->
-                ImageFormats(Modifier.offset(x = place.left, y = place.top).then(look), place.side, place.arrowAt) { format ->
+                // (under Select's Share, down with the title row; beside a swiped artwork, where it is)
+                val down = if (from == null) headerDrop else 0.dp
+                ImageFormats(Modifier.offset(x = place.left, y = place.top + down).then(look), place.side, place.arrowAt) { format ->
                     sharing = null
                     swiped = null
                     val animated = CanvasViewModel.Animated.entries.firstOrNull { it.title == format }

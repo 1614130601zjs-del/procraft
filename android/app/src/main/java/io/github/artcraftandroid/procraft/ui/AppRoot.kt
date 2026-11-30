@@ -146,6 +146,26 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                     }
                 },
         ) {
+            // the screen's cutouts (a camera's): the canvas runs under them, edge to edge, and the bars
+            // keep their buttons out of them, the top bar's under them and the side bar beside them
+            // (while a plugin keeps the whole interface clear of them, there are none to keep out of)
+            val cutouts = rememberCutouts(keptClear)
+            val clearOfCutouts = cutoutsClear(
+                cutouts,
+                maxWidth.value,
+                maxHeight.value,
+                barScale = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR),
+                sideScale = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.SIDE_BAR),
+                barInPlace = vm.barMoved(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT) == null &&
+                    vm.barMoved(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT) == null,
+                sideInPlace = vm.barMoved(io.github.artcraftandroid.procraft.core.LayoutBar.SIDE_BAR) == null,
+                sideOnLeft = !vm.rightHanded,
+            )
+            // (set before anything here reads how far down the top bar reaches, or how far in the side bar does)
+            if (Pc.barDrop.value != clearOfCutouts.barDrop) Pc.barDrop = clearOfCutouts.barDrop.dp
+            if (Pc.sideBarShift.value != clearOfCutouts.sideShift) Pc.sideBarShift = clearOfCutouts.sideShift.dp
+            // fitting the canvas inside the interface keeps clear of the bars where they now are
+            androidx.compose.runtime.LaunchedEffect(clearOfCutouts) { vm.applyFitInsets() }
             AndroidView(factory = { CanvasSurfaceView(it, vm) }, modifier = Modifier.fillMaxSize())
             // the drawing guide is the canvas's: under every bar and panel
             GuideOverlay(vm)
@@ -161,7 +181,7 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
             // with the interface hidden, a button in the top left brings it back
             if (barsShown < 1f) {
                 Box(
-                    Modifier.offset(x = 20.dp).size(44.dp).graphicsLayer { alpha = 1f - barsShown }
+                    Modifier.offset(x = 20.dp, y = clearOfCutouts.showButtonDrop.dp).size(44.dp).graphicsLayer { alpha = 1f - barsShown }
                         .pointerInput(Unit) { detectTapGestures { if (vm.barsHidden) vm.toggleBars() } },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -188,9 +208,11 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 val leftLength = topBarHalfLength(true, barWidth) * barK
                 val rightLength = topBarHalfLength(false, barWidth) * barK
                 val thick = Pc.BarHeight * barK
+                // (its buttons below a cutout over them, its glass up over the cutout)
+                val drop = Pc.barDrop
                 androidx.compose.runtime.SideEffect {
-                    vm.tellBar(maxWidth.value, maxHeight.value, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT, io.github.artcraftandroid.procraft.core.BarPlace(halfEnd.value, 0f, false), leftLength.value, thick.value)
-                    vm.tellBar(maxWidth.value, maxHeight.value, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT, io.github.artcraftandroid.procraft.core.BarPlace((maxWidth - halfEnd - rightLength).value, 0f, false), rightLength.value, thick.value)
+                    vm.tellBar(maxWidth.value, maxHeight.value, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT, io.github.artcraftandroid.procraft.core.BarPlace(halfEnd.value, drop.value, false), leftLength.value, thick.value)
+                    vm.tellBar(maxWidth.value, maxHeight.value, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT, io.github.artcraftandroid.procraft.core.BarPlace((maxWidth - halfEnd - rightLength).value, drop.value, false), rightLength.value, thick.value)
                 }
                 // (each half on glass of its own while moved, or sliding into its side or out: Collapse to edge)
                 val halfSlides = listOf(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT).map { collapseSlide(vm.barCollapsed(it) != null) }
@@ -199,9 +221,11 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 val rootDensity = androidx.compose.ui.platform.LocalDensity.current.density
                 PartScaled(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR) {
                     if (!halvesMoved) {
-                        val height = with(androidx.compose.ui.platform.LocalDensity.current) { Pc.BarHeight.toPx() }
+                        // (at the bar's size: the drop is the interface's)
+                        val barDrop = drop / barK
+                        val height = with(androidx.compose.ui.platform.LocalDensity.current) { (Pc.BarHeight + barDrop).toPx() }
                         val topGlass = BarGlass(barsShown, androidx.compose.ui.geometry.Offset(0f, -height * (1f - barsShown)))
-                        TopBar(vm, Modifier.align(Alignment.TopCenter).then(rememberFrost(0.dp, topGlass)).then(up).then(fade))
+                        TopBar(vm, Modifier.align(Alignment.TopCenter).then(rememberFrost(0.dp, topGlass)).then(up).then(fade), drop = barDrop)
                     } else {
                         // moved by Edit layout: each half on glass of its own where it was left
                         for ((bar, left) in listOf(io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT to true, io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT to false)) {
@@ -280,8 +304,10 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                         Modifier.align(if (vm.rightHanded) Alignment.TopEnd else Alignment.TopStart).offset {
                             val k = side * density
                             val outward = if (vm.rightHanded) -1f else 1f
-                            // (stretched, what is on it moves out with its far side; its glass reaches back to the edge)
-                            androidx.compose.ui.unit.IntOffset((sideStretch.value * k * outward).roundToInt(), (sideTop.value * k).roundToInt())
+                            // (stretched, what is on it moves out with its far side; its glass reaches back to the edge;
+                            // beside a cutout, it stands in from the edge clear of it)
+                            val shift = Pc.sideBarShift.toPx()
+                            androidx.compose.ui.unit.IntOffset(((sideStretch.value * k + shift) * outward).roundToInt(), (sideTop.value * k).roundToInt())
                         }
                     },
                     enter = Motion.sideBarIn(vm.rightHanded),
@@ -376,11 +402,17 @@ private fun ScreensShown(vm: CanvasViewModel, keptClear: Clearance) {
                 // its button where the top bar shows it, at the bar's size
                 val bar = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.TOP_BAR)
                 val buttonX = if (fromLeft) Pc.actionCentre(button, maxWidth / bar) * bar else maxWidth - Pc.toolCentreFromRight(button, maxWidth / bar) * bar
-                // panels keep clear of the side bar, on whichever side it is
+                // panels keep clear of the side bar, on whichever side it is, and of a cutout by either side
                 val clear = if (vm.showSideBar) Pc.sideBarShown + Pc.PopoverGap else Pc.PopoverGap
+                val cutLeft = cutouts.left.dp + Pc.PopoverGap
+                val cutRight = cutouts.right.dp + Pc.PopoverGap
                 // placed at the size it shows (the panels' size), and laid out at its own
                 val k = Pc.partScale(io.github.artcraftandroid.procraft.core.InterfacePart.PANELS)
-                val place = if (vm.rightHanded) popoverPlace(width * k, buttonX, maxWidth, minRight = clear) else popoverPlace(width * k, buttonX, maxWidth, clear)
+                val place = if (vm.rightHanded) {
+                    popoverPlace(width * k, buttonX, maxWidth, minLeft = cutLeft, minRight = maxOf(clear, cutRight))
+                } else {
+                    popoverPlace(width * k, buttonX, maxWidth, maxOf(clear, cutLeft), cutRight)
+                }
                 // from where Edit layout moved its half of the top bar, if it did: under the button,
                 // over it, or beside it (the core works out where)
                 val half = if (fromLeft) io.github.artcraftandroid.procraft.core.LayoutBar.TOP_LEFT else io.github.artcraftandroid.procraft.core.LayoutBar.TOP_RIGHT
