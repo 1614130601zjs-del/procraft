@@ -95,7 +95,8 @@ impl Companion {
                         Weight::Regular,
                         argb(INK),
                     );
-                    if ui.interact(cell, ui.scope_id().with(("companion", k)), Sense::click()).clicked() {
+                    // (a tablet pen's sliding tap too)
+                    if crate::chrome::tapped_inside(ui, cell, ui.scope_id().with(("companion", k))) {
                         match (k, mode) {
                             (_, Some(m)) => self.mode = if self.mode == m { Mode::None } else { m },
                             (0, None) => asked = Some(Asked::Undo),

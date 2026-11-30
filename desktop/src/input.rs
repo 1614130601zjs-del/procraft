@@ -204,7 +204,7 @@ pub struct Input {
     panning: bool,
     /// The mouse dragged with a key held, zooming or turning the canvas (the core's key drag).
     key_drag: Option<KeyDrag>,
-    /// The pen moving the view (pressed with space or R held), as the mouse does.
+    /// The pen (or a finger) moving the view, pressed with space or R held, as the mouse does.
     pen_panning: Option<u64>,
     /// A tablet's pen pressed the mouse pointer (X11, a Mac): its pressure as last read, for the
     /// stroke's moves while it goes unread a moment (another pointer heard from in between).
@@ -364,6 +364,22 @@ impl Input {
             Some(KeyDrag::Zoom)
         } else {
             None
+        }
+    }
+
+    /// Space went down (`held`), or up. Held, a press on the canvas moves the view (with Ctrl or
+    /// ⌘, zooms it); let go having done neither, it was tapped. A move it began goes on until the
+    /// press lifts, whatever the key does meanwhile (a tablet's driver may send a key it holds as
+    /// one press after another), and the key coming back up and down then is no tap; a zoom ends
+    /// with it.
+    fn space_key(&mut self, session: &CanvasSession, held: bool) {
+        if held && !self.space {
+            self.space_used = self.command_key || self.control || self.panning;
+        }
+        self.space_tapped |= self.space && !held && !self.space_used;
+        self.space = held;
+        if !self.space && self.key_drag == Some(KeyDrag::Zoom) {
+            self.end_key_drag(session);
         }
     }
 
@@ -596,20 +612,7 @@ impl Input {
                 false
             }
             WindowEvent::KeyboardInput { event, .. } if event.logical_key == Key::Named(NamedKey::Space) => {
-                let held = event.state == ElementState::Pressed && !consumed;
-                if held && !self.space {
-                    self.space_used = self.command_key || self.control;
-                }
-                self.space_tapped |= self.space && !held && !self.space_used;
-                self.space = held;
-                if !self.space && self.panning && !self.down.contains(&MOUSE) {
-                    self.panning = false;
-                    self.pen_panning = None;
-                }
-                // a zoom ends with it too
-                if !self.space && self.key_drag == Some(KeyDrag::Zoom) {
-                    self.end_key_drag(session);
-                }
+                self.space_key(session, event.state == ElementState::Pressed && !consumed);
                 true
             }
             WindowEvent::KeyboardInput { event, is_synthetic, .. } if is_r(event) => {
@@ -643,10 +646,9 @@ impl Input {
                 self.alt = false;
                 self.shift = false;
                 self.end_key_drag(session);
-                // (the pen's lift, like a key's, may never come)
-                if self.pen_panning.take().is_some() {
-                    self.panning = false;
-                }
+                // (the lift of a press moving the view, like a key's, may never come)
+                self.pen_panning = None;
+                self.panning = false;
                 self.ignored.clear();
                 false
             }
@@ -806,37 +808,39 @@ impl Input {
         };
         let pressure = pen.unwrap_or(1.0);
         // with keys held the pen moves the view, as the mouse does: Space moves it, Space and Ctrl
-        // (⌘) zoom it, R turns it, and nothing is painted
-        if pen.is_some() {
-            match phase {
-                TouchPhase::Started
-                    if (self.space || self.r_key.is_some()) && self.down.is_empty() && !self.panning && !over(p) =>
-                {
-                    if !self.begin_key_drag(session, p) {
-                        self.panning = true;
-                        self.space_used = true;
-                    }
-                    self.pen_panning = Some(touch.id);
-                    self.cursor = Some(p);
-                    return false;
+        // (⌘) zoom it, R turns it, and nothing is painted. So does a finger, and a pen the system
+        // gives without saying it is one or with no pressure as it lands (it would be taken for a
+        // finger, and paint or do nothing)
+        match phase {
+            TouchPhase::Started
+                if (self.space || self.r_key.is_some()) && self.down.is_empty() && !self.panning && !over(p) =>
+            {
+                if !self.begin_key_drag(session, p) {
+                    self.panning = true;
+                    self.space_used = true;
                 }
-                _ if self.pen_panning != Some(touch.id) => {}
-                TouchPhase::Moved if self.key_drag.is_some() => {
-                    self.cursor = Some(p);
-                    session.key_drag_move(p.0, p.1, self.shift);
-                    return true;
-                }
-                TouchPhase::Moved => return self.pan_to(session, p),
-                TouchPhase::Ended | TouchPhase::Cancelled => {
-                    self.end_key_drag(session);
-                    self.panning = false;
-                    self.pen_panning = None;
-                    return false;
-                }
-                TouchPhase::Started => self.pen_panning = None,
+                self.pen_panning = Some(touch.id);
+                self.cursor = Some(p);
+                return false;
             }
-            // the pointer goes with it: a pen down moves no mouse (the wheel zooms about where it
-            // is, and what shows once it lifts starts from there)
+            _ if self.pen_panning != Some(touch.id) => {}
+            TouchPhase::Moved if self.key_drag.is_some() => {
+                self.cursor = Some(p);
+                session.key_drag_move(p.0, p.1, self.shift);
+                return true;
+            }
+            TouchPhase::Moved => return self.pan_to(session, p),
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.end_key_drag(session);
+                self.panning = false;
+                self.pen_panning = None;
+                return false;
+            }
+            TouchPhase::Started => self.pen_panning = None,
+        }
+        // the pointer goes with a pen: a pen down moves no mouse (the wheel zooms about where it
+        // is, and what shows once it lifts starts from there)
+        if pen.is_some() {
             self.cursor = Some(p);
         }
         let now = self.now_ms();
@@ -1303,6 +1307,94 @@ mod tests {
         assert_eq!(before, after);
         assert!((moved.0 - x - 30.0).abs() < 1e-3 && (moved.1 - y - 40.0).abs() < 1e-3, "{moved:?}");
         assert!(!painted(&input) && input.idle());
+    }
+
+    /// Space held as a tablet's driver may hold it, sent again and again (down, up, down...)
+    /// while its key is held: the view the pen moves goes on moving with it to the end, and no
+    /// QuickMenu opens.
+    #[test]
+    fn space_a_driver_sends_again_and_again_keeps_the_pen_moving_the_view_and_is_no_tap() {
+        let (session, mut input) = (shown(), Input::default());
+        input.space_key(&session, true);
+        let (_, _, (x, y)) = view(&session);
+        send(&mut input, &session, &pen(7006, TouchPhase::Started, 100.0, 100.0));
+        for k in 1..=10 {
+            // the key let go and down again between moves
+            input.space_key(&session, false);
+            send(&mut input, &session, &pen(7006, TouchPhase::Moved, 100.0 + 5.0 * f64::from(k), 100.0));
+            input.space_key(&session, true);
+        }
+        input.space_key(&session, false);
+        send(&mut input, &session, &pen(7006, TouchPhase::Moved, 160.0, 120.0));
+        send(&mut input, &session, &pen(7006, TouchPhase::Ended, 160.0, 120.0));
+        let (_, _, moved) = view(&session);
+        assert!((moved.0 - x - 60.0).abs() < 1e-3 && (moved.1 - y - 20.0).abs() < 1e-3, "{moved:?}");
+        assert!(!painted(&input) && input.idle() && !input.space_tapped);
+        // Space tapped alone still is a tap (the QuickMenu)
+        input.space_key(&session, true);
+        input.space_key(&session, false);
+        assert!(input.space_tapped);
+    }
+
+    /// With Space held a touch moves the view whatever the system says of it: a finger, or a pen
+    /// it didn't say is one and that lands with no pressure (taken for a finger, it painted).
+    #[test]
+    fn a_finger_or_a_pen_taken_for_one_moves_the_view_with_space_held() {
+        for id in [9011, 9012] {
+            let (session, mut input) = (shown(), Input::default());
+            session.set_touch_settings(procraft_core::TouchSettings::default());
+            let touch = |phase, x: f64, y: f64| {
+                if id == 9011 {
+                    finger(id, phase, x, y)
+                } else {
+                    WindowEvent::Touch(Touch {
+                        device_id: DeviceId::dummy(),
+                        phase,
+                        location: PhysicalPosition::new(x, y),
+                        force: None,
+                        id,
+                    })
+                }
+            };
+            input.space_key(&session, true);
+            let (_, _, (x, y)) = view(&session);
+            send(&mut input, &session, &touch(TouchPhase::Started, 300.0, 300.0));
+            send(&mut input, &session, &touch(TouchPhase::Moved, 330.0, 340.0));
+            send(&mut input, &session, &touch(TouchPhase::Ended, 330.0, 340.0));
+            let (_, _, moved) = view(&session);
+            assert!((moved.0 - x - 30.0).abs() < 1e-3 && (moved.1 - y - 40.0).abs() < 1e-3, "{id}: {moved:?}");
+            assert!(!painted(&input) && input.idle(), "{id}: {:?}", input.commands);
+        }
+    }
+
+    /// A tablet's pen moving the mouse (Windows Ink off) pressed with Space held moves the view to
+    /// its lift, Space let go on the way or not; and the window losing the keys mid-move ends it.
+    #[test]
+    fn the_mouse_pressed_with_space_held_moves_the_view_to_its_lift() {
+        let (session, mut input) = (shown(), Input { read_mouse_pen: tablet_pen, ..Input::default() });
+        TABLET_PEN.with(|p| p.set(Some(crate::pen::MousePen { pressure: 0.5, eraser: false })));
+        let device_id = DeviceId::dummy();
+        let moved = |x: f64, y: f64| WindowEvent::CursorMoved { device_id, position: PhysicalPosition::new(x, y) };
+        let press = |state| WindowEvent::MouseInput { device_id, state, button: MouseButton::Left };
+        let (_, _, (x, y)) = view(&session);
+        send(&mut input, &session, &moved(100.0, 100.0));
+        input.space_key(&session, true);
+        send(&mut input, &session, &press(ElementState::Pressed));
+        send(&mut input, &session, &moved(120.0, 100.0));
+        input.space_key(&session, false);
+        send(&mut input, &session, &moved(150.0, 130.0));
+        send(&mut input, &session, &press(ElementState::Released));
+        send(&mut input, &session, &moved(170.0, 130.0));
+        let (_, _, after) = view(&session);
+        assert!((after.0 - x - 50.0).abs() < 1e-3 && (after.1 - y - 30.0).abs() < 1e-3, "{after:?}");
+        assert!(!painted(&input) && !input.space_tapped);
+        // pressed again with Space, the window losing the keys: the next moves hover
+        input.space_key(&session, true);
+        send(&mut input, &session, &press(ElementState::Pressed));
+        send(&mut input, &session, &WindowEvent::Focused(false));
+        send(&mut input, &session, &moved(200.0, 130.0));
+        assert_eq!(view(&session).2, after);
+        TABLET_PEN.with(|p| p.set(None));
     }
 
     #[test]

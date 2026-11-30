@@ -4416,6 +4416,31 @@ mod tests {
             self.frame();
         }
 
+        /// The pen landing at `at` and sliding `by` over `frames` frames before it lifts.
+        fn pen_slide(&mut self, at: Pos2, by: egui::Vec2, frames: u32) {
+            self.hover(at);
+            self.pen(TouchPhase::Started, at);
+            self.frame();
+            for k in 1..=frames {
+                self.pen(TouchPhase::Moved, at + by * (k as f32 / frames as f32));
+                self.frame();
+            }
+            self.pen(TouchPhase::Ended, at + by);
+            self.frame();
+            self.frame();
+        }
+
+        /// The mouse pressed at `at` and moved `by` over `frames` frames before it is let go.
+        fn mouse_slide(&mut self, at: Pos2, by: egui::Vec2, frames: u32) {
+            self.hover(at);
+            self.mouse_button(at, true);
+            for k in 1..=frames {
+                self.hover(at + by * (k as f32 / frames as f32));
+            }
+            self.mouse_button(at + by, false);
+            self.frame();
+        }
+
         /// The mouse clicking at `at`.
         fn click(&mut self, at: Pos2) {
             self.hover(at);
@@ -4616,6 +4641,32 @@ mod tests {
             w.ctrl_key(Key::Z, true);
             assert_eq!(w.steps(), (true, false), "{size:?}");
         }
+    }
+
+    /// A tablet's pen taps the side bar's undo and redo sliding some points as it lands (a small
+    /// tablet's millimetre is several of the screen's points), or slowly: each is still a tap, as
+    /// on a touch screen's buttons (a click stopped at 6 points and 0.8 s, so they were lost), by
+    /// the system's pen and by the pen moving the mouse alike. Let go off the button, it is none.
+    #[test]
+    fn the_side_bar_s_undo_and_redo_take_a_pen_s_tap_that_slides_or_is_slow() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        w.stroke();
+        let (undo, redo) = w.undo_redo(1.0, 1.0);
+        // the system's pen (Windows Ink), sliding 12 points
+        w.pen_slide(undo, vec2(0.0, 12.0), 1);
+        assert_eq!(w.steps(), (false, true));
+        w.pen_slide(redo, vec2(3.0, -12.0), 3);
+        assert_eq!(w.steps(), (true, false));
+        // held a second and a half
+        w.pen_slide(undo, vec2(1.0, 1.0), 90);
+        assert_eq!(w.steps(), (false, true));
+        // the pen moving the mouse (Windows Ink off), sliding 11 points
+        w.mouse_slide(redo, vec2(-4.0, 11.0), 3);
+        assert_eq!(w.steps(), (true, false));
+        // slid off the button: no tap
+        w.pen_slide(undo, vec2(0.0, 40.0), 4);
+        w.mouse_slide(undo, vec2(0.0, -40.0), 4);
+        assert_eq!(w.steps(), (true, false));
     }
 
     /// The brush's outline follows the mouse hovering over the canvas; the middle button held to

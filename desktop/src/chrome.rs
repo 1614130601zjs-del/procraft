@@ -665,7 +665,7 @@ impl SideBar {
                 [(&icons::UNDO, info.can_undo, 430.5, true), (&icons::REDO, info.can_redo, 472.5, false)]
             {
                 let rect = at(5.0, y - shorter * 2.0, 40.0, 41.0);
-                let tapped = ui.interact(rect, ui.scope_id().with(("side", undo)), Sense::click()).clicked();
+                let tapped = tapped_inside(ui, rect, ui.scope_id().with(("side", undo)));
                 if tapped && enabled {
                     if undo {
                         taps.undo = true;
@@ -1028,6 +1028,30 @@ pub fn stamp_key(stamp: &[u8], side: usize) -> u64 {
     side.hash(&mut h);
     stamp.hash(&mut h);
     h.finish()
+}
+
+/// A button at `rect` pressed and let go over it: a tap, however far the press slid on it and
+/// however long it was held, as a touch screen's buttons take one. A tablet's pen slides a few
+/// points as it taps (a small tablet makes each of its millimetres several of the screen's points),
+/// past what a click allows (6 points, and 0.8 s; held that long by touch, a click is a press and
+/// hold), so its taps on the side bar's undo and redo were lost.
+pub(crate) fn tapped_inside(ui: &Ui, rect: Rect, id: Id) -> bool {
+    let response = ui.interact(rect, id, Sense::click());
+    let (pressed, released, at) =
+        ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.interact_pos()));
+    let key = id.with("pressed on");
+    let mut down = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    if pressed {
+        down = response.is_pointer_button_down_on() || response.clicked();
+    }
+    let mut tapped = false;
+    if released {
+        let to_local = ui.ctx().layer_transform_from_global(ui.layer_id()).unwrap_or_default();
+        tapped = down && at.is_some_and(|at| rect.contains(to_local * at));
+        down = false;
+    }
+    ui.data_mut(|d| d.insert_temp(key, down));
+    tapped || response.clicked()
 }
 
 /// The side bar's body laid out at `bar` (its own points, placed out from its edge by `stretch`
