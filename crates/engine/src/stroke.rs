@@ -1345,12 +1345,19 @@ impl StrokeBuilder {
     /// streamline, stabilisation or motion filtering moves it, and each use of the pressure takes
     /// it as it comes.
     /// The brush scaled `scale` times on this canvas (as its diameter already is), for what
-    /// leaning adds to it.
+    /// leaning adds to it, and its least and most sizes. Scaled up (brush sizes relative to the
+    /// screen, the canvas zoomed out), no stamp grows past the most size its spacing allows
+    /// ([`Brush::most_size`]), as a stroke is held to it at any size.
     pub fn scaled(mut self, scale: f32) -> StrokeBuilder {
         if scale.is_finite() && scale > 0.0 {
             self.scale = scale;
         }
         self
+    }
+
+    /// How much the brush is scaled on this canvas (see [`StrokeBuilder::scaled`]).
+    pub fn scale(&self) -> f32 {
+        self.scale
     }
 
     /// The stroke is drawn on the brush studio's pad: the pen's lean never moves its stamps
@@ -1404,11 +1411,12 @@ impl StrokeBuilder {
     }
 
     /// The stroke drawn as `like` was: through the same input settings (the app's pressure curve,
-    /// its pressure smoothing, speed and tilt), on the canvas turned and seen as it was, and on the
-    /// pad if it was there. Its path's own smoothing it keeps: a stroke laid again along a shape
-    /// follows the shape.
+    /// its pressure smoothing, speed and tilt), on the canvas turned, seen and its brush scaled as
+    /// it was, and on the pad if it was there. Its path's own smoothing it keeps: a stroke laid
+    /// again along a shape follows the shape.
     pub fn drawn_like(mut self, like: &StrokeBuilder) -> StrokeBuilder {
         self.input = like.input.clone();
+        self.scale = like.scale;
         self.screen_turn = like.screen_turn;
         self.made_turns = like.made_turns;
         self.points_per_pixel = like.points_per_pixel;
@@ -3119,7 +3127,13 @@ impl StrokeBuilder {
         let least = (self.brush.min_size.min(self.brush.biggest()) * self.scale).min(self.diameter);
         // pressed past full, it grows towards the brush's most size and no further
         let most = (self.brush.biggest() * self.scale).max(self.diameter);
-        (least + (self.diameter - least) * by.max(0.0)).min(most)
+        (least + (self.diameter - least) * by.max(0.0)).min(most).min(self.scaled_most())
+    }
+
+    /// The most a stamp may be across with the brush scaled up on this canvas: the most size its
+    /// spacing allows, however far it is scaled (scaled down or not at all, never reached).
+    fn scaled_most(&self) -> f32 {
+        if self.scale > 1.0 { self.brush.most_size() * self.brush.size_unit() } else { f32::INFINITY }
     }
 
     /// What faster input leaves of the size at a point (an amount below 0: slower input).
@@ -3134,7 +3148,7 @@ impl StrokeBuilder {
         // leaning adds to it past the brush's own most size, up to the most any size of the brush
         // may be (the size controls' end, which its spacing sets): a pencil of a few pixels goes
         // broad as it lies down
-        let most = (self.brush.most_size() * self.brush.size_unit() * self.scale).max(drawn);
+        let most = (self.brush.most_size() * self.brush.size_unit() * self.scale.min(1.0)).max(drawn);
         (drawn + self.tilt_growth(p)).min(most)
     }
 
@@ -4666,6 +4680,38 @@ mod tests {
         let all = stroke.finish();
         assert!((all[0].radius - 3.0).abs() < 1e-3, "{}", all[0].radius);
         assert!((all.last().unwrap().radius - 13.0).abs() < 1e-3);
+    }
+
+    /// Scaled up on the canvas (brush sizes relative to the screen, the canvas zoomed out), a stamp
+    /// grows no bigger than the most size the brush's spacing allows, however far it is scaled;
+    /// under that, and scaled down or not at all, it is as big as asked, pressed or not. A brush
+    /// whose stamps lie close is held to less.
+    #[test]
+    fn a_brush_scaled_up_on_the_canvas_grows_no_bigger_than_its_spacing_allows() {
+        let across = |brush: &Brush, diameter: f32, scale: f32, pressure: f32| {
+            let mut stroke = StrokeBuilder::new(brush.clone(), diameter, Pointer::Stylus).scaled(scale);
+            stroke.add(&[Sample::at(Vec2::ZERO, pressure, 0.0)])[0].radius * 2.0
+        };
+        let brush = plain();
+        let most = brush.most_size() * brush.size_unit();
+        eprintln!("most {most} px");
+        // forty times a brush 400 across: held to the most
+        assert!((across(&brush, 400.0 * 40.0, 40.0, 1.0) - most).abs() < 1e-2);
+        // pressed lightly, past the most still: held there too
+        let pressed = Brush { pressure_size: 1.0, ..brush.clone() };
+        assert!((across(&pressed, 400.0 * 40.0, 40.0, 0.5) - most).abs() < 1e-2);
+        // pressed lighter, under it: the size the pressure leaves
+        let light = across(&pressed, 400.0 * 40.0, 40.0, 0.1);
+        assert!((light - 1600.0).abs() < 1e-1, "{light}");
+        // scaled up, but under the most; scaled down; not at all: as asked
+        assert!((across(&brush, most / 2.0, 2.0, 1.0) - most / 2.0).abs() < 1e-2);
+        assert!((across(&brush, 30.0, 0.25, 1.0) - 30.0).abs() < 1e-4);
+        assert!((across(&brush, most * 1.5, 1.0, 1.0) - most * 1.5).abs() < 1e-2);
+        // stamps as close as they go: one size unit at most
+        let close = Brush { spacing: 0.0, ..brush };
+        let least_most = close.most_size() * close.size_unit();
+        assert!(least_most < most / 10.0);
+        assert!((across(&close, 300.0 * 4.0, 4.0, 1.0) - least_most).abs() < 1e-2);
     }
 
     #[test]

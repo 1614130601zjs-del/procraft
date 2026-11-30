@@ -11294,17 +11294,105 @@ fn layers_at_a_point_are_listed_top_first() {
     assert_eq!(s.layers_at(10.0, 10.0), vec![bottom]);
 }
 
+/// #435, Brush scaling (dynamic brush scaling): relative to the canvas, the default, a brush is as
+/// many canvas pixels across at any zoom. Relative to the screen its size is in points on the
+/// screen: at each zoom the canvas pixels a point covers times that (so exactly the canvas's size
+/// where a canvas pixel is a point, twice the actual size's zoom on a screen of two pixels a point),
+/// one size on the screen at any zoom, as the size slider's preview shows it (its size on the
+/// canvas times the zoom). The slider's percentage is the same either way.
 #[test]
-fn brushes_can_keep_their_size_on_the_screen() {
-    let Some(s) = session(100, 100) else { return };
-    let on_canvas = s.info().brush_diameter;
-    // zoomed in twice: relative to the canvas the brush stays; relative to the screen it halves
-    s.view_gesture(50.0, 50.0, 0.0, 0.0, 2.0, 0.0);
-    assert!((s.info().brush_diameter - on_canvas).abs() < 1e-3);
-    s.set_brush_scaling(true);
-    assert!((s.info().brush_diameter - on_canvas / 2.0).abs() < 1e-2, "{} vs {}", s.info().brush_diameter, on_canvas);
+fn brush_scaling_keeps_a_brush_s_size_on_the_canvas_or_in_points_on_the_screen() {
+    let Some(s) = session(400, 400) else { return };
+    let per_point = s.shared.lock().display_scale;
+    s.set_brush_size(0.3);
+    let (canvas_size, size) = (s.info().brush_diameter, s.info().size);
+    assert!(canvas_size > 1.0);
+    let mut zooms = Vec::new();
+    for zoom in [0.25f32, 0.5, 1.0, 2.0, 4.0, 8.0] {
+        s.view_gesture(200.0, 200.0, 0.0, 0.0, zoom / s.info().zoom, 0.0);
+        let z = s.info().zoom;
+        zooms.push(z);
+        s.set_brush_scaling(false);
+        let on_canvas = s.info().brush_diameter;
+        s.set_brush_scaling(true);
+        let on_screen = s.info().brush_diameter;
+        let want = canvas_size * per_point / z;
+        eprintln!(
+            "zoom {z:.3}: {on_canvas:.3} canvas pixels relative to the canvas, {on_screen:.3} relative to the screen              ({:.3} points on the screen)",
+            on_screen * z / per_point
+        );
+        assert!((on_canvas - canvas_size).abs() < 1e-3, "{on_canvas} {canvas_size}");
+        assert!((on_screen - want).abs() < 1e-3 * want, "{on_screen} {want}");
+        // the preview: the canvas-relative size's points, whatever the zoom
+        assert!((on_screen * z - canvas_size * per_point).abs() < 1e-3 * canvas_size * per_point);
+        assert_eq!(s.info().size, size);
+    }
+    // (it went through zooms in and out, and one where a canvas pixel is a point)
+    assert!(zooms.windows(2).all(|w| w[1] > w[0] * 1.5), "{zooms:?}");
+    assert!(zooms.iter().any(|z| (z / per_point - 1.0).abs() < 1e-3), "{zooms:?}");
     s.set_brush_scaling(false);
-    assert!((s.info().brush_diameter - on_canvas).abs() < 1e-3);
+    assert!((s.info().brush_diameter - canvas_size).abs() < 1e-3);
+}
+
+/// #435: a stroke laid with brush sizes relative to the screen is as wide as told on the canvas:
+/// where a canvas pixel is a point as wide as relative to the canvas, half as wide at twice that
+/// zoom, twice at half (the ink across a pen line of the Dip Pen, its hard tip's growth of the line
+/// aside); relative to the canvas, as wide at every zoom.
+#[test]
+fn a_stroke_relative_to_the_screen_is_as_wide_on_the_canvas_as_the_zoom_makes_it() {
+    // the ink across a pen line in canvas pixels of full paint, zoomed `zoom` times from 1 window
+    // pixel a canvas pixel, relative to the screen or not
+    let ink = |on_screen: bool, zoom: f32| {
+        let s = session(400, 400)?;
+        let dip = s.shared.lock().library.iter().enumerate().find_map(|(set, brushes)| {
+            brushes.brushes.iter().position(|b| b.name == "Dip Pen").map(|i| (set as u32, i as u32))
+        });
+        let (set, index) = dip.unwrap();
+        assert!(s.select_brush(set, index));
+        s.set_brush_size(0.45);
+        s.set_brush_scaling(on_screen);
+        s.view_gesture(200.0, 200.0, 0.0, 0.0, zoom / s.info().zoom, 0.0);
+        let z = s.info().zoom;
+        assert!((z - zoom).abs() < 1e-3, "{z} {zoom}");
+        let at = |i: usize| {
+            let x = 200.0 + (155.0 + i as f32 * 0.9 - 200.0) * zoom;
+            PenSample { pressure: 1.0, ..sample(x, 200.0, i as f64 * 8.0) }
+        };
+        s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        for i in 1..100 {
+            s.stroke_add(vec![at(i)]);
+        }
+        s.stroke_end(vec![at(100)]);
+        let _ = pixel(&s, 0, 0);
+        let px = {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            st.canvas.as_mut().unwrap().read_composite(st.gpu.as_ref().unwrap()).unwrap()
+        };
+        let column =
+            |x: u32| (150..250u32).map(|y| 1.0 - f32::from(px[((y * 400 + x) * 4) as usize]) / 255.0).sum::<f32>();
+        Some(((195..205).map(column).sum::<f32>() / 10.0, s.info().brush_diameter))
+    };
+    let Some((canvas, size)) = ink(false, 2.0) else { return };
+    for zoom in [1.0, 4.0] {
+        let (ink, _) = ink(false, zoom).unwrap();
+        assert!((ink - canvas).abs() < 0.05, "relative to the canvas at {zoom}: {ink} {canvas}");
+    }
+    let [(half, half_size), (same, same_size), (twice, twice_size)] =
+        [4.0, 2.0, 1.0].map(|zoom| ink(true, zoom).unwrap());
+    eprintln!(
+        "relative to the canvas {canvas:.2} ({size:.2} across); to the screen: zoom 4 {half:.2} ({half_size:.2}),          2 {same:.2} ({same_size:.2}), 1 {twice:.2} ({twice_size:.2})"
+    );
+    assert!((same_size - size).abs() < 1e-3 && (half_size - size / 2.0).abs() < 1e-3);
+    assert!((twice_size - size * 2.0).abs() < 1e-3);
+    assert!((same - canvas).abs() < 0.05, "{same} {canvas}");
+    // the ink past the size across at each zoom: the hard tip's growth of its line, the same
+    // whatever its size (about a pixel and a half), so the line is as much narrower or wider as
+    // its size is
+    let grown = canvas - size;
+    for (ink, across) in [(half, half_size), (twice, twice_size)] {
+        assert!((ink - across - grown).abs() < 0.3, "{ink} {across} {grown}");
+    }
 }
 
 #[test]

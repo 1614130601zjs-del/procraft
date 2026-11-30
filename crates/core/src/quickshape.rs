@@ -619,7 +619,8 @@ impl State {
         }
         let (Some(edit), Some(old)) = (self.shape.as_ref(), self.stroke.as_ref()) else { return None };
         let (moves, shape) = (edit.moves, edit.shape.clone());
-        let scale = self.brush_scale();
+        // (the brush scaled as the stroke was, the canvas zoomed since or not)
+        let scale = old.scale();
         // the outline is the path: nothing smooths it, or round its corners
         let builder = StrokeBuilder::with_seed(old.brush().clone(), old.diameter(), old.pointer(), SHAPE_SEED)
             .scaled(scale)
@@ -678,7 +679,8 @@ impl State {
     /// [`State::moved_shape_stamps`], the move grown or shrunk by up to `most`.
     fn moved_shape_stamps_by(&self, most: f32) -> Option<(Vec<Stamp>, Option<Vec<Stamp>>)> {
         let edit = self.shape.as_ref()?;
-        let plots = edit.plots.as_ref().filter(|plots| plots.scale == self.brush_scale())?;
+        let plots =
+            edit.plots.as_ref().filter(|plots| plots.scale == self.stroke.as_ref().map_or(1.0, |s| s.scale()))?;
         let moved = PlotMove::between_by(&plots.shape, &edit.shape, most)?;
         let first = moved.place(&plots.primary, self.stroke.as_ref()?);
         let second = match &plots.secondary {
@@ -1229,7 +1231,8 @@ impl CanvasSession {
             Some(second) => canvas.begin_dual_stroke(last.layer, last.style, second.stroke),
             None => canvas.begin_stroke(last.layer, last.style),
         }
-        let scale = st.brush_scale();
+        // (the brush scaled as the stroke was)
+        let scale = last.line.scale();
         let stroke = last.laid_again(last.samples.clone());
         let along = StrokeAlong::of(&last.samples, last.pace);
         let builder = StrokeBuilder::with_seed(last.brush, last.diameter, last.pointer.into(), SHAPE_SEED)

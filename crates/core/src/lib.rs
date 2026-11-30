@@ -1258,15 +1258,19 @@ impl State {
         }
     }
 
-    /// What brush sizes are multiplied by: 1 relative to the canvas; relative to the screen, the
-    /// canvas fitted to the window over the zoom now, so a brush looks the same size at any zoom.
+    /// What brush sizes are multiplied by: 1 relative to the canvas (the default); relative to the
+    /// screen, the canvas pixels a point of the screen covers at the zoom now, so that the size
+    /// slider's sizes are points on the screen, the same at any zoom (and the canvas's own where a
+    /// canvas pixel is a point: twice the actual size's zoom on a screen of two pixels a point).
+    /// Never on the brush studio's pad, which is the canvas's own size. (The brush engine holds
+    /// the size it scales to what the brush's spacing allows: see `StrokeBuilder::scaled`.)
     fn brush_scale(&self) -> f32 {
-        if !self.brush_on_screen {
+        if !self.brush_on_screen || self.pad_strokes.is_some() {
             return 1.0;
         }
-        let fit = View::fit((self.doc.width(), self.doc.height()), self.window_size).zoom();
-        let zoom = self.view.map_or(fit, |v| v.zoom());
-        if zoom > 0.0 && fit.is_finite() { (fit / zoom).clamp(0.01, 100.0) } else { 1.0 }
+        let Some(zoom) = self.view.map(|v| v.zoom()) else { return 1.0 };
+        let per_point = self.display_scale / zoom;
+        if per_point.is_finite() && per_point > 0.0 { per_point.clamp(1e-3, 1e3) } else { 1.0 }
     }
 
     fn brush(&self, tool: ToolKind) -> &Brush {
