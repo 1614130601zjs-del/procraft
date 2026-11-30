@@ -811,3 +811,64 @@ fn a_transform_begun_as_the_frames_still_lay_a_stroke_waits_for_them() {
     assert!(app.longest.0 < crate::FRAMES_LAY_MOST, "waited past the frames' bound: {:?}", app.longest.0);
     assert_eq!(gpu.errors(), 0, "GPU errors");
 }
+
+/// Thellme_14 (discord: a lasso's Color Fill sometimes couldn't be undone): the selection tool's
+/// Color Fill made as the frames still lay a heavy brush's stroke a share at a time, then undone,
+/// leaves the canvas, once all is laid, as the stroke alone left it (pixel for pixel, but for a
+/// level in a few places), and the selection back; ten times over, each fill elsewhere.
+#[test]
+fn a_color_fill_made_as_the_frames_still_lay_a_heavy_stroke_is_undone_whole() {
+    use crate::selection::{SelectionDisplay, SelectionJoin};
+    // the picture once all is laid, after a heavy stroke and (`fills`) Color Fills made and undone
+    // as the frames still lay it; and whether the frames were laying as the first came
+    let run = |fills: usize| -> Option<(Vec<u8>, bool)> {
+        let s = tablet()?;
+        if !use_brush(&s, "Quicksilver", 1.0) {
+            return None;
+        }
+        slow_gpu(&s, 1.0);
+        if let Some(canvas) = s.shared.lock().canvas.as_mut() {
+            canvas.set_stamps_at_once(1);
+        }
+        let running = run_loop(&s, READY);
+        let mut touches = AppThread::default();
+        let mut frame = |_: &CanvasSession| std::thread::sleep(Duration::from_millis(4));
+        drag(&s, &mut touches, &mut frame, "pen", (1, PointerKind::Stylus), (150.0, 300.0, 700.0, 400.0), (1000.0, 40));
+        touches.tick(&s, "touch_tick (kept input)", 2000.0);
+        let laying = s.shared.lock().paced_work_waiting();
+        s.set_color(0.0, 0.2, 1.0);
+        for k in 0..fills {
+            // a lasso over the stroke, shown filled while the tool is open, filled as it closes
+            let (x, y) = (200.0 + 50.0 * k as f32, 250.0 + 20.0 * k as f32);
+            s.set_selection_display(SelectionDisplay::ColourFill);
+            s.select_polygon(
+                vec![x, y, x + 300.0, y + 40.0, x + 260.0, y + 300.0, x - 20.0, y + 220.0],
+                SelectionJoin::Add,
+            );
+            assert!(s.close_selection_tool(true), "fill {k}: made");
+            s.set_selection_display(SelectionDisplay::Stripes);
+            assert!(!s.has_selection(), "fill {k}: the selection ended with it");
+            s.undo();
+            assert!(s.has_selection(), "fill {k}: undone, the selection back");
+            // (let go of as the next lasso is drawn anew)
+            s.select_none();
+        }
+        let picture = laid_picture(&s);
+        drop(running);
+        let gpu = s.shared.lock().gpu.clone()?;
+        gpu.flush();
+        assert_eq!(gpu.errors(), 0, "GPU errors");
+        Some((picture, laying))
+    };
+    let differ = |a: &[u8], b: &[u8]| {
+        a.iter().zip(b).fold((0u8, 0usize), |(most, n), (x, y)| (most.max(x.abs_diff(*y)), n + usize::from(x != y)))
+    };
+    let (Some((filled, laying)), Some((alone, _))) = (run(10), run(0)) else { return };
+    let apart = differ(&filled, &alone);
+    println!(
+        "ten Color Fills made and undone as the frames still lay the stroke ({laying}): {apart:?} apart from the stroke alone"
+    );
+    assert!(laying, "the frames had laid the stroke before the fills came: no test of it");
+    assert!(!filled.is_empty() && filled.len() == alone.len(), "no picture");
+    assert!(apart.0 <= 1 && apart.1 <= filled.len() / 1000, "the fills left something undone: {apart:?}");
+}

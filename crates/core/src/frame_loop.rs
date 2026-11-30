@@ -157,13 +157,22 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                         continue;
                     }
                     // a frame due later (the selection's bands drifting) comes then, unless asked
-                    // sooner
-                    let due = st.frame_due.filter(|_| !st.hidden && !st.gpu.as_ref().is_some_and(Gpu::is_lost));
-                    match due {
+                    // sooner; and the history being packed off the GPU by a thread of its own is
+                    // looked at now and then, each lot taken in without a frame (away too: it gives
+                    // the GPU's memory back)
+                    let due = st.frame_due.filter(|_| !st.hidden && !lost(&st));
+                    let pack = st.pack_look.filter(|_| !lost(&st));
+                    match due.into_iter().chain(pack).min() {
                         Some(at) => {
                             if shared.wake.wait_until(&mut st, at).timed_out() {
-                                st.frame_due = None;
-                                st.needs_frame = true;
+                                let now = Instant::now();
+                                if pack.is_some_and(|p| p <= now) {
+                                    st.look_at_packing();
+                                }
+                                if due.is_some_and(|d| d <= now) {
+                                    st.frame_due = None;
+                                    st.needs_frame = true;
+                                }
                             }
                         }
                         None => shared.wake.wait(&mut st),
@@ -191,8 +200,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 // sooner would never be seen (while input comes faster than the screen refreshes),
                 // and on a slow GPU it would hold up the one that is. What comes meanwhile goes in
                 // it. (Work done a part a render, remaking the caches, goes on as fast as it can
-                // then; timed to the refreshes, a part each.)
-                let working = st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::wants_render);
+                // then; timed to the refreshes, a part each. Not the history's packing, which its
+                // own thread does: frames drawn back to back while it worked showed nothing new.)
+                let working = st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::wants_frame);
                 let spacing = st.frame_spacing.filter(|_| !working);
                 let next = match planned {
                     Some((_, plan)) => Some(plan.begin),

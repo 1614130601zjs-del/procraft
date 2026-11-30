@@ -54,7 +54,9 @@ impl CanvasSession {
         if st.needs_frame {
             return Some(Duration::ZERO);
         }
-        st.frame_due.map(|at| at.saturating_duration_since(Instant::now()))
+        // (the history being packed: a frame then takes in what is done, as this loop draws only
+        // frames)
+        st.frame_due.into_iter().chain(st.pack_look).min().map(|at| at.saturating_duration_since(Instant::now()))
     }
 
     /// Something changed since the last frame was drawn.

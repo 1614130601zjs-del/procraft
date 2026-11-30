@@ -247,11 +247,17 @@ impl State {
             );
             // caches still being remade: another frame soon, and the artwork isn't shown yet
             let busy = canvas.busy();
-            if canvas.wants_render() {
+            let packing = canvas.packing();
+            if canvas.wants_frame() {
                 self.needs_frame = true;
             } else if animating {
                 self.frame_due = Some(self.stripes_due());
             }
+            // the history's older steps being packed off the GPU by a thread of their own: looked
+            // at again in a while (see `State::look_at_packing`), not by a frame each refresh,
+            // which shows nothing new (frames drawn back to back while it worked, on a tablet
+            // whose system doesn't tell its refreshes, warmed it for nothing)
+            self.pack_look = packing.then(|| Instant::now() + PACK_LOOK_EVERY);
             // counted only when the canvas was drawn, so a first frame means the artwork shows (and
             // its opening didn't end the app)
             if !busy {
@@ -268,7 +274,24 @@ impl State {
         let at_once = self.scene_shown() || self.sphere.is_some();
         self.take_lapse_picture(at_once);
     }
+
+    /// Looks at the history being packed off the GPU (see [`procraft_gpu::Canvas::pack_more`]):
+    /// a lot its thread is done with is taken in and the next started, nothing drawn; looked at
+    /// again in [`PACK_LOOK_EVERY`] while one is still being packed. (The desktop's own loop draws
+    /// a frame then instead: see `CanvasSession::draw`.)
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn look_at_packing(&mut self) {
+        let packing = match (self.canvas.as_mut(), self.gpu.as_ref()) {
+            (Some(canvas), Some(gpu)) => canvas.pack_more(gpu),
+            _ => false,
+        };
+        self.pack_look = packing.then(|| Instant::now() + PACK_LOOK_EVERY);
+    }
 }
+
+/// How often the history being packed off the GPU is looked at (see [`State::look_at_packing`]):
+/// a lot takes its thread tens of milliseconds, a tablet's a few hundred.
+pub(crate) const PACK_LOOK_EVERY: Duration = Duration::from_millis(25);
 
 /// The least time between the beginnings of two frames for a screen showing at most `hertz` frames
 /// a second: a tenth under its period, so a frame is ready for every refresh as frames drift

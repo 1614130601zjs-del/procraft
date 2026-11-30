@@ -40,6 +40,8 @@ mod clipboard;
 mod colour;
 mod colour_blob;
 mod colour_drag;
+#[cfg(test)]
+mod colour_fill_tests;
 mod colour_models;
 mod colour_press;
 mod crop;
@@ -67,6 +69,8 @@ mod history;
 mod hooks;
 mod host;
 mod hues;
+#[cfg(test)]
+mod idle_tests;
 #[cfg(test)]
 mod import_tests;
 mod interface_size;
@@ -789,6 +793,9 @@ pub(crate) struct State {
     /// A frame wanted at this time, not before: the selection's bands drift slowly, so a frame
     /// shows them moved only every so often (a pixel at a time).
     pub(crate) frame_due: Option<std::time::Instant>,
+    /// When to look at the history being packed off the GPU next, while it is (see
+    /// [`State::look_at_packing`]): no frame is drawn for it.
+    pub(crate) pack_look: Option<std::time::Instant>,
     /// The least time between the beginnings of two frames: a little under the screen's refresh
     /// period, once the app has said what that is (see [`CanvasSession::set_refresh_rate`]).
     #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
@@ -2656,6 +2663,7 @@ impl CanvasSession {
             x_ray: false,
             needs_frame: false,
             frame_due: None,
+            pack_look: None,
             frame_spacing: None,
             holding_frames: false,
             frame_held: false,

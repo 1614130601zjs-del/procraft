@@ -6980,7 +6980,29 @@ impl Canvas {
     /// Whether the canvas has work that more renders do (caches being remade, layers being
     /// parked, the history's pixels being packed): it wants another render soon.
     pub fn wants_render(&self) -> bool {
-        self.busy() || self.parking_left || self.packing.is_some() || self.relaying || self.catching_up
+        self.wants_frame() || self.packing()
+    }
+
+    /// Whether the canvas has work that the renders of the frames do, a part each (caches being
+    /// remade, layers being parked, a stroke laid again or catching up): it wants another frame.
+    /// The history's packing (see [`Canvas::packing`]) isn't such work: its thread does it, and a
+    /// frame drawn while it works shows nothing new.
+    pub fn wants_frame(&self) -> bool {
+        self.busy() || self.parking_left || self.relaying || self.catching_up
+    }
+
+    /// Whether a lot of the history's older pixels is being packed off the GPU on a thread of its
+    /// own (see [`Canvas::pack_history`]): [`Canvas::pack_more`] takes it in once it is done.
+    pub fn packing(&self) -> bool {
+        self.packing.is_some()
+    }
+
+    /// Takes in the lot of the history packed since the last look, if its thread is done with it,
+    /// and starts the next as a render would, recording and drawing nothing: true while a lot is
+    /// still being packed. (A render does the same; the frames needn't be drawn for it.)
+    pub fn pack_more(&mut self, gpu: &Gpu) -> bool {
+        self.pack_history(gpu);
+        self.packing()
     }
 
     /// How the last remake of the caches went (none made yet).
