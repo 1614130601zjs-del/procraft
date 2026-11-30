@@ -26717,6 +26717,99 @@ fn a_studio_slider_dragged_never_leaves_the_pad_out_of_images() {
     assert!(stroke, "a stroke after the drag shows");
 }
 
+/// #470: a finger drawing on the pad as the studio's brush changes (a slider let go just as it
+/// landed, or moved by the other hand): its stroke goes on as it began and is drawn whole, and once
+/// it lifts the pad is drawn again with the brush as changed, that stroke with the one before. (The
+/// change ended the stroke where it had got to, and the rest of it drew nothing.)
+#[test]
+fn a_stroke_on_the_pad_as_the_brush_changes_goes_on_and_is_drawn_whole() {
+    let Some(pad) = pad_with_a_stroke() else { return };
+    let studio = CanvasSession::new(64, 64);
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    let along = |k: u32| sample(10.0 + 9.0 * k as f32, 140.0, f64::from(k) * 8.0);
+    pad.begin_own_stroke();
+    pad.stroke_begin(PointerKind::Finger, vec![along(0)]);
+    pad.stroke_add((1..10).map(along).collect());
+    // the brush changes, red, with the finger down
+    std::sync::Arc::clone(&pad).sync_pad(std::sync::Arc::clone(&studio), 1.0, 0.0, 0.0);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let waited = pad.pad_syncing();
+    pad.stroke_add((10..20).map(along).collect());
+    pad.stroke_end(vec![along(20)]);
+    for _ in 0..500 {
+        if !pad.pad_syncing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settled(&pad);
+    drop(running);
+    let kept = pad.shared.lock().pad_strokes.clone().unwrap_or_default();
+    let along_line: Vec<[u8; 4]> = [20, 60, 100, 140, 180].iter().map(|&x| pixel(&pad, x, 140)).collect();
+    eprintln!(
+        "drawn again {waited} with the finger down; along it {along_line:?}; kept {:?}",
+        kept.iter().map(|(_, s)| s.len()).collect::<Vec<_>>()
+    );
+    assert!(waited, "the pad is drawn again once the finger lifts, not under it");
+    for (x, px) in [20, 60, 100, 140, 180].iter().zip(&along_line) {
+        assert_eq!(px[..3], [255, 0, 0], "the stroke whole, in the changed colour, at {x}");
+    }
+    assert_eq!(pixel(&pad, 100, 60)[..3], [255, 0, 0], "the stroke before it drawn again");
+    assert_eq!(kept.iter().map(|(_, s)| s.len()).collect::<Vec<_>>(), [2, 21], "kept as drawn");
+}
+
+/// #470: strokes drawn on the pad while it is drawn again and again (a slider moving all along):
+/// each comes before or after a redraw, never inside one, so every stroke is kept as it was drawn,
+/// none cut short and none joined to another. (A touch landing between two strokes being drawn
+/// again ended the one under way, and its input went into the next.)
+#[test]
+fn strokes_on_the_pad_as_it_is_drawn_again_are_kept_as_drawn() {
+    let Some(pad) = pad_with_a_stroke() else { return };
+    let studio = CanvasSession::new(64, 64);
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    let moving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let slider = {
+        let (pad, studio, moving) = (std::sync::Arc::clone(&pad), std::sync::Arc::clone(&studio), moving.clone());
+        std::thread::spawn(move || {
+            let mut k = 0u32;
+            while moving.load(std::sync::atomic::Ordering::SeqCst) {
+                std::sync::Arc::clone(&pad).sync_pad(std::sync::Arc::clone(&studio), (k % 10) as f32 / 9.0, 1.0, 1.0);
+                k += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        })
+    };
+    // 24 strokes of 12 samples each, down the pad
+    for n in 0..24u32 {
+        let y = 70.0 + 5.0 * n as f32;
+        let at = |k: u32| sample(10.0 + 15.0 * k as f32, y, f64::from(k) * 8.0);
+        pad.stroke_begin(PointerKind::Finger, vec![at(0)]);
+        for k in 1..11 {
+            pad.stroke_add(vec![at(k)]);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        pad.stroke_end(vec![at(11)]);
+    }
+    moving.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = slider.join();
+    for _ in 0..500 {
+        if !pad.pad_syncing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    settled(&pad);
+    drop(running);
+    let kept: Vec<usize> =
+        pad.shared.lock().pad_strokes.clone().unwrap_or_default().iter().map(|(_, s)| s.len()).collect();
+    eprintln!("kept: {kept:?}");
+    let mut want = vec![2];
+    want.extend([12; 24]);
+    assert_eq!(kept, want, "every stroke kept as drawn");
+}
+
 /// The other image the render loop lets go unshown, on any canvas: one given as the window changed
 /// size (the tablet turned). The surface is configured again, which alone gives a Vulkan swapchain
 /// that image back, and frames go on.

@@ -11,17 +11,43 @@ import io.github.artcraftandroid.procraft.core.MobileException
 import io.github.artcraftandroid.procraft.core.PenSample
 import io.github.artcraftandroid.procraft.core.PointerKind
 
-/**
- * The brush studio's drawing pad: a small canvas of its own, as big as the view, painted with the
- * brush being edited. Pen and finger both paint; there are no gestures.
- */
 /** How often (ms) the pad is asked whether it has drawn yet, and for how long at most. */
 private const val PAD_POLL_MS = 32L
 private const val PAD_POLL_LIMIT_MS = 4000L
 
+/** What a pointer landing on the drawing pad does (see [padLanding]). */
+internal enum class PadLanding { BEGINS, TAKES_OVER, IGNORED }
+
+/**
+ * What a pointer landing on the drawing pad does, a stroke already on it ([drawing], a pen's:
+ * [byPen]) or not, the pointer a pen's ([pen]): with none it begins one; a pen on a finger's stroke
+ * (a hand resting as the pen comes down) takes the pad over, the finger's stroke undone; anything
+ * else waits for the stroke to lift. (Only the first pointer down ever drew: a pen coming down
+ * while a hand rested on the pad drew nothing, #470.)
+ */
+internal fun padLanding(drawing: Boolean, byPen: Boolean, pen: Boolean): PadLanding = when {
+    !drawing -> PadLanding.BEGINS
+    pen && !byPen -> PadLanding.TAKES_OVER
+    else -> PadLanding.IGNORED
+}
+
+/**
+ * The brush studio's drawing pad: a small canvas of its own, as big as the view, painted with the
+ * brush being edited. Pen and finger both paint, one stroke at a time; there are no gestures. A
+ * palm never paints, and one the system takes back is undone.
+ */
 class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : SurfaceView(context), SurfaceHolder.Callback {
     private var attached = false
+
+    /** The pointer drawing the pad's stroke (-1: none), and whether it is a pen. */
     private var strokePointer = -1
+    private var strokeByPen = false
+
+    /** Contacts the screen says are palms, or too big for a fingertip (see [palmContact]). */
+    private val palms = mutableSetOf<Int>()
+
+    private fun isPalm(e: MotionEvent, i: Int): Boolean =
+        palmContact(e.getToolType(i), pointerKindOf(e, i), e.getTouchMajor(i), resources.displayMetrics.xdpi)
 
     init {
         // over the canvas's own surface, under the studio's controls
@@ -78,25 +104,58 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val pad = vm.pad ?: return true
         when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                requestUnbufferedDispatch(e)
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val i = e.actionIndex
+                if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                    requestUnbufferedDispatch(e)
+                    strokePointer = -1
+                    palms.clear()
+                }
+                if (isPalm(e, i)) {
+                    palms += e.getPointerId(i)
+                    return true
+                }
+                val kind = pointerKindOf(e, i)
+                val pen = kind == PointerKind.STYLUS || kind == PointerKind.STYLUS_ERASER
+                when (padLanding(strokePointer >= 0, strokeByPen, pen)) {
+                    PadLanding.IGNORED -> return true
+                    PadLanding.TAKES_OVER -> pad.strokeCancel()
+                    PadLanding.BEGINS -> Unit
+                }
                 vm.padMenuOpen = false
-                strokePointer = e.getPointerId(0)
+                strokePointer = e.getPointerId(i)
+                strokeByPen = pen
                 // the first stroke of one's own takes the sample scribble's place
                 pad.beginOwnStroke()
-                val kind = pointerKindOf(e, 0)
-                if (kind == PointerKind.STYLUS || kind == PointerKind.STYLUS_ERASER) pad.setPenTiltKnown(tiltKnown(e))
-                pad.strokeBegin(kind, samples(e, 0))
+                if (pen) pad.setPenTiltKnown(tiltKnown(e))
+                pad.strokeBegin(kind, samples(e, i))
             }
             MotionEvent.ACTION_MOVE -> {
                 val i = e.findPointerIndex(strokePointer)
-                if (i >= 0) pad.strokeAdd(samples(e, i))
+                // a contact that has grown into a palm paints no more: its stroke is undone
+                if (i >= 0 && isPalm(e, i)) {
+                    palms += strokePointer
+                    strokePointer = -1
+                    pad.strokeCancel()
+                } else if (i >= 0) {
+                    pad.strokeAdd(samples(e, i))
+                }
             }
-            MotionEvent.ACTION_UP -> {
-                val i = e.findPointerIndex(strokePointer)
-                pad.strokeEnd(if (i >= 0) samples(e, i) else emptyList())
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
+                val i = e.actionIndex
+                val id = e.getPointerId(i)
+                palms -= id
+                if (id == strokePointer) {
+                    strokePointer = -1
+                    // the system took the pointer back (a palm): undone, not kept
+                    if (e.flags and MotionEvent.FLAG_CANCELED != 0) pad.strokeCancel() else pad.strokeEnd(samples(e, i))
+                }
             }
-            MotionEvent.ACTION_CANCEL -> pad.strokeCancel()
+            MotionEvent.ACTION_CANCEL -> {
+                if (strokePointer >= 0) pad.strokeCancel()
+                strokePointer = -1
+                palms.clear()
+            }
         }
         return true
     }
