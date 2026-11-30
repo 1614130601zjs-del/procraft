@@ -3853,6 +3853,10 @@ pub struct Canvas {
     filter_run: Option<plugin_filter::FilterRun>,
     /// How many times the composite has been redrawn.
     composites: u64,
+    /// How many times a layer shown was left out of the composite, having no texture (see
+    /// [`Canvas::layers_left_out`]), and how many of those the log has been told of.
+    left_out: AtomicU64,
+    left_out_told: AtomicU64,
     /// The part of the composite last redrawn.
     last_composited: IRect,
     active: Option<ActiveStroke>,
@@ -4349,6 +4353,8 @@ impl Canvas {
             region_laid: 0,
             filter_run: None,
             composites: 0,
+            left_out: AtomicU64::new(0),
+            left_out_told: AtomicU64::new(0),
             last_composited: IRect::EMPTY,
             active: None,
             smudge: None,
@@ -4983,6 +4989,30 @@ impl Canvas {
     /// How many times the composite has been redrawn: it changes whenever the picture does.
     pub fn composites(&self) -> u64 {
         self.composites
+    }
+
+    /// How many times a layer shown was left out of a composite because it had no texture (kept off
+    /// the GPU and not brought back for it): the picture showed without it. None ever should be.
+    pub fn layers_left_out(&self) -> u64 {
+        self.left_out.load(Ordering::Relaxed)
+    }
+
+    /// Layer `id`, shown, had no texture as it was composited, and was left out (#476): counted,
+    /// and the first few times said in the log, with what the canvas held then.
+    fn left_out(&self, id: LayerId) {
+        self.left_out.fetch_add(1, Ordering::Relaxed);
+        if self.left_out_told.fetch_add(1, Ordering::Relaxed) < LEFT_OUT_TOLD {
+            log::warn!(
+                "layer {id:?} shown but not on the GPU as the picture was composited, left out: parked {}, {} \
+                 layers on the GPU of {} that fit, caches {}, being remade {}, transforming {}",
+                self.parked.contains_key(&id),
+                self.layers.len(),
+                self.most_resident(),
+                self.caches.is_some(),
+                self.remake.is_some(),
+                self.transforming.is_some(),
+            );
+        }
     }
 
     /// The part of the composite redrawn last time it was (see [`Canvas::composites`]).
@@ -12811,7 +12841,11 @@ impl Canvas {
         let ClipGroup { base, look, clipped, looks } = group;
         // a hidden base hides what is clipped to it
         let opacity = base.opacity.clamp(0.0, 1.0) * look.opacity;
-        if !base.visible || opacity <= 0.0 || !self.layers.contains_key(&base.id) {
+        if !base.visible || opacity <= 0.0 {
+            return;
+        }
+        if !self.layers.contains_key(&base.id) {
+            self.left_out(base.id);
             return;
         }
         let (texture, view) = self.clip_group.get(gpu);
@@ -12875,7 +12909,10 @@ impl Canvas {
         if !layer.visible || !clip_visible || opacity <= 0.0 {
             return;
         }
-        let Some(gpu_layer) = self.layers.get(&layer.id) else { return };
+        let Some(gpu_layer) = self.layers.get(&layer.id) else {
+            self.left_out(layer.id);
+            return;
+        };
         let clip_view = clip.and_then(|id| self.layers.get(&id)).map_or(&self.stroke_view, |c| &c.view);
         // clipping follows the base as its mask shows it
         let clip_mask_view = clip
@@ -16361,6 +16398,9 @@ impl CachePicture {
         std::iter::once(&self.texture).chain(self.second.as_ref().map(|(t, _)| t))
     }
 }
+
+/// How many layers left out of the composite the log is told of (see [`Canvas::layers_left_out`]).
+const LEFT_OUT_TOLD: u64 = 8;
 
 /// How many layers a render reads back to park, at most, and how long it goes on reading them
 /// (after the first).

@@ -5995,6 +5995,104 @@ fn a_transform_moves_the_layer_as_one_undo_step() {
     assert_eq!(s.view_matrix(), vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
 }
 
+/// #476: the current layer moved, stretched by a corner and an edge, distorted and warped over a
+/// coloured background, with layers below and above it, then kept and undone, on a canvas with
+/// room for every layer's texture and on ones with room for two or three (the rest parked, the
+/// composite made around pictures of them, as on a tablet): the background and the other layers
+/// show at every step.
+#[test]
+fn a_layer_transformed_leaves_the_background_and_the_other_layers_showing() {
+    use crate::transform::{TransformHandle, TransformKind};
+    let side = 64u32;
+    for room in [None, Some(3u64), Some(2)] {
+        let Some(s) = session(side, side) else { return };
+        no_streamline(&s);
+        s.set_background_color(0.2, 0.5, 0.8, true);
+        s.set_brush_size(0.15);
+        let line = |rgb: [f32; 3], y: f32| {
+            s.set_color(rgb[0], rgb[1], rgb[2]);
+            s.stroke_begin(PointerKind::Finger, vec![sample(4.0, y, 0.0)]);
+            s.stroke_add((1..12).map(|k| sample(4.0 + 5.0 * k as f32, y, f64::from(k) * 8.0)).collect());
+            s.stroke_end(vec![]);
+        };
+        // below, red across the top; worked on, green across the middle; above, blue at the bottom
+        line([1.0, 0.0, 0.0], 6.0);
+        let worked = s.add_layer();
+        line([0.0, 1.0, 0.0], 32.0);
+        s.add_layer();
+        line([0.0, 0.0, 1.0], 58.0);
+        assert!(s.select_layer(worked));
+        let per = u64::from(side) * u64::from(side) * 4;
+        if let Some(layers) = room {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.set_resident_budget(layers * per);
+            canvas.render_finished(gpu, &mut st.doc);
+        }
+        let shown = |what: &str| {
+            let at = |x: u32, y: u32| pixel(&s, x, y);
+            // (the composite is made as the canvas's caches allow: the frames go on till they are)
+            for _ in 0..1000 {
+                let mut guard = s.shared.lock();
+                let st = &mut *guard;
+                let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+                canvas.render(gpu, &mut st.doc, None);
+                if !canvas.wants_render() {
+                    break;
+                }
+            }
+            let background = [51, 128, 204, 255];
+            let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 2);
+            for (x, y) in [(2, 20), (61, 44), (32, 14), (32, 50)] {
+                assert!(
+                    near(at(x, y), background),
+                    "{what}, room {room:?}: the background at ({x}, {y}): {:?}",
+                    at(x, y)
+                );
+            }
+            for x in [10, 32, 54] {
+                assert!(near(at(x, 6), [255, 0, 0, 255]), "{what}, room {room:?}: red below at {x}: {:?}", at(x, 6));
+                assert!(near(at(x, 58), [0, 0, 255, 255]), "{what}, room {room:?}: blue above at {x}: {:?}", at(x, 58));
+            }
+        };
+        shown("as drawn");
+        let b = s.transform_begin().unwrap();
+        shown("begun");
+        s.transform_grab(TransformHandle::Move, 32.0, 32.0);
+        s.transform_drag(34.0, 36.0);
+        shown("moved");
+        assert!(pixel(&s, 32, 36)[1] > 200, "the green moved down: {:?}", pixel(&s, 32, 36));
+        s.transform_release();
+        let [.., x3, y3] = b.corners[..] else { panic!("{b:?}") };
+        s.transform_grab(TransformHandle::Corner { index: 3 }, x3 + 2.0, y3 + 4.0);
+        s.transform_drag(x3 - 2.0, y3 + 6.0);
+        shown("stretched by a corner");
+        s.transform_release();
+        s.transform_grab(TransformHandle::Edge { index: 1 }, b.corners[2], 32.0);
+        s.transform_drag(b.corners[2] - 6.0, 33.0);
+        shown("stretched by an edge");
+        s.transform_release();
+        s.transform_set_kind(TransformKind::Distort);
+        s.transform_grab(TransformHandle::Corner { index: 0 }, b.corners[0], b.corners[1] + 4.0);
+        s.transform_drag(b.corners[0] + 3.0, b.corners[1] + 5.0);
+        shown("distorted");
+        s.transform_release();
+        s.transform_set_kind(TransformKind::Warp);
+        s.transform_grab(TransformHandle::Mesh { index: 5 }, 0.0, 0.0);
+        s.transform_drag(1.0, 2.0);
+        shown("warped");
+        s.transform_release();
+        s.transform_end(true);
+        shown("kept");
+        s.undo();
+        shown("undone");
+        assert!(pixel(&s, 32, 32)[1] > 200, "the green back where it was: {:?}", pixel(&s, 32, 32));
+        let left_out = s.shared.lock().canvas.as_ref().map(|c| c.layers_left_out());
+        assert_eq!(left_out, Some(0), "room {room:?}: a layer shown left out of a composite");
+    }
+}
+
 /// A square outline one pixel wide (columns and rows 30 and 69, from 30 to 69) moved `dx`, `dy`
 /// whole pixels, black on a clear 100 × 100 layer (premultiplied RGBA8).
 fn outline_at(dx: i32, dy: i32) -> Vec<u8> {

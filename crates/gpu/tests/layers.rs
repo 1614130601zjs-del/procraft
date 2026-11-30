@@ -1333,6 +1333,106 @@ fn transforms_and_adjustments_on_the_layer_worked_on_keep_the_caches() {
     assert!(t.canvases[0].composites_cached());
 }
 
+/// #476: a layer (with its mask, and a layer clipped to it) moved, scaled down and up and
+/// distorted, then kept and undone, over a background and layers of every kind below and above it,
+/// on devices of plenty and of little memory (room for two to five layers' textures, the rest
+/// parked): every frame shows the background and the other layers where the layer never goes, as
+/// the full composite does, and once the caches are made the whole picture is the full one.
+#[test]
+fn a_layer_transformed_shows_the_background_and_the_other_layers_every_frame() {
+    let Some((gpu, _, _)) = setup() else { return };
+    let side = u64::from(W * W * 4);
+    // (none: caches with no budget; else the layers' textures' budget)
+    for budget in [None, Some(1u64 << 31), Some(5 * side), Some(3 * side), Some(2 * side)] {
+        let docs = [Document::new(W, W), Document::new(W, W)];
+        let canvases = [Canvas::new(&gpu, &docs[0]).unwrap(), Canvas::new(&gpu, &docs[1]).unwrap()];
+        let mut t = Twins { docs, canvases };
+        match budget {
+            Some(bytes) => t.canvases[0].set_resident_budget(bytes),
+            None => t.canvases[0].set_cache_composites(true),
+        }
+        let base = t.docs[0].current();
+        t.each(|doc, canvas| {
+            doc.background = [0.2, 0.5, 0.8];
+            doc.background_visible = true;
+            paint(canvas, doc, base, [200, 40, 40], Vec2::new(2.5, 2.5), 2.0, StrokeTool::Paint);
+            let multiply = doc.add_layer();
+            doc.set_blend(multiply, BlendMode::Multiply);
+            paint(canvas, doc, multiply, [60, 60, 230], Vec2::new(13.5, 2.5), 2.0, StrokeTool::Paint);
+            let green = doc.add_layer();
+            paint(canvas, doc, green, [40, 200, 40], Vec2::new(2.5, 13.5), 2.0, StrokeTool::Paint);
+            let yellow = doc.add_layer();
+            doc.set_blend(yellow, BlendMode::Screen);
+            paint(canvas, doc, yellow, [230, 230, 30], Vec2::new(4.0, 13.0), 1.5, StrokeTool::Paint);
+            doc.set_current(green);
+            doc.toggle_pick(yellow);
+            let group = doc.group_chosen().unwrap();
+            doc.set_current(group);
+            let worked = doc.add_layer();
+            paint(canvas, doc, worked, [250, 250, 250], Vec2::new(8.0, 8.0), 2.5, StrokeTool::Paint);
+            let mask = doc.add_mask(worked).unwrap();
+            paint(canvas, doc, mask, [0, 0, 0], Vec2::new(9.5, 9.5), 1.0, StrokeTool::Paint);
+            let overlay = doc.add_layer();
+            doc.set_blend(overlay, BlendMode::Overlay);
+            doc.set_clipped(overlay, true);
+            fill(canvas, doc, overlay, [30, 120, 220]);
+            let difference = doc.add_layer();
+            doc.set_blend(difference, BlendMode::Difference);
+            paint(canvas, doc, difference, [90, 200, 120], Vec2::new(13.5, 13.5), 2.0, StrokeTool::Paint);
+            let top = doc.add_layer();
+            paint(canvas, doc, top, [20, 20, 20], Vec2::new(13.5, 8.0), 1.0, StrokeTool::Paint);
+            doc.set_current(worked);
+            canvas.invalidate();
+        });
+        let what = |w: &str| format!("{w}, budget {budget:?}");
+        t.same(&gpu, 2, &what("made"));
+        let worked = t.docs[0].current();
+        let mask = t.docs[0].mask_of(worked).unwrap();
+        // where the layer never goes: the background alone, and the other layers
+        let kept = [(0, 8), (15, 8), (8, 0), (2, 2), (13, 2), (2, 13), (4, 13), (13, 13), (13, 8)];
+        // layer pixels to the copy's: moved; scaled down and up about the middle; distorted
+        let about = |s: f32| [1.0 / s, 0.0, 8.0 - 8.0 / s, 0.0, 1.0 / s, 8.0 - 8.0 / s, 0.0, 0.0, 1.0];
+        let steps = [
+            ("moved", [1.0, 0.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]),
+            ("scaled down", about(0.6)),
+            ("scaled up", about(1.4)),
+            ("distorted", [1.0, 0.05, -0.4, 0.03, 1.0, -0.24, 0.002, 0.001, 1.0]),
+        ];
+        t.each(|_, canvas| canvas.begin_transform_layers(&[worked, mask]));
+        for (step, to_source) in steps {
+            t.each(|_, canvas| canvas.set_transform(to_source, Resample::Bilinear));
+            // the full composite, then the other a frame at a time as it shows it
+            let (full_doc, full) = (&mut t.docs[1], &mut t.canvases[1]);
+            full.render_finished(&gpu, full_doc);
+            let want = full.read_composite(&gpu).unwrap();
+            let (doc, canvas) = (&mut t.docs[0], &mut t.canvases[0]);
+            for frame in 0..1000 {
+                canvas.render(&gpu, doc, None);
+                assert_eq!(gpu.errors(), 0, "GPU validation errors");
+                let got = canvas.read_composite(&gpu).unwrap();
+                for (x, y) in kept {
+                    let i = ((y * W + x) * 4) as usize;
+                    let (a, b) = (&got[i..i + 4], &want[i..i + 4]);
+                    let worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                    assert!(worst <= 2, "{}, frame {frame}: at ({x}, {y}) {a:?}, not {b:?}", what(step));
+                }
+                if !canvas.wants_render() {
+                    break;
+                }
+            }
+            t.same(&gpu, 2, &what(step));
+        }
+        t.each(|_, canvas| canvas.end_transform(true));
+        t.same(&gpu, 2, &what("kept"));
+        t.each(|_, canvas| canvas.undo());
+        t.same(&gpu, 2, &what("undone"));
+        // no layer shown was ever left out of a composite for want of its texture
+        for canvas in &t.canvases {
+            assert_eq!(canvas.layers_left_out(), 0, "{}", what("left out"));
+        }
+    }
+}
+
 #[test]
 fn a_render_reads_back_only_a_few_layers_to_park() {
     let Some((gpu, _, _)) = setup() else { return };

@@ -265,8 +265,14 @@ mod tests {
     /// the slider's size above the brush's least (`1 + a·p` for one that thins as it is pressed),
     /// and a stamp grows no bigger than the brush's most.
     fn reference_width(brush: &procraft_engine::brush::Brush, slider: f32, force: f64) -> f32 {
-        let share = (force / PENCIL_MOST).clamp(0.0, 1.0) as f32;
-        let pressed = brush.size_curve.eval(brush.pressure_curve.eval(share)) * (25.0 / 6.0);
+        width_for_force(brush, slider, force, PENCIL_MOST)
+    }
+
+    /// [`reference_width`] for a pen whose most force is `most` (a pen sensing no more than 1 has
+    /// its pressure reach no further than its share).
+    fn width_for_force(brush: &procraft_engine::brush::Brush, slider: f32, force: f64, most: f64) -> f32 {
+        let share = (force / most).clamp(0.0, 1.0) as f32;
+        let pressed = brush.size_curve.eval(brush.pressure_curve.eval(share)) * most.max(1.0) as f32;
         let a = brush.pressure_size.clamp(-1.0, 1.0);
         let factor = if a >= 0.0 { 1.0 - a + a * pressed } else { 1.0 + a * pressed };
         let (most, at) = (brush.biggest(), brush.diameter(slider));
@@ -325,6 +331,11 @@ mod tests {
     /// diameter at the slider, its input settings, the samples taken onto the canvas), without
     /// the canvas a GPU would give it to lay them on. Those of the line's middle third.
     fn pencil_line(s: &crate::CanvasSession, force: f64, scale: f32) -> Vec<procraft_engine::stroke::Stamp> {
+        pen_line(s, pen_pressure(force, PENCIL_MOST), scale)
+    }
+
+    /// [`pencil_line`] for a pen whose samples say `pressure`.
+    fn pen_line(s: &crate::CanvasSession, pressure: f32, scale: f32) -> Vec<procraft_engine::stroke::Stamp> {
         use procraft_engine::input::Pointer;
         use procraft_engine::stroke::StrokeBuilder;
         s.set_pen_pressure_scale(scale);
@@ -332,7 +343,7 @@ mod tests {
             .map(|i| crate::PenSample {
                 x: 100.0 + 0.5 * i as f32,
                 y: 500.0,
-                pressure: pen_pressure(force, PENCIL_MOST),
+                pressure,
                 tilt: 0.0,
                 orientation: 0.0,
                 time_ms: f64::from(i) * 1000.0 / 240.0,
@@ -407,6 +418,60 @@ mod tests {
             checked += 1;
         }
         assert!(checked >= 5, "{checked} stock brushes checked");
+    }
+
+    /// #471: an Android pen's light press (pressures 0.05 to 0.2, as its platform gives them: a
+    /// share of its most, which is 1) thins the stock inks as a pen whose most force is 1 is
+    /// thinned (its pressure reaching no further than its share): through the app's curve,
+    /// straight as it ships, the brush's curve and its size curve, down to the brush's least. The
+    /// side slider at 40%.
+    #[test]
+    fn an_android_pens_light_press_thins_the_stock_inks_as_a_pen_of_most_force_1() {
+        use procraft_engine::brush::SIZE_CURVE;
+        let slider = 0.4f32.powf(1.0 / SIZE_CURVE);
+        let s = pencil_session();
+        let wanted: Vec<(u32, u32, String)> = {
+            let st = s.shared.lock();
+            st.library
+                .iter()
+                .enumerate()
+                .filter(|(_, set)| set.name == "Inking")
+                .flat_map(|(k, set)| {
+                    set.brushes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| b.pressure_size.abs() >= 0.3 && b.secondary.is_none() && b.engine.is_none())
+                        .map(move |(i, b)| (k as u32, i as u32, b.name.clone()))
+                })
+                .collect()
+        };
+        let mean = |stamps: &[procraft_engine::stroke::Stamp]| {
+            stamps.iter().map(|s| 2.0 * s.radius).sum::<f32>() / stamps.len().max(1) as f32
+        };
+        let mut checked = 0;
+        for (set_at, index, name) in wanted {
+            let drawn = choose(&s, set_at, index, slider, true);
+            let full = width_for_force(&drawn, slider, 1.0, 1.0);
+            let mut said = format!("{name}: size pressure {:.2}, full {full:.2} px", drawn.pressure_size);
+            for pressure in [0.05f32, 0.1, 0.2] {
+                let stamps = pen_line(&s, pressure, 1.0);
+                let want = width_for_force(&drawn, slider, f64::from(pressure), 1.0);
+                // (a Pencil pressing with the same force, for the record)
+                let pencil = reference_width(&drawn, slider, f64::from(pressure));
+                said += &format!("; {pressure}: {:.2} px (a Pencil's same force {pencil:.2})", mean(&stamps));
+                assert!(!stamps.is_empty(), "{name}: no stamps");
+                for stamp in &stamps {
+                    let width = 2.0 * stamp.radius;
+                    assert!(
+                        (width - want).abs() <= 0.02 * want + 0.05,
+                        "{name} at {pressure}: {width} wide, not {want}"
+                    );
+                }
+            }
+            println!("{said}");
+            checked += 1;
+        }
+        assert!(checked >= 5, "{checked} stock inks checked");
     }
 
     /// What of a stamp a lean may change, but where it lies (a leaning Pencil moves every stamp a
