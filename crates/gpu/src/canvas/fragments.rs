@@ -516,6 +516,12 @@ impl Canvas {
         }
     }
 
+    /// Lets go of what the build-ups under a stroke's tips were kept in (its stroke ended).
+    pub(super) fn let_go_of_tip_built_up(&mut self) {
+        self.fragments.tip_backup = None;
+        self.fragments.second_tip_backup = None;
+    }
+
     /// Keeps the stroke's build-up under `rect`, as the stroke's own is kept under its tip.
     pub(super) fn save_tip_built_up(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, rect: IRect) {
         let Some(built) = self.fragments.built.iter().find(|b| b.of == self.stroke) else { return };

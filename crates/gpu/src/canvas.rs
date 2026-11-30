@@ -190,6 +190,26 @@ const DRY_LEAST: u64 = 16 << 20;
 const TIP_WORK_FIRST: u64 = 16 << 20;
 const TIP_WORK_LEAST: u64 = 1 << 20;
 const TIP_WORK_MOST: u64 = 4 << 30;
+
+/// The most work the tips are given a render on OpenGL (ES) (see [`tip_work_most`]): enough for a
+/// tip laid in place beside the stamps its stroke lays (a small wet dual brush's needs some 30 MB of
+/// it; held to what the tips get at first, they were left out of 37,317 renders of 37,322).
+const TIP_WORK_GL_MOST: u64 = 128 << 20;
+
+/// The most work the tips are given a render on a device (see [`TIP_WORK_FIRST`]): no more than
+/// [`TIP_WORK_MOST`], than what a storage binding of its GPU holds (`binding`, bytes, taken as so
+/// much work), nor than a quarter of the memory its canvases are given (`budget`, bytes; none: no
+/// most); and on OpenGL (ES) (`gl`) no more than [`TIP_WORK_GL_MOST`]. There a render's end can be
+/// told done before the GPU is through it, so the tips grew a sixteenth a frame on a GPU that fell
+/// further behind with each, up to 4 GiB of work (a Mali-G57 tablet's app grew to nearly 10 GB as
+/// one long line of a small dual brush was drawn; unproven as the cause). Never under
+/// [`TIP_WORK_LEAST`].
+fn tip_work_most(gl: bool, binding: u64, budget: u64) -> u64 {
+    let budget = if budget == 0 { u64::MAX } else { budget / 4 };
+    let most = TIP_WORK_MOST.min(binding).min(budget);
+    let most = if gl { most.min(TIP_WORK_GL_MOST) } else { most };
+    most.max(TIP_WORK_LEAST)
+}
 /// What laying again the stamps waiting for the rest of their display frame is taken to cost a tip
 /// laid in place, against what the stroke's own stamps laid in place this render take: a tip laid in
 /// place is laid only where the work it is given covers that.
@@ -8336,6 +8356,10 @@ impl Canvas {
                 // (its stroke cleared as it goes into its layer, its second as the next begins)
                 self.end_carried();
                 self.second_marks = None;
+                // what its tips were kept under goes with it (made again by the next stroke's)
+                self.tip_backup = None;
+                self.second_tip_backup = None;
+                self.let_go_of_tip_built_up();
             }
             match op {
                 Op::Stamps { instances, wet, picks, times, style, layer, clear, second: false, tip, again, .. }
@@ -15447,9 +15471,10 @@ impl Canvas {
     /// last such render by now, and halves if it hadn't (see [`TIP_WORK_FIRST`]).
     fn keep_tips_to_the_gpu(&mut self, gpu: &Gpu) {
         let Some(sent) = self.tip_sent.take() else { return };
+        let ever = self.tip_work_most(gpu);
         if gpu.finished(&sent) {
-            self.tip_ceiling = self.tip_ceiling.saturating_add(self.tip_ceiling / 500).min(TIP_WORK_MOST);
-            let most = self.tip_ceiling / 4 * 3;
+            self.tip_ceiling = self.tip_ceiling.saturating_add(self.tip_ceiling / 500).min(ever);
+            let most = (self.tip_ceiling / 4 * 3).max(TIP_WORK_LEAST);
             self.tip_work = self.tip_work.saturating_add(self.tip_work / 16).min(most).max(TIP_WORK_LEAST);
         } else {
             self.tip_ceiling = self.tip_work.max(TIP_WORK_LEAST);
@@ -15575,6 +15600,12 @@ impl Canvas {
         }
         self.tip_stamps = (self.tip_stamps.0 + given, self.tip_stamps.1 + laid);
         ops
+    }
+
+    /// The most work the tips may be given a render on this canvas's device (see
+    /// [`tip_work_most`]).
+    pub fn tip_work_most(&self, gpu: &Gpu) -> u64 {
+        tip_work_most(gpu.is_gl(), gpu.device.limits().max_storage_buffer_binding_size, self.resident_budget)
     }
 
     /// The work the tips are given a render (see [`TIP_WORK_FIRST`]), and the tips' stamps given and
@@ -17355,6 +17386,23 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
 
 #[cfg(test)]
 mod tests {
+    /// The tips' work is held to the device: a storage binding's worth (a Mali-G57's 256 MB), a
+    /// quarter of the memory its canvases are given, and on OpenGL (ES), whose word on when a render
+    /// is done can't be taken for the GPU's pace, 128 MB of work; never less than the least. A
+    /// computer's GPU (no budget, big bindings) keeps the most there was.
+    #[test]
+    fn the_tips_work_is_held_to_the_device() {
+        use super::{TIP_WORK_GL_MOST, TIP_WORK_LEAST, TIP_WORK_MOST, tip_work_most};
+        const MB: u64 = 1 << 20;
+        assert_eq!(tip_work_most(false, u64::MAX, 0), TIP_WORK_MOST);
+        assert_eq!(tip_work_most(false, 256 * MB, 0), 256 * MB);
+        assert_eq!(tip_work_most(false, 2048 * MB, 512 * MB), 128 * MB);
+        assert_eq!(tip_work_most(true, 256 * MB, 1993 * MB), TIP_WORK_GL_MOST);
+        assert_eq!(tip_work_most(true, u64::MAX, 0), TIP_WORK_GL_MOST);
+        assert_eq!(tip_work_most(true, 64 * MB, 0), 64 * MB);
+        assert_eq!(tip_work_most(false, 0, 1), TIP_WORK_LEAST);
+    }
+
     /// A stroke's stamps paced as renders lay them (see `paced_most` and `seen_rate`) on a model of
     /// the canvas's renders: the stroke's work coming at an even pace, slowly for a second and then
     /// fast for two (a few big stamps a frame), renders `spacing` ms apart (or as long as the GPU

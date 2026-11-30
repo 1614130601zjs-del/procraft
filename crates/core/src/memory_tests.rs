@@ -362,3 +362,143 @@ fn soak(
     assert_eq!(gpu.errors(), 0, "GPU validation errors");
     report
 }
+
+/// The process's resident memory, MB, where the system says (Linux and Android's `/proc`).
+fn resident_mb() -> Option<u64> {
+    crate::log_notes::resident_in(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// What one long stroke held (see [`long_dual_stroke`]), MB: the canvas and the process's
+/// resident memory (where known) once the stroke was under way, and at the most after, while it was
+/// drawn and with its end laid; how long it took, ms.
+#[derive(Debug)]
+struct LongStroke {
+    under_way: Held,
+    drawing: Held,
+    most: Held,
+    resident: (Option<u64>, Option<u64>),
+    ms: f64,
+    /// The most work the tips were given a render, and the most they may be on the device (see
+    /// `Canvas::tip_work_most`); the tips' stamps given and laid over the stroke.
+    tip_work: (u64, u64),
+    tips: (u64, u64),
+}
+
+/// One long stroke of the stock dual brush `brush` at `size` on a 2048 square canvas with an 8 GB
+/// tablet's budget, `samples` samples 8 ms apart sweeping back and forth across it, a frame every
+/// two (if `mali`, on a GPU held to a Mali-G57's limits on OpenGL ES, its canvas given a small
+/// tablet's 512 MB): what it held once under way (400 samples in) and at the
+/// most after, until it was laid; and what its tips were given and laid.
+fn long_dual_stroke(brush: &str, size: f32, samples: usize, mali: bool) -> Option<LongStroke> {
+    let (w, h) = (2048, 2048);
+    let s = session_sized(w, h, 1993)?;
+    if mali {
+        let limits = wgpu::Limits {
+            max_texture_dimension_2d: 16383,
+            max_storage_buffer_binding_size: 256 << 20,
+            max_buffer_size: 2047 << 20,
+            max_storage_buffers_per_shader_stage: 35,
+            max_compute_invocations_per_workgroup: 512,
+            max_compute_workgroup_storage_size: 32 << 10,
+            ..wgpu::Limits::downlevel_defaults()
+        };
+        let gpu = Gpu::headless_limited(limits).ok()?;
+        let mut st = s.shared.lock();
+        st.canvas = None;
+        st.gpu = Some(gpu);
+        st.ensure_canvas();
+        st.canvas.as_mut()?.set_resident_budget(512 * MB);
+    }
+    assert!(pick(&s, brush), "no {brush}");
+    s.set_brush_size(size);
+    s.set_color(0.1, 0.1, 0.1);
+    let gpu = s.shared.lock().gpu.clone()?;
+    let mut p = Probe::new(&gpu, (w, h));
+    p.frame(&s);
+    let began = Instant::now();
+    let pen = |k: usize| {
+        let row = (k / 250) as f32;
+        let along = (k % 250) as f32 / 250.0;
+        let x = if (k / 250).is_multiple_of(2) { 100.0 + along * 1848.0 } else { 1948.0 - along * 1848.0 };
+        PenSample {
+            x,
+            y: 100.0 + (row * 140.0) % 1848.0 + 30.0 * (k as f32 * 0.05).sin(),
+            pressure: 0.5 + 0.4 * (k as f32 * 0.03).sin().abs(),
+            tilt: 0.4,
+            orientation: 0.8,
+            time_ms: k as f64 * 8.0,
+            roll: 0.0,
+        }
+    };
+    let tips = |s: &CanvasSession| s.shared.lock().canvas.as_ref().map_or((0, (0, 0)), |c| c.tip_work());
+    let tip_cap = s.shared.lock().canvas.as_ref()?.tip_work_most(&gpu);
+    let (_, tips_before) = tips(&s);
+    let mut tip_most = 0;
+    s.stroke_begin(PointerKind::Stylus, vec![pen(0)]);
+    let (mut under_way, mut resident) = (Held::default(), (None, None));
+    for k in 1..samples {
+        s.stroke_add(vec![pen(k)]);
+        if k % 2 == 0 {
+            p.frame(&s);
+            tip_most = tip_most.max(tips(&s).0);
+        }
+        if k == 400 {
+            under_way = Held::of(&s);
+            resident.0 = resident_mb();
+            p.most = under_way;
+        }
+        if k > 400 && k % 100 == 0 {
+            resident.1 = resident.1.max(resident_mb());
+        }
+    }
+    let drawing = p.most;
+    let (_, tips_after) = tips(&s);
+    s.stroke_end(vec![]);
+    p.settle(&s, 2000);
+    resident.1 = resident.1.max(resident_mb());
+    assert_eq!(gpu.errors(), 0, "{brush}: GPU errors");
+    Some(LongStroke {
+        under_way,
+        drawing,
+        most: p.most,
+        resident,
+        ms: began.elapsed().as_secs_f64() * 1e3,
+        tip_work: (tip_most, tip_cap),
+        tips: (tips_after.0 - tips_before.0, tips_after.1 - tips_before.1),
+    })
+}
+
+/// Discord (push #4, a Mali-G57 tablet on OpenGL ES): one long line with a small dual brush made
+/// the app's memory grow to nearly 10 GB, and the system closed it. Here one long stroke (2000
+/// samples, 16 s of a pen) of a dual brush laid by its rule and carried from lot to lot (Ironwood)
+/// and of one of wet paint laid in place (Aberdeen), small, on a 2048 square canvas, with the GPU's
+/// own limits and an 8 GB tablet's budget, and held to a Mali-G57's with a small tablet's: the work
+/// its tips are given a render never past what the device allows (a storage binding's, a quarter
+/// of the budget, on OpenGL ES 128 MB of it), its tips laid up to the pen all the while
+/// (nine in ten of their stamps at least); once under way, what the canvas holds (its textures and the
+/// buffers its work takes) grows by no more than 96 MB over the rest of the stroke, and 128 MB with
+/// its end laid: paint laid in place keeps the tiles it reaches, as many as the canvas has at most
+/// (measured, Ironwood: 6 MB, and 30 MB with its end, on the PC; Aberdeen 27 MB on a tablet); and
+/// where the system says the process's resident memory (Android, Linux), that grows by no more than
+/// 256 MB (8 to 26 MB on a tablet). Printed: what each held.
+#[test]
+fn a_long_dual_stroke_s_memory_levels_off() {
+    for (brush, size) in [("Ironwood", 0.1), ("Aberdeen", 0.3)] {
+        for mali in [false, true] {
+            let Some(r) = long_dual_stroke(brush, size, 2000, mali) else { return };
+            let limits = if mali { " (a Mali-G57's limits)" } else { "" };
+            println!("{brush}{limits}: {r:?}, in {:.0} ms", r.ms);
+            let (tip_most, tip_cap) = r.tip_work;
+            assert!(tip_most <= tip_cap, "{brush}: the tips were given {tip_most} work, past the {tip_cap} allowed");
+            let (given, laid) = r.tips;
+            assert!(given > 0 && laid * 10 >= given * 9, "{brush}: tips laid {laid} of {given} stamps");
+            let grew = r.drawing.canvas.saturating_sub(r.under_way.canvas);
+            assert!(grew <= 96, "{brush}: the canvas grew {grew} MB over the stroke");
+            let ended = r.most.canvas.saturating_sub(r.under_way.canvas);
+            assert!(ended <= 128, "{brush}: the canvas grew {ended} MB with the stroke's end");
+            if let (Some(a), Some(b)) = r.resident {
+                assert!(b <= a + 256, "{brush}: the process grew from {a} MB to {b} MB resident");
+            }
+        }
+    }
+}
