@@ -3811,6 +3811,10 @@ pub struct Canvas {
     /// [`RELAY_AT_ONCE`]), and whether one is being laid over several (the picture held meanwhile).
     relay_at_once: std::time::Duration,
     relaying: bool,
+    /// The open stroke was last drawn again from scratch in place of a stroke that no longer stands
+    /// (see [`Canvas::replace_drawn_with_shape`]): laid over several renders, it shows as far as it
+    /// is laid, the picture as it was not held for it.
+    drawn_replaced: bool,
     /// How long a render that shows the canvas records a stroke's stamps (see [`RECORD_MOST`]).
     record_most: std::time::Duration,
     /// The last render that laid a stroke laid again, as sent (its submission, when it was sent, and
@@ -4322,6 +4326,7 @@ impl Canvas {
             joins_synthesis: true,
             relay_at_once: RELAY_AT_ONCE,
             relaying: false,
+            drawn_replaced: false,
             record_most: RECORD_MOST,
             relay_sent: None,
             relay_budget: u64::MAX,
@@ -4993,6 +4998,7 @@ impl Canvas {
     /// Starts a stroke on `layer` (finishing one still open).
     pub fn begin_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
         self.end_stroke();
+        self.drawn_replaced = false;
         self.may_lay_again = true;
         self.second_may_lay_again = true;
         // (another brush may take more or less: its tips find how much the GPU keeps up with anew)
@@ -5205,9 +5211,21 @@ impl Canvas {
         self.laid_count = stamps.len();
     }
 
+    /// Replaces the open stroke, the stroke as drawn, with the stroke of the QuickShape it snapped to
+    /// (`stamps`, and a dual brush's second's), as [`Canvas::replace_shape_stamps`] does; laid over
+    /// several renders (a heavy brush's on a slow GPU), it shows as far as it is laid, the stroke as
+    /// drawn gone at once. The picture held as it was until all of it was laid showed the stroke as
+    /// drawn beside the shape meanwhile, for seconds on a tablet. Moved about after, the shape's
+    /// stroke holds the picture as before: it shows the shape as it was until the new one is laid.
+    pub fn replace_drawn_with_shape(&mut self, stamps: &[Stamp], second: Option<&[Stamp]>) {
+        self.replace_shape_stamps(stamps, second);
+        self.drawn_replaced = !self.measuring;
+    }
+
     /// Replaces the painted outline of a QuickShape. When both tips start over, any queued
     /// tail of the previous outline would be drawn just to be cleared again.
     pub fn replace_shape_stamps(&mut self, stamps: &[Stamp], second: Option<&[Stamp]>) {
+        self.drawn_replaced = false;
         if let Some(second) = second {
             if let Some(active) = self.active.as_mut().filter(|a| a.second.is_some() && !a.pencil)
                 && laid_before(self.laid.as_deref(), stamps, false).is_none()
@@ -6137,14 +6155,23 @@ impl Canvas {
 
     /// Work left for the renders after (`rest`, `relaying` an ended stroke laid again): the picture
     /// held as it was meanwhile where a stroke is being laid again (its end, the rest of it from
-    /// scratch or from where it went back to, of which some is laid), else the stroke shown as far
-    /// as it is laid.
+    /// scratch or from where it went back to, of which some is laid), unless what it was no longer
+    /// stands (see [`Canvas::shows_as_laid`]); else the stroke shown as far as it is laid.
     fn hold_or_catch_up(&mut self, rest: &[Op], relaying: bool) {
-        if holds_picture(rest, relaying) {
+        if holds_picture(rest, relaying) && !self.shows_as_laid(rest) {
             self.relaying = true;
         } else {
             self.catching_up = true;
         }
+    }
+
+    /// Whether the open stroke, drawn again in place of one that no longer stands (see
+    /// [`Canvas::replace_drawn_with_shape`]), shows as far as it is laid with `rest` left to lay:
+    /// once each of its parts has begun again from scratch (until then, the stroke as it was would
+    /// show where it was put back only in part).
+    fn shows_as_laid(&self, rest: &[Op]) -> bool {
+        self.drawn_replaced
+            && !rest.iter().any(|op| matches!(op, Op::Stamps { clear: true, pencil: false, tip: false, .. }))
     }
 
     /// Whether the stamps laid in a stroke's textures are laid only as fast as the GPU gets through
@@ -9467,7 +9494,7 @@ impl Canvas {
         // for the renders after as the work it holds back does: the picture held as it was while a
         // stroke is laid again (see `hold_or_catch_up`)
         if deferred && target_shown && !self.relaying && !self.catching_up {
-            if holds_picture(&self.ops, relay_until.is_some()) {
+            if holds_picture(&self.ops, relay_until.is_some()) && !self.shows_as_laid(&self.ops) {
                 self.relaying = true;
             } else {
                 self.catching_up = true;

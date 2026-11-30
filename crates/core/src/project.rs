@@ -1498,41 +1498,13 @@ impl CanvasSession {
     /// Saves the artwork into `dir` (made if missing): its document, every layer and a thumbnail.
     /// Saves started together run one after the other. An adjustment or transform still open (the
     /// app going into the background) stays open: its layers are saved as they show, and again
-    /// once it ends.
+    /// once it ends. A save that fails says why in the log.
     pub fn save(&self, dir: String) -> Result<(), MobileError> {
-        // a time-lapse frame asked for and not taken yet (the frames stopped), and those on their
-        // way to the disk, kept first: the app may make a video of them next
-        self.keep_time_lapse();
-        let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = Path::new(&dir);
-        let known = saved.known(dir);
-        // the layers that changed read ahead first, the canvas held only a moment at a time (as
-        // the autosave reads them); after a few rounds, whatever is still left is read in the
-        // snapshot's hold
-        let mut ahead = LayersAhead::default();
-        let mut round = 0;
-        let (snapshot, edits) = loop {
-            // (a model's layers are its colour's only while the snapshot is taken: read in its hold)
-            let flat = self.shared.lock().scene.is_none();
-            if flat {
-                self.read_layers_ahead(&mut ahead, dir, &known)?;
-            }
-            let mut guard = self.shared.lock_finished();
-            let st = &mut *guard;
-            st.finish_stroke();
-            let ahead = (flat && st.scene.is_none()).then_some(&mut ahead);
-            let bounded = ahead.is_some() && round < SAVE_READS_AHEAD;
-            // a model saves its colour as the artwork's document
-            if let Some(snapshot) = st.with_colour(|st| st.save_snapshot(dir, &known, ahead, bounded))? {
-                break (snapshot, st.edits());
-            }
-            round += 1;
-        };
-        write_or_keep_changed(self, &mut saved, dir, snapshot, edits)?;
-        self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
-        // saves work again: the autosave's next failure is told
-        self.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
-        Ok(())
+        let saved = self.save_into(Path::new(&dir));
+        if let Err(e) = &saved {
+            log::error!("saving the artwork: {e}");
+        }
+        saved
     }
 
     /// Saves as [`CanvasSession::save`] does, but only when nothing is under way that saving
@@ -1774,6 +1746,44 @@ impl CanvasSession {
 /// What an export made, for its line in the log: the file's bytes.
 pub(crate) fn file_said(path: &str) -> String {
     fs::metadata(path).map_or_else(|_| "no file".to_owned(), |m| format!("{} bytes", m.len()))
+}
+
+impl CanvasSession {
+    /// [`CanvasSession::save`].
+    fn save_into(&self, dir: &Path) -> Result<(), MobileError> {
+        // a time-lapse frame asked for and not taken yet (the frames stopped), and those on their
+        // way to the disk, kept first: the app may make a video of them next
+        self.keep_time_lapse();
+        let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let known = saved.known(dir);
+        // the layers that changed read ahead first, the canvas held only a moment at a time (as
+        // the autosave reads them); after a few rounds, whatever is still left is read in the
+        // snapshot's hold
+        let mut ahead = LayersAhead::default();
+        let mut round = 0;
+        let (snapshot, edits) = loop {
+            // (a model's layers are its colour's only while the snapshot is taken: read in its hold)
+            let flat = self.shared.lock().scene.is_none();
+            if flat {
+                self.read_layers_ahead(&mut ahead, dir, &known)?;
+            }
+            let mut guard = self.shared.lock_finished();
+            let st = &mut *guard;
+            st.finish_stroke();
+            let ahead = (flat && st.scene.is_none()).then_some(&mut ahead);
+            let bounded = ahead.is_some() && round < SAVE_READS_AHEAD;
+            // a model saves its colour as the artwork's document
+            if let Some(snapshot) = st.with_colour(|st| st.save_snapshot(dir, &known, ahead, bounded))? {
+                break (snapshot, st.edits());
+            }
+            round += 1;
+        };
+        write_or_keep_changed(self, &mut saved, dir, snapshot, edits)?;
+        self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
+        // saves work again: the autosave's next failure is told
+        self.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
+        Ok(())
+    }
 }
 
 impl CanvasSession {

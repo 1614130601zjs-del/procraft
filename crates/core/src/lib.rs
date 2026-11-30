@@ -130,6 +130,8 @@ mod quick_menu;
 mod quickshape;
 #[cfg(test)]
 mod quickshape_tests;
+#[cfg(test)]
+mod quickshape_undo_tests;
 mod recolor;
 mod reference_view;
 mod reference_window;

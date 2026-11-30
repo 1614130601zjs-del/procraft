@@ -125,6 +125,9 @@ pub(crate) struct ShapeEdit {
     /// whether it couldn't be.
     provisional: Option<Box<provisional::ShapeProvisional>>,
     provisional_refused: bool,
+    /// Its stroke not laid yet: the canvas's open stroke is still the stroke as drawn (or nothing),
+    /// which its first goes in place of at once (see `Canvas::replace_drawn_with_shape`).
+    unlaid: bool,
 }
 
 /// A shape's stroke being made again on a thread of its own as the shape is dragged about: the
@@ -215,6 +218,7 @@ impl ShapeEdit {
             moved_plots: false,
             provisional: None,
             provisional_refused: false,
+            unlaid: true,
         }
     }
 
@@ -696,7 +700,14 @@ impl State {
         canvas.set_tip(&[]);
         // (a brush engine's dual brush goes on as its first alone)
         let second_copies = second.as_ref().map(|second| crate::guide::mirrored(&guide, second));
-        canvas.replace_shape_stamps(&crate::guide::mirrored(&guide, &first), second_copies.as_deref());
+        let first = crate::guide::mirrored(&guide, &first);
+        // the shape's first stroke goes in place of the stroke as drawn, which no longer shows
+        // while it is laid
+        if self.shape.as_mut().is_some_and(|e| std::mem::replace(&mut e.unlaid, false)) {
+            canvas.replace_drawn_with_shape(&first, second_copies.as_deref());
+        } else {
+            canvas.replace_shape_stamps(&first, second_copies.as_deref());
+        }
         // (all of it shown: nothing more is to come of its last display frame)
         canvas.lay_held();
     }

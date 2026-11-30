@@ -7684,6 +7684,56 @@ fn a_dual_stroke_laid_again_holds_its_picture_until_both_parts_are_laid() {
     assert_ne!(canvas.read_composite(&gpu).unwrap(), before, "never shown laid again");
 }
 
+/// A dual brush's stroke replaced by the QuickShape it snapped to shows as far as the shape is laid,
+/// the stroke as drawn gone once both parts have begun again (see
+/// `Canvas::replace_drawn_with_shape`): here the first render lays its second's start alone, which
+/// holds the picture, and none after it shows the stroke as drawn. Laid over several renders, the
+/// picture held as it was showed the stroke as drawn beside the shape until all of it was laid:
+/// seconds on a tablet (Discord, v0.0.8). The shape moved about after holds its picture until laid,
+/// as before.
+#[test]
+fn a_stroke_replaced_by_its_shape_shows_as_laid_never_as_drawn() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let size = (256, 256);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (_screen, view) = window_target(&gpu, size, format);
+    let target = || shown_on(&view, format, size, procraft_engine::geom::Affine::IDENTITY, None);
+    let (first, second) = wet_dual();
+    let mut doc = Document::new(size.0, size.1);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    canvas.begin_dual_stroke(doc.current(), first, second);
+    canvas.add_second_stamps(&ring(40.0, 20.0, 40));
+    canvas.add_stamps(&ring(40.0, 8.0, 40));
+    canvas.render(&gpu, &mut doc, Some(target()));
+    // the stroke as drawn shows at the ring's left, (88, 128); its middle is bare
+    let drawn = |px: &[u8]| pixel(px, size.0, 88, 128) != pixel(px, size.0, 128, 128);
+    assert!(drawn(&canvas.read_composite(&gpu).unwrap()), "the stroke never showed");
+    // each render records the stamps of one lot alone, and lays no more paint than its least (as
+    // a slow GPU does)
+    canvas.set_record_most(std::time::Duration::ZERO);
+    canvas.set_in_place_rate(Some(1000.0));
+    canvas.replace_drawn_with_shape(&ring(80.0, 8.0, 1200), Some(&ring(80.0, 20.0, 1200)));
+    let (mut renders, mut shown_drawn) = (0, 0);
+    loop {
+        canvas.render(&gpu, &mut doc, Some(target()));
+        renders += 1;
+        shown_drawn += usize::from(drawn(&canvas.read_composite(&gpu).unwrap()));
+        if !(canvas.relaying() || canvas.catching_up()) || renders >= 100 {
+            break;
+        }
+    }
+    println!("laid in {renders} renders, {shown_drawn} of them showing the stroke as drawn");
+    assert!(renders > 3 && renders < 100, "laid in {renders} renders");
+    assert!(shown_drawn <= 1, "{shown_drawn} of {renders} renders showed the stroke as drawn");
+    let laid = canvas.read_composite(&gpu).unwrap();
+    // moved about: the shape as it was shows until the moved one is laid
+    canvas.replace_shape_stamps(&ring(60.0, 8.0, 1200), Some(&ring(60.0, 20.0, 1200)));
+    canvas.render(&gpu, &mut doc, Some(target()));
+    assert!(canvas.relaying(), "the picture let go with the moved shape half laid");
+    assert_eq!(canvas.read_composite(&gpu).unwrap(), laid, "the moved shape shown half laid");
+}
+
 /// A dual brush's second laid again from scratch twice, the second time before the first's going
 /// back to a mark was laid (left to a later render, its stroke's own stamps before it taking that
 /// render's share), comes out as laid whole. The second going back was worked out from the marks
