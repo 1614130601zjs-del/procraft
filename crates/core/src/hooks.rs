@@ -3393,9 +3393,15 @@ pub(crate) mod tests {
         s.use_plugins(Arc::clone(&plugins));
         assert!(plugins.set_on(SOUNDS.to_owned(), true));
         let mut t0 = 0.0;
-        for (turns, tick, end_in) in
-            [(1.04, 0.0, 6.0), (1.1, 5.0, 4.0), (1.0, 4.0, 0.0), (1.12, 0.0, 6.0), (0.8, 0.0, 0.0)]
-        {
+        for (turns, tick, end_in) in [
+            (1.04, 0.0, 6.0),
+            (1.1, 5.0, 4.0),
+            (1.0, 4.0, 0.0),
+            (1.12, 0.0, 6.0),
+            (1.5, 0.0, 0.0),
+            (2.5, 0.0, 0.0),
+            (0.8, 0.0, 0.0),
+        ] {
             for seed in [2, 5] {
                 let hand = Hand { centre: (100.0, 100.0), turns, tick, end_in, seed, ..Hand::small(turns) };
                 let samples: Vec<PenSample> =

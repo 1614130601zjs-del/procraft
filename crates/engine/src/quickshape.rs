@@ -451,27 +451,28 @@ impl Shape {
     }
 
     fn move_axis(&mut self, index: usize, to: Vec2) {
-        let (c, a, b) = self.ellipse_frame();
-        let along = to - c;
-        if self.kind == ShapeKind::Circle {
-            let r = along.length();
-            *self = axes_shape(ShapeKind::Circle, c, Vec2::new(r, 0.0), Vec2::new(0.0, r));
+        if index >= 4 {
             return;
         }
-        // handles 0 and 2 are the first axis's ends, 1 and 3 the second's: the dragged one turns
-        // the ellipse and sets its length, the other keeps its length at a right angle
-        let (first, second) = if index.is_multiple_of(2) {
-            let len = along.length().max(1.0);
-            let sign = if index == 2 { -1.0 } else { 1.0 };
-            let u = along * (sign / len);
-            (u * len, Vec2::new(-u.y, u.x) * b.length())
-        } else {
-            let len = along.length().max(1.0);
-            let sign = if index == 3 { -1.0 } else { 1.0 };
-            let v = along * (sign / len);
-            (Vec2::new(v.y, -v.x) * a.length(), v * len)
-        };
-        *self = axes_shape(ShapeKind::Ellipse, c, first, second);
+        let (_, a, b) = self.ellipse_frame();
+        let Some(&fixed) = self.nodes.get(1 + (index + 2) % 4) else { return };
+        let axis = (to - fixed) * 0.5;
+        let radius = axis.length();
+        if radius < 0.5 {
+            return;
+        }
+        let centre = fixed + axis;
+        // only the dragged axis changes: a circle so dragged becomes an ellipse
+        let across = if index.is_multiple_of(2) { b.length() } else { a.length() };
+        let other = Vec2::new(-axis.y, axis.x) * (a.cross(b).signum() * across / radius);
+        let [middle, handles @ ..] = self.nodes.as_mut_slice() else { return };
+        *middle = centre;
+        for (offset, point) in [to, centre + other, fixed, centre - other].into_iter().enumerate() {
+            if let Some(handle) = handles.get_mut((index + offset) % 4) {
+                *handle = point;
+            }
+        }
+        self.kind = ShapeKind::Ellipse;
     }
 
     fn move_rect_handle(&mut self, index: usize, to: Vec2) {
@@ -561,19 +562,23 @@ pub fn recognise(stroke: &[Vec2]) -> Vec<Shape> {
         let polyline = Shape { kind: ShapeKind::Polyline, nodes: simplify(&pts, CORNER_TOLERANCE * size(&pts)) };
         let oval = fit_oval(&pts);
         let arc = oval.and_then(|oval| arc_of(oval, &pts));
-        let arc_error = arc.as_ref().map_or(f32::MAX, |(a, _)| outline_error(a, &pts));
+        let ellipse = oval
+            .zip(arc.as_ref())
+            .and_then(|(oval, (_, covers))| (*covers >= ROUND_COVERS).then(|| oval_ellipse(oval, first)));
+        let arc_error = arc.as_ref().map_or(f32::MAX, |(a, covers)| {
+            let outline = if *covers >= 1.0 { ellipse.as_ref().unwrap_or(a) } else { a };
+            outline_error(outline, &pts)
+        });
         // a sharp corner counts only where the corners fit clearly better than an even bend: a
         // hand's wobble along an arc can turn as sharply between a few points, but is no corner
         let cornered = || sharp_corner(&pts, &polyline.nodes) && arc_error > 2.0 * outline_error(&polyline, &pts);
         if polyline.nodes.len() >= 3 && (arc_error > 0.04 || cornered()) {
             return vec![polyline, line_of(&pts)];
         }
-        return match (arc, oval) {
-            (Some((_, covers)), Some(oval)) if covers >= ROUND_COVERS => {
-                with_circle(oval_ellipse(oval, pts.first().copied().unwrap_or(oval.centre)))
-            }
-            (Some((a, _)), _) => vec![a, line_of(&pts)],
-            (None, _) => vec![polyline],
+        return match (ellipse, arc) {
+            (Some(ellipse), _) => with_circle(ellipse),
+            (_, Some((a, _))) => vec![a, line_of(&pts)],
+            _ => vec![polyline],
         };
     }
     // closed: an ellipse against the polygon the corners make
@@ -923,7 +928,7 @@ fn fit_arc(pts: &[Vec2]) -> Option<Shape> {
 }
 
 /// The stretch of `oval` the stroke `pts` swept (see [`fit_arc`]), and how much of a whole turn
-/// about its centre that is (at most 1).
+/// about its centre that is.
 fn arc_of(oval: Oval, pts: &[Vec2]) -> Option<(Shape, f32)> {
     let angle = |p: Vec2| (p - oval.centre).y.atan2((p - oval.centre).x);
     let first = angle(*pts.first()?);
@@ -947,7 +952,7 @@ fn arc_of(oval: Oval, pts: &[Vec2]) -> Option<(Shape, f32)> {
         oval.centre + oval.a,
         oval.centre + oval.b,
     ];
-    let covers = ((most - least) / TAU).min(1.0);
+    let covers = (most - least) / TAU;
     nodes.iter().all(|p| p.is_finite()).then_some((Shape { kind: ShapeKind::Arc, nodes }, covers))
 }
 
@@ -1699,6 +1704,17 @@ mod tests {
     }
 
     #[test]
+    fn an_ellipse_that_runs_past_its_start_is_still_an_ellipse() {
+        for turns in [1.03, 1.25, 1.5, 1.8, 2.5] {
+            let mut stroke = hand_round(turns);
+            for _ in 0..2 {
+                assert_eq!(recognise(&stroke)[0].kind, ShapeKind::Ellipse, "{turns} turns");
+                stroke.reverse();
+            }
+        }
+    }
+
+    #[test]
     fn handles_edit_their_shapes() {
         let mut rect = Shape {
             kind: ShapeKind::Rectangle,
@@ -1710,19 +1726,40 @@ mod tests {
         assert_eq!(rect.nodes[0], Vec2::new(0.0, 0.0));
         rect.move_handle(4, Vec2::new(60.0, -10.0));
         assert_eq!(rect.nodes[0].y, -10.0);
-        let mut circle = axes_shape(ShapeKind::Circle, Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0));
-        circle.move_handle(1, Vec2::new(0.0, 30.0));
-        assert!((circle.nodes[1].distance(circle.nodes[0]) - 30.0).abs() < 1e-3);
-        let mut ellipse = axes_shape(ShapeKind::Ellipse, Vec2::ZERO, Vec2::new(40.0, 0.0), Vec2::new(0.0, 20.0));
-        ellipse.move_handle(0, Vec2::new(0.0, 50.0));
-        let (_, a, b) = ellipse.ellipse_frame();
-        assert!((a.length() - 50.0).abs() < 1e-3 && (b.length() - 20.0).abs() < 1e-3 && a.dot(b).abs() < 1e-3);
         let mut line = Shape { kind: ShapeKind::Line, nodes: vec![Vec2::ZERO, Vec2::new(10.0, 0.0)] };
         line.move_handle(1, Vec2::new(5.0, 5.0));
         assert_eq!(line.nodes[1], Vec2::new(5.0, 5.0));
         line.move_handle(9, Vec2::new(5.0, 5.0));
         line.move_handle(0, Vec2::new(f32::NAN, 0.0));
         assert_eq!(line.nodes[0], Vec2::ZERO);
+    }
+
+    /// A handle of an ellipse or a circle dragged: its opposite stays, the centre is half way
+    /// between them, and the other axis keeps its length at a right angle, so a circle becomes an
+    /// ellipse. (The dragged one kept the centre, and a circle grew round it.)
+    #[test]
+    fn dragging_an_ellipse_or_circle_handle_keeps_its_opposite_fixed() {
+        for kind in [ShapeKind::Ellipse, ShapeKind::Circle] {
+            let ry = if kind == ShapeKind::Circle { -40.0 } else { -20.0 };
+            let shape = axes_shape(kind, Vec2::new(90.0, 70.0), Vec2::new(40.0, 0.0), Vec2::new(0.0, ry));
+            let before = shape.handles();
+            for index in 0..4 {
+                let mut edited = shape.clone();
+                let to = before[index] + Vec2::new(19.0, 8.0);
+                edited.move_handle(index, to);
+                assert_eq!(edited.kind, ShapeKind::Ellipse, "{kind:?} by handle {index}");
+                let after = edited.handles();
+                let opposite = (index + 2) % 4;
+                assert_eq!(after[index], to);
+                assert_eq!(after[opposite], before[opposite]);
+                let (c, a, b) = edited.ellipse_frame();
+                assert_eq!(c, (to + after[opposite]) * 0.5);
+                assert!(a.dot(b).abs() < 1e-3 && a.cross(b) < 0.0);
+                let next = (index + 1) % 4;
+                let across = before[next].distance(shape.nodes[0]);
+                assert!((after[next].distance(c) - across).abs() < 1e-3);
+            }
+        }
     }
 
     #[test]

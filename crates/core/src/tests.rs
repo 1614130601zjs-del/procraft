@@ -8225,18 +8225,29 @@ fn a_held_stroke_snaps_to_a_shape_and_is_edited() {
     s.stroke_end(vec![]);
     // still open, and undo is there for it
     assert!(s.info().can_undo);
-    // shown as a circle, then a handle dragged
+    // shown as a circle, then a handle dragged: the opposite handle stays where it was and the
+    // other axis keeps its length, so the circle becomes an ellipse
     let circle = s.quickshape_choose(QuickShapeKind::Circle).unwrap();
     assert_eq!(circle.kind, QuickShapeKind::Circle);
     let moved = s.quickshape_move_handle(0, 190.0, 100.0).unwrap();
     assert!((moved.handles[0] - 190.0).abs() < 1.0, "{:?}", moved.handles);
+    assert_eq!(moved.kind, QuickShapeKind::Ellipse);
+    let (fixed_x, fixed_y) = (circle.handles[4], circle.handles[5]);
+    assert!(
+        (moved.handles[4] - fixed_x).abs() < 0.5 && (moved.handles[5] - fixed_y).abs() < 0.5,
+        "{:?}",
+        moved.handles
+    );
     s.quickshape_done();
     assert!(s.quickshape_info().is_none());
-    // the circle's edge is painted, its middle is not
-    assert_eq!(pixel(&s, 10, 100)[0], 0);
-    assert_eq!(pixel(&s, 100, 100), [255, 255, 255, 255]);
-    s.undo();
+    // the ellipse's edge is painted where the opposite handle stayed, its middle is not, and it
+    // reaches no further left than that (grown about its centre, it reached x = 10)
+    let (edge, middle) = (fixed_x.round() as u32, ((fixed_x + 190.0) / 2.0).round() as u32);
+    assert_eq!(pixel(&s, edge, 100)[0], 0);
+    assert_eq!(pixel(&s, middle, 100), [255, 255, 255, 255]);
     assert_eq!(pixel(&s, 10, 100), [255, 255, 255, 255]);
+    s.undo();
+    assert_eq!(pixel(&s, edge, 100), [255, 255, 255, 255]);
     // a scribble too short to be anything does not snap
     s.stroke_begin(PointerKind::Finger, vec![sample(10.0, 10.0, 0.0)]);
     assert!(s.quickshape_hold().is_none());
