@@ -2314,6 +2314,85 @@ fn an_adjustment_painted_on_shows_only_where_painted_and_clone_copies() {
     assert!(canvas.can_undo());
 }
 
+/// Strokes painting an adjustment on go into one mask, so the adjustment set after them reaches
+/// every one; each is a step of the mask's, not the canvas's, undone and redone on its own, and one
+/// taken back as it goes leaves the mask as it was. The edit's end keeps it all as one step.
+#[test]
+fn strokes_painting_an_adjustment_on_share_one_mask_and_step_one_at_a_time() {
+    use procraft_gpu::Filter;
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let mut doc = Document::new(64, 64);
+    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+    let layer = doc.current();
+    let mut paint = StrokeStyle::new(StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0);
+    paint.hardness = 1.0;
+    canvas.begin_stroke(layer, paint);
+    canvas.add_stamps(&[dot(Vec2::new(16.0, 32.0), 10.0), dot(Vec2::new(48.0, 32.0), 10.0)]);
+    canvas.end_stroke();
+    canvas.render(&gpu, &mut doc, None);
+    let steps = canvas.undo_steps();
+    let darker = |brightness| Filter::Hsb { hue: 0.0, saturation: 1.0, brightness };
+    let mut white = StrokeStyle::new(StrokeTool::Paint, [1.0, 1.0, 1.0], 1.0);
+    white.hardness = 1.0;
+    let both = |canvas: &mut Canvas, doc: &mut Document, brightness| {
+        canvas.set_filter(darker(brightness));
+        canvas.render(&gpu, doc, None);
+        let px = canvas.read_layer(&gpu, layer).unwrap();
+        (pixel(&px, 64, 16, 32), pixel(&px, 64, 48, 32))
+    };
+    let (red, black) = ([255, 0, 0, 255], [0, 0, 0, 255]);
+    canvas.begin_transform(layer);
+    canvas.begin_pencil();
+    // the left painted on at half the brightness, the right with it all the way down: both dark
+    canvas.set_filter(darker(-0.5));
+    canvas.begin_pencil_stroke(layer, white);
+    canvas.add_stamps(&[dot(Vec2::new(16.0, 32.0), 4.0)]);
+    canvas.end_stroke();
+    let (half, _) = both(&mut canvas, &mut doc, -0.5);
+    assert!(half != red && half != black, "{half:?}");
+    canvas.begin_pencil_stroke(layer, white);
+    canvas.add_stamps(&[dot(Vec2::new(48.0, 32.0), 4.0)]);
+    canvas.end_stroke();
+    assert_eq!(both(&mut canvas, &mut doc, -1.0), (black, black), "the left kept the brightness it was painted at");
+    assert_eq!(canvas.pencil_steps(), (2, 0));
+    assert_eq!(canvas.undo_steps(), steps, "a stroke painting it on made a step of the canvas's");
+    assert!(canvas.pencil_step_name(true).is_none());
+    // the right undone alone, and redone
+    canvas.pencil_undo();
+    assert_eq!(both(&mut canvas, &mut doc, -1.0), (black, red));
+    assert_eq!(canvas.pencil_steps(), (1, 1));
+    canvas.pencil_redo();
+    assert_eq!(both(&mut canvas, &mut doc, -1.0), (black, black));
+    assert_eq!(canvas.pencil_steps(), (2, 0));
+    // taken back as it goes: as it was
+    canvas.pencil_undo();
+    canvas.begin_pencil_stroke(layer, white);
+    canvas.add_stamps(&[dot(Vec2::new(48.0, 32.0), 4.0)]);
+    canvas.cancel_stroke();
+    assert_eq!(both(&mut canvas, &mut doc, -1.0), (black, red));
+    assert_eq!(canvas.pencil_steps(), (1, 1));
+    assert!(!canvas.pencil_bare());
+    // undone to nothing: bare, its steps to redo
+    canvas.pencil_undo();
+    assert_eq!(both(&mut canvas, &mut doc, -1.0), (red, red));
+    assert!(canvas.pencil_bare());
+    canvas.pencil_redo();
+    canvas.pencil_redo();
+    assert_eq!(both(&mut canvas, &mut doc, -0.5).0, half);
+    // kept: one step
+    canvas.end_transform(true);
+    canvas.render(&gpu, &mut doc, None);
+    assert_eq!(canvas.undo_steps(), steps + 1);
+    assert_eq!(canvas.pencil_steps(), (0, 0));
+    let px = canvas.read_layer(&gpu, layer).unwrap();
+    assert_eq!((pixel(&px, 64, 16, 32), pixel(&px, 64, 48, 32)), (half, half));
+    canvas.undo();
+    canvas.render(&gpu, &mut doc, None);
+    let px = canvas.read_layer(&gpu, layer).unwrap();
+    assert_eq!((pixel(&px, 64, 16, 32), pixel(&px, 64, 48, 32)), (red, red));
+}
+
 #[test]
 fn a_stamps_colour_shift_turns_its_hue() {
     let Some(gpu) = gpu() else { return };

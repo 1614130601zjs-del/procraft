@@ -8083,6 +8083,193 @@ fn an_adjustment_painted_on_and_clone() {
     assert!(pixel(&s, 70, 60)[1] > both[1] && pixel(&s, 70, 60)[1] < 255, "{:?}", pixel(&s, 70, 60));
 }
 
+/// Painting an adjustment on paints one mask for all its strokes: the sliders moved after two
+/// strokes painted at different values change both alike, undo and redo take back and bring back a
+/// stroke at a time with the adjustment still open, and it ends kept as one step or put back whole.
+#[test]
+fn every_stroke_painting_an_adjustment_on_follows_its_sliders() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(100, 100) else { return };
+    s.set_brush_size(0.4);
+    s.set_color(1.0, 0.0, 0.0);
+    let dab = |x: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 50.0, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    dab(30.0);
+    dab(70.0);
+    let red = [255, 0, 0, 255];
+    let both = |s: &CanvasSession| (pixel(s, 30, 50), pixel(s, 70, 50));
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_pencil(true);
+    // the first stroke at a sixth of a turn, the second at a third
+    s.adjustment_hsb(0.5 + 1.0 / 6.0, 0.5, 0.5);
+    dab(30.0);
+    let sixth = pixel(&s, 30, 50);
+    s.adjustment_hsb(0.5 + 1.0 / 3.0, 0.5, 0.5);
+    dab(70.0);
+    let (first, second) = both(&s);
+    println!("red {red:?}, a sixth of a turn {sixth:?}; then a third: first stroke {first:?}, second {second:?}");
+    assert_ne!(sixth, red, "the first stroke changed nothing");
+    assert_ne!(second, sixth, "the hue moved nothing");
+    // both show the hue as it is now, the first stroke too
+    assert_eq!(first, second, "the first stroke kept the hue it was painted at");
+    // and follow it on
+    s.adjustment_hsb(0.5 - 1.0 / 3.0, 0.5, 0.5);
+    let (first, back) = both(&s);
+    println!("a third of a turn back: first stroke {first:?}, second {back:?}");
+    assert_ne!(back, second);
+    assert_eq!(first, back, "the first stroke didn't follow the hue");
+    // undo takes back the last stroke only, and the adjustment stays open; redo brings it back
+    s.undo();
+    assert_eq!(both(&s), (back, red));
+    assert!(s.is_adjusting());
+    s.redo();
+    assert_eq!(both(&s), (back, back));
+    // both undone, the step before the adjustment is undone next (the red at 70), it still open
+    s.undo();
+    s.undo();
+    assert_eq!(both(&s), (red, red));
+    s.undo();
+    assert_eq!(both(&s), (red, [255, 255, 255, 255]));
+    assert!(s.is_adjusting());
+    s.redo();
+    assert_eq!(both(&s), (red, red));
+    // two strokes again, kept: one step
+    dab(30.0);
+    dab(70.0);
+    assert_eq!(both(&s), (back, back));
+    s.adjustment_end(true);
+    assert_eq!(both(&s), (back, back));
+    s.undo();
+    assert_eq!(both(&s), (red, red), "keeping it wasn't one step");
+    s.redo();
+    assert_eq!(both(&s), (back, back));
+    // cancelled, every stroke goes
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_pencil(true);
+    s.adjustment_hsb(0.5 + 1.0 / 6.0, 0.5, 0.5);
+    dab(30.0);
+    dab(70.0);
+    assert_ne!(both(&s), (back, back));
+    s.adjustment_end(false);
+    assert_eq!(both(&s), (back, back), "cancelling left strokes painted on");
+}
+
+/// Painting an adjustment on, Preview held shows the layer as it was under every stroke, through an
+/// undo and a redo of one too; let go, the adjustment again; Apply while it is held keeps the
+/// adjustment over every stroke, as one step.
+#[test]
+fn preview_held_while_painting_an_adjustment_on_shows_the_layer_as_it_was() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(100, 100) else { return };
+    s.set_brush_size(0.4);
+    s.set_color(1.0, 0.0, 0.0);
+    let dab = |x: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 50.0, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    dab(30.0);
+    dab(70.0);
+    let red = [255, 0, 0, 255];
+    let both = |s: &CanvasSession| (pixel(s, 30, 50), pixel(s, 70, 50));
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_pencil(true);
+    s.adjustment_hsb(0.5 + 1.0 / 3.0, 0.5, 0.5);
+    dab(30.0);
+    dab(70.0);
+    let (turned, _) = both(&s);
+    assert_ne!(turned, red);
+    assert_eq!(both(&s), (turned, turned));
+    s.adjustment_preview(true);
+    assert_eq!(both(&s), (red, red));
+    s.undo();
+    assert_eq!(both(&s), (red, red), "an undo showed the adjustment with Preview held");
+    s.redo();
+    assert_eq!(both(&s), (red, red), "a redo showed the adjustment with Preview held");
+    s.adjustment_preview(false);
+    assert_eq!(both(&s), (turned, turned));
+    s.adjustment_preview(true);
+    s.adjustment_apply();
+    assert!(!s.adjustment_shown().preview);
+    assert_eq!(both(&s), (turned, turned), "Apply with Preview held kept the layer as it was");
+    // (open again on what it kept, nothing changed: put back, it leaves that as it is)
+    s.adjustment_end(false);
+    assert_eq!(both(&s), (turned, turned));
+    s.undo();
+    assert_eq!(both(&s), (red, red));
+}
+
+/// Painting an adjustment on, each stroke's step keeps the mask only where the stroke reached (on a
+/// 64 pixel grid), not the canvas's whole mask; no more steps than the history holds are kept, and
+/// the strokes whose steps were let go stay painted on as undo takes back the rest. A stroke taken
+/// back as it is drawn (a second finger landing) comes off the mask alone.
+#[test]
+fn painting_an_adjustment_on_keeps_only_what_each_stroke_reached_to_undo_it() {
+    use crate::adjust_menu::Adjustment;
+    // the canvas four times the window
+    let Some(s) = session(2048, 512) else { return };
+    s.set_brush_size(0.1);
+    s.set_color(1.0, 0.0, 0.0);
+    let dab = |x: f32| {
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 256.0, 0.0)]);
+        s.stroke_end(vec![]);
+    };
+    let spots = [50.0, 150.0, 250.0, 350.0, 450.0];
+    for x in spots {
+        dab(x);
+    }
+    let red = [255, 0, 0, 255];
+    let at = |s: &CanvasSession, x: f32| pixel(s, (x * 4.0) as u32, 1024);
+    assert!(spots.iter().all(|&x| at(&s, x) == red));
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_pencil(true);
+    s.adjustment_hsb(0.5 + 1.0 / 3.0, 0.5, 0.5);
+    dab(spots[0]);
+    let turned = at(&s, spots[0]);
+    assert_ne!(turned, red);
+    let (reached, bytes) = {
+        let st = s.shared.lock();
+        let canvas = st.canvas.as_ref().unwrap();
+        (canvas.last_stroke().unwrap().0, canvas.pencil_history_bytes())
+    };
+    // what the stroke reached grown out to the grid, at most 8 bytes a pixel (half floats)
+    let grid = |lo: i32, hi: i32| (hi + 63).div_euclid(64) * 64 - lo.div_euclid(64) * 64;
+    let most = grid(reached.x0, reached.x1) as u64 * grid(reached.y0, reached.y1) as u64 * 8;
+    let mask = 2048 * 2048 * 8;
+    println!("reached {reached:?}: its step keeps {bytes} bytes, at most {most}; the whole mask {mask}");
+    assert!(bytes > 0 && bytes <= most, "{bytes} kept for a stroke reaching {reached:?}");
+    assert!(bytes * 64 < mask, "{bytes} of {mask}");
+    // a stroke taken back as it goes leaves the mask as it was
+    s.stroke_begin(PointerKind::Finger, vec![sample(spots[1], 256.0, 0.0)]);
+    s.stroke_cancel();
+    assert_eq!((at(&s, spots[0]), at(&s, spots[1])), (turned, red));
+    // the history holding three steps: two strokes' let go, the newest three undone one by one
+    s.shared.lock().canvas.as_mut().unwrap().keep_steps(3);
+    for &x in &spots[1..] {
+        dab(x);
+    }
+    assert!(spots.iter().all(|&x| at(&s, x) == turned));
+    assert_eq!(s.shared.lock().canvas.as_ref().unwrap().pencil_steps(), (3, 0));
+    let kept = s.shared.lock().canvas.as_ref().unwrap().pencil_history_bytes();
+    println!("five strokes, three steps kept: {kept} bytes");
+    assert!(kept <= 3 * most, "{kept}");
+    for (n, &x) in spots.iter().enumerate().rev().take(3) {
+        s.undo();
+        assert_eq!(at(&s, x), red, "stroke {n} not undone");
+    }
+    // the two let go stay, and undo leaves them (and what came before) as they are
+    s.undo();
+    let shown: Vec<_> = spots.iter().map(|&x| at(&s, x)).collect();
+    assert_eq!(shown, [turned, turned, red, red, red]);
+    assert!(s.is_adjusting());
+    s.redo();
+    assert_eq!(at(&s, spots[2]), turned);
+    s.adjustment_end(true);
+    let shown: Vec<_> = spots.iter().map(|&x| at(&s, x)).collect();
+    assert_eq!(shown, [turned, turned, turned, red, red]);
+}
+
 #[test]
 fn newspaper_halftone_is_grey() {
     let Some(s) = session(100, 100) else { return };
@@ -20485,10 +20672,28 @@ fn a_studio_slider_swept_draws_only_the_newest_sample_stroke_and_stays_quick() {
          now: {drawn} drawn (the last: {last}), {after:?} after; the slider's calls: middle {middle:?}, most {:?}",
         sorted.last()
     );
-    // the newest ask to arrive is drawn (with the settings as they are then), and few others. On a
-    // busy machine the asks' threads can arrive out of step order, so the last step's own ask may
-    // be the one that gives way: that one is told by `last`, printed above, not asserted
-    assert!(*drawn >= 1 && *drawn <= 20, "{drawn} {last}");
+    // the newest ask to arrive is drawn (with the settings as they are then). On a busy machine the
+    // asks' threads can arrive out of step order, so the last step's own ask may be the one that
+    // gives way: that one is told by `last`, printed above, not asserted. How many of these paced
+    // asks are drawn goes by how quick a stroke is against the steps 2 ms apart, so it isn't
+    // bounded here: on a quick GPU (strokes of 3 to 6 ms) 23 to 30 of the 41 were, nothing piling
+    // up; the asks let go at once below tell the newest-only drawing whatever the GPU
+    assert!(*drawn >= 1, "{drawn} {last}");
+    // 41 asks let go together, quicker than any GPU draws a stroke: the newest alone is drawn (the
+    // first to take its turn too, should it have taken it before the others had asked)
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(41));
+    let at_once: Vec<_> = (0..41)
+        .map(|_| {
+            let (asker, gate) = (std::sync::Arc::clone(&s), std::sync::Arc::clone(&gate));
+            std::thread::spawn(move || {
+                gate.wait();
+                asker.studio_preview(1060, 324).is_some()
+            })
+        })
+        .collect();
+    let burst = at_once.into_iter().map(|h| h.join().unwrap_or(false)).filter(|&d| d).count();
+    eprintln!("41 asked at once: {burst} drawn");
+    assert!((1..=2).contains(&burst), "{burst} of 41 asked at once drawn");
     // nothing piles up: done within two strokes' time of the last step, or (on a machine busy
     // enough to slow every stroke) at least four times sooner than the old way, timed alongside
     assert!(
@@ -29061,6 +29266,40 @@ fn the_gaussian_blur_painted_on_reads_its_pyramid_and_on_the_layer_its_sigma() {
     assert_eq!(s.shared.lock().last_filter, Some(Filter::Blur { sigma: gaussian_blur_sigma(0.2) }));
     s.adjustment_pencil(true);
     assert_eq!(s.shared.lock().last_filter, Some(Filter::PyramidBlur { amount: 0.6 }));
+    s.adjustment_end(false);
+}
+
+/// The tester's pictures of the reference: painted on (Pencil), the colour adjustments start where
+/// their first strokes show, not at none: Hue, Saturation, Brightness at a hue of 30%; Color
+/// Balance's midtones a quarter towards cyan and magenta and a quarter towards blue (shadows and
+/// highlights left at none), shown on the midtones; Curves' all-channels curve lifted through two
+/// points. Back on the layer, each starts again at none.
+#[test]
+fn the_colour_adjustments_painted_on_start_where_their_strokes_show() {
+    use crate::adjust_menu::Adjustment;
+    let Some(s) = session(64, 64) else { return };
+    s.adjustment_start(Adjustment::Hsb);
+    assert_eq!(s.adjustment_shown().hsb, vec![0.5, 0.5, 0.5]);
+    s.adjustment_pencil(true);
+    assert_eq!(s.adjustment_shown().hsb, vec![0.3, 0.5, 0.5]);
+    s.adjustment_pencil(false);
+    assert_eq!(s.adjustment_shown().hsb, vec![0.5, 0.5, 0.5]);
+    s.adjustment_end(false);
+
+    s.adjustment_start(Adjustment::ColorBalance);
+    s.adjustment_balance_tone(2);
+    s.adjustment_pencil(true);
+    let shown = s.adjustment_shown();
+    assert_eq!(shown.balance_tone, 1);
+    assert_eq!(shown.balance, vec![0.5, 0.5, 0.5, 0.25, 0.25, 0.75, 0.5, 0.5, 0.5]);
+    s.adjustment_end(false);
+
+    s.adjustment_start(Adjustment::Curves);
+    s.adjustment_pencil(true);
+    let shown = s.adjustment_shown();
+    assert_eq!(shown.curve_channel, 0);
+    assert_eq!(shown.curves.first(), Some(&vec![0.0, 0.0, 0.28, 0.45, 0.75, 0.9, 1.0, 1.0]));
+    assert!(shown.curves.iter().skip(1).all(|c| c == &vec![0.0, 0.0, 1.0, 1.0]), "{:?}", shown.curves);
     s.adjustment_end(false);
 }
 

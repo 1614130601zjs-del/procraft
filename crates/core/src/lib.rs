@@ -1836,6 +1836,9 @@ impl State {
     }
 }
 
+/// What undo calls a stroke painting an adjustment on.
+pub(crate) const FILTER_STROKE: &str = "Filter stroke";
+
 /// Ends the canvas's open stroke with `builder`'s final stamps: a painted or erased stroke is
 /// redrawn once in its final form (end taper); a smudge, which has already changed the layer, and
 /// an adjustment painted on, which adds to its mask, only get the stamps not drawn yet.
@@ -1849,7 +1852,7 @@ fn close_stroke(
     canvas.name_next_step(match canvas.stroke_tool() {
         Some(StrokeTool::Erase) => "Erase stroke",
         Some(StrokeTool::Smudge) => "Smudge stroke",
-        _ if canvas.is_pencil() => "Filter stroke",
+        _ if canvas.is_pencil() => FILTER_STROKE,
         _ => "Paint stroke",
     });
     lay_stroke(canvas, builder, second, guide);
@@ -3518,8 +3521,8 @@ impl CanvasSession {
         st.filling = None;
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.cancel_stroke();
-            // what it painted on is in the adjustment's mask: start that again
-            st.restart_painted_on(None);
+            // what it painted on comes off the adjustment's mask
+            st.redraw_painted_on();
             self.shared.frame(st);
         }
     }
@@ -4067,6 +4070,10 @@ impl CanvasSession {
 
     /// Undoes the last step (cloning, the source going back too); returns its name.
     fn undo_step(&self) -> Option<String> {
+        // painting an adjustment on, its last stroke
+        if let Some(name) = self.step_painted_on(true) {
+            return name;
+        }
         // cloning, the source goes back to where it was before the stroke
         self.shared.lock().adjust.puck_step(true);
         self.edit(true);
@@ -4135,6 +4142,9 @@ impl CanvasSession {
 
     /// Redoes the last step undone (cloning, the source going forward too); returns its name.
     fn redo_step(&self) -> Option<String> {
+        if let Some(name) = self.step_painted_on(false) {
+            return name;
+        }
         self.shared.lock().adjust.puck_step(false);
         self.edit(false);
         self.shared.lock().canvas.as_deref().and_then(Canvas::undo_name_ahead)
@@ -4206,7 +4216,7 @@ impl CanvasSession {
             can_undo: path_undo
                 || st.plugin_steps().is_some_and(|(undo, _)| undo)
                 || st.liquify_open()
-                || st.canvas.as_deref().is_some_and(Canvas::can_undo)
+                || st.canvas_can_step(true)
                 || st.crop_undo.is_some()
                 || st.shape.is_some()
                 || st.adjust.touched()
@@ -4222,7 +4232,7 @@ impl CanvasSession {
             } else {
                 st.shape.as_deref().map_or_else(
                     || {
-                        st.canvas.as_deref().is_some_and(Canvas::can_redo)
+                        st.canvas_can_step(false)
                             || st.crop_redo_ready()
                             || st.shape_to_redo()
                             || st.liquify_redo_ready()
@@ -4262,9 +4272,10 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
-        // painting an adjustment on, undo and redo step through the strokes and it stays open
+        // painting an adjustment on (cloning, or painted nowhere: see `step_painted_on`), undo and
+        // redo step through the canvas's steps and it stays open
         if st.adjusting && st.pencil {
-            st.restart_painted_on(Some(f));
+            st.restart_painted_on(f);
             st.flush();
             st.revision += 1;
             self.shared.frame(st);

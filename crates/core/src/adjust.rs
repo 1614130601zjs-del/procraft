@@ -190,6 +190,8 @@ const CLONE_BRUSH: (usize, usize) = (3, 0);
 /// pixels).
 pub(crate) const MOTION_DRAG_PT: f32 = 500.0;
 const MOTION_LENGTH_PX: f32 = 256.0;
+/// Nothing sharpened: the layer as it was, shown while Preview is held.
+const AS_IT_WAS: Filter = Filter::Sharpen { amount: 0.0 };
 
 impl State {
     /// A stroke that paints the adjustment on, with the paint brush (white into the mask). Cloning,
@@ -232,49 +234,71 @@ impl State {
         self.redraw_painted_on();
     }
 
-    /// Keeps the stroke just painted on as its own undo step, and goes on with the adjustment.
+    /// The filter the adjustment shows: its own, or the layer as it was while Preview is held.
+    fn shown_filter(&self) -> Option<Filter> {
+        if self.adjust.previewing() { Some(AS_IT_WAS) } else { self.last_filter }
+    }
+
+    /// Cloning, keeps the stroke just painted as its own undo step, and goes on cloning (each
+    /// stroke copies from where its source was). An adjustment painted on keeps its strokes in its
+    /// mask, each a step of the mask's, its values reaching all of them, until it ends.
     pub(crate) fn bake_painted_on(&mut self) {
-        if !(self.adjusting && self.pencil) {
+        if !(self.adjusting && self.pencil && self.cloning) {
             return;
         }
-        let current = self.doc.current();
+        let (current, shown) = (self.doc.current(), self.shown_filter());
         if let Some(canvas) = self.canvas.as_mut() {
+            canvas.name_next_step(crate::FILTER_STROKE);
             canvas.end_transform(true);
             canvas.begin_transform(current);
             canvas.begin_pencil();
-            if let Some(filter) = self.last_filter {
+            if let Some(filter) = shown {
                 canvas.set_filter(filter);
             }
         }
     }
 
-    /// Drops what was painted on since the last stroke kept, runs `between` (an undo or redo),
-    /// and goes on with the adjustment.
-    pub(crate) fn restart_painted_on(&mut self, between: Option<fn(&mut Canvas)>) {
+    /// Drops what was painted on since the last stroke kept (cloning) or since the adjustment was
+    /// painted on (nothing, when it is painted nowhere), runs `between` (an undo or redo), and goes
+    /// on with the adjustment.
+    pub(crate) fn restart_painted_on(&mut self, between: fn(&mut Canvas)) {
         if !(self.adjusting && self.pencil) {
             return;
         }
-        let current = self.doc.current();
+        let (current, shown) = (self.doc.current(), self.shown_filter());
         if let Some(canvas) = self.canvas.as_mut() {
             canvas.end_transform(false);
-            if let Some(f) = between {
-                f(canvas);
-            }
+            between(canvas);
             canvas.begin_transform(current);
             canvas.begin_pencil();
-            if let Some(filter) = self.last_filter {
+            if let Some(filter) = shown {
                 canvas.set_filter(filter);
             }
         }
     }
 
-    /// Draws the adjustment again after more of it was painted on.
+    /// Draws the adjustment again after more of it was painted on (or less): the layer as it was
+    /// while Preview is held.
     pub(crate) fn redraw_painted_on(&mut self) {
         if self.pencil
-            && let (Some(filter), Some(canvas)) = (self.last_filter, self.canvas.as_mut())
+            && let (Some(filter), Some(canvas)) = (self.shown_filter(), self.canvas.as_mut())
         {
             canvas.set_filter(filter);
         }
+    }
+
+    /// Whether undo (`undo`), or redo, has a step on the canvas: painting an adjustment on (not
+    /// cloning), a stroke of its mask's, or the canvas's own while it is painted nowhere (see
+    /// [`CanvasSession::step_painted_on`]).
+    pub(crate) fn canvas_can_step(&self, undo: bool) -> bool {
+        let Some(canvas) = self.canvas.as_deref() else { return false };
+        let own = if undo { canvas.can_undo() } else { canvas.can_redo() };
+        if !(self.adjusting && self.pencil) || self.cloning {
+            return own;
+        }
+        let (back, ahead) = canvas.pencil_steps();
+        let left = if undo { back } else { ahead };
+        left > 0 || (own && canvas.pencil_bare())
     }
 
     /// Ends an open adjustment: `commit` keeps it as one undo step, otherwise the layer goes back.
@@ -792,8 +816,7 @@ impl CanvasSession {
             self.shared.frame(st);
             return;
         }
-        // nothing sharpened is the layer as it was
-        let filter = if original { Some(Filter::Sharpen { amount: 0.0 }) } else { st.last_filter };
+        let filter = if original { Some(AS_IT_WAS) } else { st.last_filter };
         if let (Some(f), Some(canvas)) = (filter, st.canvas.as_mut()) {
             canvas.set_filter(f);
             self.shared.frame(st);
@@ -806,6 +829,38 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    /// Painting an adjustment on (not cloning, whose strokes are the canvas's steps): undo takes
+    /// its last stroke back off its mask, redo paints the last taken back again, and it stays open;
+    /// returns that step's name. None when it isn't painted on, or with no stroke to step and the
+    /// adjustment painted nowhere: then the canvas's own step is taken, and painting on goes on
+    /// after it (see `CanvasSession::edit`). Strokes still painted on whose steps the history let
+    /// go stay as they are.
+    pub(crate) fn step_painted_on(&self, undo: bool) -> Option<Option<String>> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if !(st.adjusting && st.pencil) || st.cloning {
+            return None;
+        }
+        st.finish_stroke();
+        let canvas = st.canvas.as_mut()?;
+        let (back, ahead) = canvas.pencil_steps();
+        let left = if undo { back } else { ahead };
+        if left == 0 {
+            return if canvas.pencil_bare() { None } else { Some(None) };
+        }
+        if undo {
+            canvas.pencil_undo();
+        } else {
+            canvas.pencil_redo();
+        }
+        st.redraw_painted_on();
+        st.flush();
+        st.revision += 1;
+        let name = st.canvas.as_deref().and_then(|c| c.pencil_step_name(!undo));
+        self.shared.frame(st);
+        Some(name)
+    }
+
     /// Perspective blur of `kind`, `amount` (0..1) of it, from `origin` (canvas pixels; none for
     /// the canvas's middle); directional, towards `arrow` (a canvas angle, radians).
     pub(crate) fn adjust_perspective(&self, kind: PerspectiveKind, amount: f32, origin: Option<[f32; 2]>, arrow: f32) {

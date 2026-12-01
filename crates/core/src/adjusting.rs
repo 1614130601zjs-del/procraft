@@ -21,6 +21,12 @@ use crate::gradients::Gradients;
 /// Painted on, bloom starts smaller and burns more.
 const PENCIL_BLOOM_SIZE: f32 = 0.335;
 const PENCIL_BLOOM_BURN: f32 = 0.57;
+/// Painted on (Pencil), the colour adjustments start where their first strokes show: the hue a
+/// fifth of the way round back (30%), the midtones' balance a quarter towards cyan and magenta and
+/// a quarter towards blue, the curve lifted through two points (as the tester's pictures show).
+const PENCIL_HSB: [f32; 3] = [0.3, 0.5, 0.5];
+const PENCIL_MIDTONES: [f32; 3] = [0.25, 0.25, 0.75];
+const PENCIL_CURVE: [(f32, f32); 4] = [(0.0, 0.0), (0.28, 0.45), (0.75, 0.9), (1.0, 1.0)];
 /// How close (0..1) a curve's point may come to its neighbours.
 const CURVE_GAP: f32 = 0.01;
 /// The clone source's ring (points from its centre), and how far off it a touch still takes it.
@@ -225,6 +231,11 @@ impl Adjusting {
     /// The adjustment open, and whether it is painted on (Pencil).
     pub(crate) fn open(&self) -> Option<(Adjustment, bool)> {
         self.open.map(|a| (a, self.pencil))
+    }
+
+    /// Whether Preview is held on the adjustment open: the layer shows as it was.
+    pub(crate) fn previewing(&self) -> bool {
+        self.open.is_some() && self.preview
     }
 
     /// One open as if begun (for the touches' tests, which have no canvas to begin it on).
@@ -918,6 +929,26 @@ impl CanvasSession {
         }
         self.adjust_pencil();
         self.adjusting(|a, _| a.pencil = true);
+        // the colour adjustments start where their first strokes show, as the others start at an
+        // amount of their own
+        match open {
+            Adjustment::Hsb => self.change_adjustment(|a, _| a.hsb = PENCIL_HSB),
+            Adjustment::ColorBalance => self.change_adjustment(|a, _| {
+                a.balance = [0.5; 9];
+                if let Some(midtones) = a.balance.get_mut(3..6) {
+                    midtones.copy_from_slice(&PENCIL_MIDTONES);
+                }
+                a.balance_tone = 1;
+            }),
+            Adjustment::Curves => self.change_adjustment(|a, _| {
+                a.curves = std::array::from_fn(|_| straight());
+                if let Some(all) = a.curves.first_mut() {
+                    *all = PENCIL_CURVE.to_vec();
+                }
+                a.curve_channel = 0;
+            }),
+            _ => {}
+        }
         let Some(amount) = adjustment_pencil_amount(open) else { return };
         if open == Adjustment::Bloom {
             self.adjusting(|a, _| {
