@@ -645,9 +645,6 @@ pub(crate) struct Touches {
     shape_editing: bool,
     shape_dragged: bool,
     shape_last: (f32, f32),
-    /// Where the touch landed that ended a shape's editing away from it: a stroke there paints, a
-    /// tap only ends the editing (its dot taken back). None once it has gone past a tap's slop.
-    shape_tap: Option<(f32, f32)>,
     /// Continue filling is on: each touch fills; the fill's threshold as slid, and the touch's
     /// last place and time.
     filling: Option<Fill>,
@@ -809,7 +806,6 @@ impl Default for Touches {
             shape_editing: false,
             shape_dragged: false,
             shape_last: (0.0, 0.0),
-            shape_tap: None,
             filling: None,
             selecting: None,
             select_moved: false,
@@ -1861,9 +1857,6 @@ impl CanvasSession {
         let slop = TAP_SLOP * t.scale;
         match t.mode {
             Mode::Pen | Mode::Finger if id == t.stroke_pointer => {
-                if t.shape_tap.is_some_and(|from| dist(at, from) > slop) {
-                    t.shape_tap = None;
-                }
                 // moving on restarts the waits for a hold and for draw and hold (none while a shape
                 // it snapped to is being held)
                 let shapes = t.settings.draw_and_hold;
@@ -2123,11 +2116,18 @@ impl CanvasSession {
                 }
             }
             Mode::ShapePin | Mode::ShapeMove if id == t.stroke_pointer => {
-                // only a drag past a tap's slop moves it, then from where it began
-                let began = !t.shape_dragged && dist(at, t.down_at) > slop;
+                // only a drag past its slop turns or moves it: a turn past a tap's, from where it
+                // landed; a move past a node's, from where it got that far (the way there not added
+                // back: the shape goes that far behind it, as a node does)
+                let pin = t.mode == Mode::ShapePin;
+                let reach = if pin { slop } else { NODE_SLOP * t.scale };
+                let began = !t.shape_dragged && dist(at, t.down_at) > reach;
+                if began && !pin {
+                    t.shape_last = at;
+                }
                 t.shape_dragged |= began;
                 if t.shape_dragged {
-                    let (pin, from) = (t.mode == Mode::ShapePin, t.shape_last);
+                    let from = t.shape_last;
                     t.shape_last = at;
                     drop(t);
                     if began {
@@ -2135,7 +2135,7 @@ impl CanvasSession {
                     }
                     if pin {
                         self.quickshape_pin(at.0, at.1, false);
-                    } else {
+                    } else if !began {
                         self.quickshape_move(from.0, from.1, at.0, at.1);
                     }
                     out.push(TouchCommand::ShapeChanged);
@@ -2374,7 +2374,6 @@ impl CanvasSession {
         t.tap_pointers = 1;
         t.tap_moved = 0.0;
         t.tap_done = false;
-        t.shape_tap = None;
         let id = t.down.first().map_or(0, |d| d.id);
         // the guide editor: the touch takes the handle it lands on, and nothing else (a tap adds a
         // perspective guide's point when it lifts)
@@ -2429,15 +2428,10 @@ impl CanvasSession {
             t.mode = Mode::Recolor;
             return;
         }
-        // a snapped shape's handle is dragged; while it is edited, a drag on its outline turns and
-        // resizes it, one on it (inside a closed one, or along a line) moves it (a tap ends the
-        // editing); anything else, a stroke elsewhere among them, keeps the shape and draws on
-        let grab = QUICKSHAPE_GRAB * t.handle_scale;
-        if t.shape_editing
-            && let Some(info) = self.quickshape_info()
-            && (self.quickshape_over(at.0, at.1, grab)
-                || info.handles.as_chunks::<2>().0.iter().any(|&[x, y]| dist((x, y), at) <= grab))
-        {
+        // In Edit Shape, handles and the outline keep their drags. Anywhere else moves the shape.
+        let shape = if t.shape_editing { self.shared.lock().shape_info() } else { None };
+        if let Some(info) = shape {
+            let grab = QUICKSHAPE_GRAB * t.handle_scale;
             let handle = info
                 .handles
                 .as_chunks::<2>()
@@ -2464,9 +2458,6 @@ impl CanvasSession {
                 t.mode = Mode::ShapeMove;
             }
             return;
-        }
-        if t.shape_editing && self.shared.lock().shape.is_some() {
-            t.shape_tap = Some(at);
         }
         self.end_shape_with(t, out);
         let adjusting = self.shared.lock().adjust.open();
@@ -2962,10 +2953,8 @@ impl CanvasSession {
                 // into the history
                 let before = t.tool_before.take();
                 self.end_stroke_tools(&mut t);
-                // (a tap that ended a shape's editing away from it only ended it)
-                let ended_editing = t.shape_tap.take().is_some() && now - t.tap_start <= TAP_MS;
                 drop(t);
-                if cancelled || ended_editing {
+                if cancelled {
                     self.stroke_cancel();
                 } else {
                     self.stroke_end(samples);
@@ -3113,7 +3102,7 @@ impl CanvasSession {
             }
             // a tap, on its outline or elsewhere, ends the editing; a drag only turned or moved it
             Mode::ShapePin | Mode::ShapeMove => {
-                let tapped = !t.shape_dragged && now - t.tap_start <= TAP_MS;
+                let tapped = !cancelled && !t.shape_dragged && now - t.tap_start <= TAP_MS;
                 let dragged = t.shape_dragged;
                 drop(t);
                 if mode == Mode::ShapePin {

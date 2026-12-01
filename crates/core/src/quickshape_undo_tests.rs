@@ -269,13 +269,13 @@ fn save(s: &CanvasSession, dir: &std::path::Path, when: &str, wrong: &mut Wrong)
 /// slow one's; none, the PC's own): a rough square drawn and held snaps to a quadrilateral; two of
 /// its corners are dragged; a tap keeps it; a cross and a second square are drawn. Every step is
 /// undone and redone. Then a line drawn and held snaps, an end of it is dragged, the app's Done
-/// keeps it, and it is undone back to the stroke it was made of and to nothing, then redone (as
-/// measured on the reference); and a second line kept by a tap away from it, which paints nothing,
-/// is undone whole and redone. Looked at throughout: no paint of the stroke a shape was made of
-/// shown or left where the shape doesn't go, at every frame from the snap on and in the layer;
-/// after each undo and redo, the layer as it was at that step; the artwork saved at each step and
-/// the last save opened again as it was; no GPU error and the device kept. What went wrong; none
-/// if there is no GPU.
+/// keeps it, and it is undone back to the line as it snapped (its edits one step), to the stroke it
+/// was made of and to nothing, then redone; and a second line kept by a tap away from it, which
+/// paints nothing and is no step of its own, is undone back to its stroke and to nothing, then
+/// redone. Looked at throughout: no paint of the stroke a shape was made of shown or left where the
+/// shape doesn't go, at every frame from the snap on and in the layer; after each undo and redo,
+/// the layer as it was at that step; the artwork saved at each step and the last save opened again
+/// as it was; no GPU error and the device kept. What went wrong; none if there is no GPU.
 fn quadrilateral_story(brush: &str, size: f32, rate: Option<f64>) -> Option<Vec<String>> {
     let s = session(SIDE, SIDE)?;
     s.shared.set_touch_mail_on(true);
@@ -441,7 +441,17 @@ fn quadrilateral_story(brush: &str, size: f32, rate: Option<f64>) -> Option<Vec<
     let (_, off, _) = changed_outside(&line_kept, &before_line, Some(&reach_mask(&[&edited_line], reach)));
     wrong.check(off == 0, || format!("the line kept: {off} pixels painted off it (the line as drawn left behind)"));
     save(&s, &dir, "the line kept", &mut wrong);
-    // undone: the stroke it was made of, as drawn (where the line went and it didn't, nothing)
+    // undone: its edit taken back (all its edits are one step once it is kept), the line as it
+    // snapped
+    s.undo();
+    w.settle(&s);
+    let line_snapped = layer(&s);
+    let (changed, off, _) = changed_outside(&line_snapped, &before_line, Some(&reach_mask(&[&first_line], reach)));
+    wrong.check(changed > 100 && off == 0, || {
+        format!("the line's edit undone: {changed} pixels painted, {off} of them off the line as it snapped")
+    });
+    save(&s, &dir, "the line's edit undone", &mut wrong);
+    // undone again: the stroke it was made of, as drawn (where the line went and it didn't, nothing)
     s.undo();
     w.settle(&s);
     let as_drawn = layer(&s);
@@ -449,7 +459,7 @@ fn quadrilateral_story(brush: &str, size: f32, rate: Option<f64>) -> Option<Vec<
     wrong.check(changed > 100 && off == 0, || {
         format!("the line undone to its stroke: {changed} pixels painted, {off} of them off the stroke as drawn")
     });
-    let (_, off, _) = changed_outside(&as_drawn, &line_kept, Some(&reach_mask(&[&line, &edited_line], hand_reach)));
+    let (_, off, _) = changed_outside(&as_drawn, &line_snapped, Some(&reach_mask(&[&line, &first_line], hand_reach)));
     wrong.check(off == 0, || format!("the line undone to its stroke: {off} pixels changed off both"));
     save(&s, &dir, "the line undone to its stroke", &mut wrong);
     s.undo();
@@ -464,16 +474,22 @@ fn quadrilateral_story(brush: &str, size: f32, rate: Option<f64>) -> Option<Vec<
     save(&s, &dir, "the line's stroke redone", &mut wrong);
     s.redo();
     w.settle(&s);
+    let (changed, _, most) = changed_outside(&layer(&s), &line_snapped, None);
+    wrong.check(changed == 0, || format!("the line redone as it snapped: {changed} pixels unlike it (off by {most})"));
+    save(&s, &dir, "the line redone as it snapped", &mut wrong);
+    // and its edit redone, as one step
+    s.redo();
+    w.settle(&s);
     let again = layer(&s);
-    let (changed, off, _) = changed_outside(&again, &before_line, Some(&reach_mask(&[&first_line], reach)));
-    wrong.check(changed > 100 && off == 0, || {
-        format!("the line redone as it snapped: {changed} pixels painted, {off} of them off it")
-    });
+    let (changed, _, most) = changed_outside(&again, &line_kept, None);
+    wrong.check(changed == 0, || format!("the line's edit redone: {changed} pixels unlike it kept (off by {most})"));
     save(&s, &dir, "the line redone", &mut wrong);
 
-    // a second line snapped and kept by a tap away from it, which paints nothing: undone, it goes
-    // whole, as the last step was the line's
+    // a second line snapped and kept by a tap away from it, which paints nothing and is no step of
+    // its own: undone, the line gives way to the stroke it was made of, as the one kept by Done did,
+    // and undone again it is gone; redone, the stroke, then the line as it snapped
     let lower: Vec<(f32, f32)> = rough_line().into_iter().map(|(x, y)| (x, y + 800.0)).collect();
+    let lower_drawn: Vec<Vec2> = lower.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
     let (end, asked) = draw(&s, &mut w, 1, &lower, t + 500.0, true);
     assert!(asked.contains(&TouchCommand::ShapeSnapped), "{brush}: the second line didn't snap ({asked:?})");
     s.set_shape_editing(true);
@@ -489,9 +505,22 @@ fn quadrilateral_story(brush: &str, size: f32, rate: Option<f64>) -> Option<Vec<
     save(&s, &dir, "the second line kept", &mut wrong);
     s.undo();
     w.settle(&s);
+    let lower_as_drawn = layer(&s);
+    let (changed, off, _) = changed_outside(&lower_as_drawn, &again, Some(&reach_mask(&[&lower_drawn], hand_reach)));
+    wrong.check(changed > 100 && off == 0, || {
+        format!("the second line undone to its stroke: {changed} pixels painted, {off} of them off the stroke as drawn")
+    });
+    save(&s, &dir, "the second line undone to its stroke", &mut wrong);
+    s.undo();
+    w.settle(&s);
     let (changed, _, most) = changed_outside(&layer(&s), &again, None);
-    wrong.check(changed == 0, || format!("the second line undone: {changed} pixels left (off by {most})"));
-    save(&s, &dir, "the second line undone", &mut wrong);
+    wrong.check(changed == 0, || format!("the second line's stroke undone: {changed} pixels left (off by {most})"));
+    save(&s, &dir, "the second line's stroke undone", &mut wrong);
+    s.redo();
+    w.settle(&s);
+    let (changed, _, most) = changed_outside(&layer(&s), &lower_as_drawn, None);
+    wrong.check(changed == 0, || format!("the second line's stroke redone: {changed} pixels off (by {most})"));
+    save(&s, &dir, "the second line's stroke redone", &mut wrong);
     s.redo();
     w.settle(&s);
     let again = layer(&s);

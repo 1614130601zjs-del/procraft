@@ -6,7 +6,7 @@ use std::f32::consts::TAU;
 
 use procraft_engine::geom::Vec2;
 
-use crate::tests::session;
+use crate::tests::{sample, session};
 use crate::{CanvasSession, PenSample, PointerKind, QuickShapeInfo, QuickShapeKind, TouchCommand};
 
 /// A loop as a hand draws it, in window points.
@@ -1595,73 +1595,199 @@ fn a_heavy_shape_shows_its_stroke_in_every_frame_as_its_drag_begins_and_ends() {
     );
 }
 
-/// While a snapped shape is edited (its handles shown), a pen stroke away from it keeps the shape
-/// as it is and paints: the shape no longer edited, the stroke painted where it went, the shape's
-/// stroke where it was. (It moved the whole shape by the stroke's way instead.) A tap away from it
-/// only ends the editing, painting nothing; a drag inside it still moves it.
 #[test]
-fn a_stroke_away_from_an_edited_shape_keeps_it_and_paints() {
+fn dragging_moves_a_quickshape_only_while_editing() {
     let Some(s) = session(400, 400) else { return };
     s.set_brush_size(0.05);
     s.set_color(0.1, 0.2, 0.6);
-    let pen =
-        |x: f32, y: f32, t: f64| PenSample { x, y, pressure: 1.0, tilt: 0.0, orientation: 0.0, time_ms: t, roll: 0.0 };
-    let snap = |s: &CanvasSession, cx: f32, cy: f32, t0: f64| {
+    let snap = |cx: f32, cy: f32, t0: f64| {
         let round: Vec<PenSample> = (0..=100)
             .map(|i| {
                 let a = i as f32 / 100.0 * TAU;
-                pen(cx + 50.0 * a.cos(), cy + 50.0 * a.sin(), t0 + f64::from(i) * 8.0)
+                sample(cx + 80.0 * a.cos(), cy + 48.0 * a.sin(), t0 + f64::from(i) * 8.0)
             })
             .collect();
         s.stroke_begin(PointerKind::Stylus, round[..1].to_vec());
         s.stroke_add(round[1..].to_vec());
-        let info = s.quickshape_hold();
+        let info = s.quickshape_hold().expect("the ellipse snapped");
         s.stroke_end(vec![]);
+        assert_eq!(info.kind, QuickShapeKind::Ellipse);
         info
     };
-    // whether the current layer has paint within three pixels of (`x`, `y`)
-    let painted = |s: &CanvasSession, x: u32, y: u32| -> bool {
+    let painted = |x: u32, y: u32| {
         let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
         let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current)).unwrap_or_default();
         (y - 3..=y + 3)
             .any(|y| (x - 3..=x + 3).any(|x| layer.get(((y * 400 + x) * 4 + 3) as usize).is_some_and(|&a| a > 64)))
     };
-    // a circle about (120, 120), edited; a pen stroke from (300, 300) to (360, 300)
-    // (the layer read only once the shape is kept: a read keeps it)
-    if snap(&s, 120.0, 120.0, 0.0).is_none() {
-        return;
-    }
+    let drag = |kind, (x, y), (dx, dy), t: f64| {
+        let mut out = s.touch_down(9, kind, vec![sample(x, y, t)]);
+        for i in 1..=6 {
+            let part = i as f32 / 6.0;
+            out.extend(s.touch_move(9, vec![sample(x + dx * part, y + dy * part, t + f64::from(i) * 16.0)]));
+        }
+        out.extend(s.touch_up(9, vec![]));
+        out
+    };
+
+    let mut before = snap(120.0, 120.0, 0.0);
     s.set_shape_editing(true);
-    s.touch_down(9, PointerKind::Stylus, vec![pen(300.0, 300.0, 2000.0)]);
-    for i in 1..=12 {
-        s.touch_move(9, vec![pen(300.0 + 5.0 * i as f32, 300.0, 2000.0 + f64::from(i) * 8.0)]);
+    // The mouse starts well outside the ellipse. The pen then starts in its moved centre.
+    let mut centre = (120.0, 120.0);
+    for (kind, at, (dx, dy), t) in [
+        (PointerKind::Mouse, Some((300.0, 300.0)), (30.0, 40.0), 2000.0),
+        (PointerKind::Stylus, None, (-15.0, 60.0), 3000.0),
+    ] {
+        let out = drag(kind, at.unwrap_or(centre), (dx, dy), t);
+        assert!(out.contains(&TouchCommand::ShapeChanged), "{kind:?} drag sent {out:?}");
+        assert!(!out.contains(&TouchCommand::StrokeEnded));
+        let moved = s.quickshape_info().expect("a drag should leave the shape open for editing");
+        // it moves from the first move more than 10 points (window pixels at the display's scale)
+        // from where the drag began, not before
+        let slop = 10.0 * s.shared.lock().display_scale;
+        let begun = (1..=6).map(|i| i as f32 / 6.0).find(|part| f32::hypot(dx, dy) * part > slop).unwrap_or(1.0);
+        let (dx, dy) = (dx * (1.0 - begun), dy * (1.0 - begun));
+        let (old, _) = before.handles.as_chunks::<2>();
+        let (new, _) = moved.handles.as_chunks::<2>();
+        for (a, b) in old.iter().zip(new) {
+            assert!((b[0] - a[0] - dx).abs() < 0.5 && (b[1] - a[1] - dy).abs() < 0.5, "{a:?} -> {b:?}");
+        }
+        before = moved;
+        centre = (centre.0 + dx, centre.1 + dy);
     }
+
+    s.touch_down(9, PointerKind::Stylus, vec![sample(300.0, 120.0, 4000.0)]);
+    let out = s.touch_up(9, vec![sample(300.0, 120.0, 4060.0)]);
+    assert!(out.contains(&TouchCommand::ShapeEnded));
+    assert!(!painted(300, 120), "a tap ending the editing painted");
+    assert!(!painted(315, 320), "the mouse drag painted");
+
+    snap(120.0, 300.0, 5000.0);
+    let out = drag(PointerKind::Stylus, (100.0, 300.0), (60.0, 0.0), 6000.0);
+    assert!(out.contains(&TouchCommand::ShapeEnded));
+    assert!(out.contains(&TouchCommand::StrokeEnded));
+    assert!(painted(120, 300), "dragging without opening the editor should paint");
+}
+
+/// In Edit Shape, a drag away from the shape's handles and outline moves it once it has gone 10
+/// points, from there (the 10 points not added back); each drag is a step of undo while the shape
+/// is edited. A tap away ends the editing as no step of its own, a wobble within a tap's slop moving
+/// nothing. Kept so, undo takes back all its drags as one step, then the snap (its stroke as drawn
+/// back), then the stroke; redo puts them back the same.
+#[test]
+fn a_quickshape_edited_and_kept_by_a_tap_undoes_its_drags_as_one_step() {
+    let Some(s) = session(400, 400) else { return };
+    // (a window pixel a point, so the drags below go as many points as pixels)
+    s.set_display_scale(1.0);
+    s.set_brush_size(0.05);
+    s.set_color(0.1, 0.2, 0.6);
+    // whether the current layer has paint within three pixels of (`x`, `y`) (a read keeps an open
+    // shape, so only once it is kept)
+    let painted = |x: u32, y: u32| {
+        let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
+        let layer = s.shared.lock().layer_pixels(procraft_engine::document::LayerId(current)).unwrap_or_default();
+        (y - 3..=y + 3)
+            .any(|y| (x - 3..=x + 3).any(|x| layer.get(((y * 400 + x) * 4 + 3) as usize).is_some_and(|&a| a > 64)))
+    };
+    // how far each handle of `to` is from the same of `from`, if all by the same
+    let shift = |from: &QuickShapeInfo, to: &QuickShapeInfo| {
+        let (a, _) = from.handles.as_chunks::<2>();
+        let (b, _) = to.handles.as_chunks::<2>();
+        let by = b.first().zip(a.first()).map(|(b, a)| (b[0] - a[0], b[1] - a[1])).unwrap_or_default();
+        for (a, b) in a.iter().zip(b) {
+            assert!((b[0] - a[0] - by.0).abs() < 0.01 && (b[1] - a[1] - by.1).abs() < 0.01, "{a:?} -> {b:?}");
+        }
+        by
+    };
+    // a pen drag through `points` (window points) from `t` (ms)
+    let drag = |points: &[(f32, f32)], t: f64| {
+        let mut out = Vec::new();
+        for (i, &(x, y)) in points.iter().enumerate() {
+            let at = vec![sample(x, y, t + 16.0 * i as f64)];
+            out.extend(if i == 0 { s.touch_down(9, PointerKind::Stylus, at) } else { s.touch_move(9, at) });
+        }
+        out.extend(s.touch_up(9, vec![]));
+        assert!(!out.contains(&TouchCommand::ShapeEnded) && !out.contains(&TouchCommand::StrokeEnded), "{out:?}");
+        s.quickshape_info().expect("still edited after a drag")
+    };
+
+    // an ellipse about (120, 120), 80 by 48 across its half-axes, drawn and held: it snaps, edited
+    let round: Vec<PenSample> = (0..=100)
+        .map(|i| {
+            let a = i as f32 / 100.0 * TAU;
+            sample(120.0 + 80.0 * a.cos(), 120.0 + 48.0 * a.sin(), f64::from(i) * 8.0)
+        })
+        .collect();
+    s.stroke_begin(PointerKind::Stylus, round[..1].to_vec());
+    s.stroke_add(round[1..].to_vec());
+    let snapped = s.quickshape_hold().expect("the ellipse snapped");
+    assert_eq!(snapped.kind, QuickShapeKind::Ellipse);
+    s.stroke_end(vec![]);
+    s.set_shape_editing(true);
+    let first = s.quickshape_info().expect("the shape edited");
+
+    // dragged from (300, 300), far from it: 6 points on, it stays; 12 points on, the drag has
+    // begun, from there; 20 by 20 more, it has gone 20 by 20 (not the 12 points before as well)
+    let mut out = s.touch_down(9, PointerKind::Stylus, vec![sample(300.0, 300.0, 2000.0)]);
+    out.extend(s.touch_move(9, vec![sample(306.0, 300.0, 2016.0)]));
+    assert!(!out.contains(&TouchCommand::ShapeChanged), "6 points moved it: {out:?}");
+    out.extend(s.touch_move(9, vec![sample(312.0, 300.0, 2032.0)]));
+    assert!(out.contains(&TouchCommand::ShapeChanged), "12 points didn't begin the drag: {out:?}");
+    let begun = s.quickshape_info().expect("still edited as the drag begins");
+    assert_eq!(shift(&first, &begun), (0.0, 0.0), "the shape moved as the drag began");
+    s.touch_move(9, vec![sample(322.0, 310.0, 2048.0)]);
+    s.touch_move(9, vec![sample(332.0, 320.0, 2064.0)]);
     s.touch_up(9, vec![]);
-    assert!(s.quickshape_info().is_none(), "the shape still edited");
-    assert!(painted(&s, 330, 300), "the stroke didn't paint");
-    assert!(painted(&s, 170, 120), "the shape's stroke isn't where it was");
-    assert!(!painted(&s, 230, 120), "the shape moved by the stroke's way");
-    // a circle about (120, 300), edited; a pen tap at (300, 120): the editing ends, nothing painted
-    if snap(&s, 120.0, 300.0, 3000.0).is_none() {
-        return;
-    }
-    s.set_shape_editing(true);
-    s.touch_down(10, PointerKind::Stylus, vec![pen(300.0, 120.0, 5000.0)]);
-    s.touch_up(10, vec![pen(300.0, 120.0, 5060.0)]);
-    assert!(s.quickshape_info().is_none(), "a tap didn't end the editing");
-    assert!(!painted(&s, 300, 120), "a tap ending the editing painted");
-    assert!(painted(&s, 170, 300), "the shape tapped away from isn't kept");
-    // a circle about (300, 120), edited; the pen dragged from its middle: it moves (a finger this
-    // soon after the pen would be taken for the hand)
-    let Some(info) = snap(&s, 300.0, 120.0, 6000.0) else { return };
-    s.set_shape_editing(true);
-    s.touch_down(11, PointerKind::Stylus, vec![pen(300.0, 120.0, 8000.0)]);
-    for i in 1..=12 {
-        s.touch_move(11, vec![pen(300.0, 120.0 + 5.0 * i as f32, 8000.0 + f64::from(i) * 16.0)]);
-    }
-    s.touch_up(11, vec![]);
-    let moved = s.quickshape_info().expect("still edited after a drag on it");
-    assert!(moved.handles[1] > info.handles[1] + 10.0, "{:?} against {:?}", moved.handles, info.handles);
+    let once = s.quickshape_info().expect("still edited after the drag");
+    let (x, y) = shift(&first, &once);
+    assert!((x - 20.0).abs() < 0.01 && (y - 20.0).abs() < 0.01, "dragged by ({x}, {y}), not (20, 20)");
+    // and again, from (300, 60) down by 52, 12 of them before it begins: 40 more down
+    let twice = drag(&[(300.0, 60.0), (300.0, 72.0), (300.0, 92.0), (300.0, 112.0)], 2500.0);
+    let (x, y) = shift(&once, &twice);
+    assert!(x.abs() < 0.01 && (y - 40.0).abs() < 0.01, "dragged by ({x}, {y}), not (0, 40)");
+
+    // while it is edited, each drag is a step: undone, the second goes, the first stays
+    s.undo();
+    assert_eq!(s.quickshape_info().expect("still edited").handles, once.handles, "undo took more than a drag");
+    s.redo();
+    assert_eq!(s.quickshape_info().expect("still edited").handles, twice.handles);
+    assert!(!s.info().can_redo);
+
+    // a tap away from it, wobbling 4 points: the editing ends, the shape kept where it was dragged,
+    // nothing moved or painted
+    let mut out = s.touch_down(10, PointerKind::Stylus, vec![sample(340.0, 360.0, 3000.0)]);
+    out.extend(s.touch_move(10, vec![sample(343.0, 362.0, 3016.0)]));
+    out.extend(s.touch_move(10, vec![sample(344.0, 360.0, 3032.0)]));
+    out.extend(s.touch_up(10, vec![sample(344.0, 360.0, 3060.0)]));
+    assert!(out.contains(&TouchCommand::ShapeEnded), "the tap sent {out:?}");
+    assert!(!out.contains(&TouchCommand::ShapeChanged) && !out.contains(&TouchCommand::StrokeEnded), "{out:?}");
+    assert!(s.quickshape_info().is_none(), "the tap didn't end the editing");
+    assert!(!painted(342, 360), "the tap painted");
+    // (looked at by the top of the ellipse as snapped, (120, 72), dragged once, (140, 92), and
+    // twice, (140, 132), where it bends least: each 18 pixels or more from the others' outlines)
+    let tops = || [painted(120, 72), painted(140, 92), painted(140, 132)];
+    assert_eq!(tops(), [false, false, true], "the shape wasn't kept where it was dragged");
+
+    // undone: the tap was no step; both drags go back at once, the shape kept as it snapped; then
+    // the snap, its stroke as drawn back where the shape was; then the stroke, nothing left
+    s.undo();
+    assert!(s.quickshape_info().is_none());
+    assert_eq!(tops(), [true, false, false], "the first undo didn't take back both drags, and only them");
+    s.undo();
+    assert_eq!(tops(), [true, false, false], "the second undo didn't leave the stroke as drawn");
+    assert!(s.info().can_undo, "nothing left to undo after two undos");
+    s.undo();
+    assert_eq!(tops(), [false, false, false], "the third undo left paint");
+    assert!(!s.info().can_undo, "a step left after the edits, the snap and the stroke");
+    // redone: the stroke, the shape as it snapped, then both drags at once
+    s.redo();
+    assert_eq!(tops(), [true, false, false]);
+    s.redo();
+    assert_eq!(tops(), [true, false, false]);
+    assert!(s.info().can_redo, "nothing left to redo after the snap");
+    s.redo();
+    assert_eq!(tops(), [false, false, true], "the last redo didn't put both drags back");
+    assert!(!s.info().can_redo);
 }
 
 /// What a heavy shape drawn, snapped, dragged out, its handle then dragged twice and kept, did with
