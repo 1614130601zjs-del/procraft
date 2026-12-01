@@ -107,7 +107,12 @@ struct BrushStudio: View {
                     }
                 } else {
                     HStack(spacing: 0) {
-                        StudioRail(studio: studio, ui: ui)
+                        // a wide window upright lists the pages by name, as side by side
+                        if studioPagesNamed(width: Float(screen.size.width)) {
+                            StudioPagesCard(studio: studio, ui: ui)
+                        } else {
+                            StudioRail(studio: studio, ui: ui)
+                        }
                         VStack(spacing: 0) {
                             // at most 45% of a short window, so the settings under it have room
                             StudioPad(model: model)

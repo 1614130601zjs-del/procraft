@@ -1117,6 +1117,8 @@ impl Studio {
         egui::Area::new(Id::unique("brush studio")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
             ui.allocate_rect(screen, Sense::click_and_drag());
             ui.painter().rect_filled(screen, 0, argb(BACK));
+            // a wide window upright lists the pages by name, as side by side
+            let named = wide || procraft_core::studio_pages_named(screen.width());
             let (pages, settings, pad) = if wide {
                 let card = Rect::from_min_max(
                     screen.min + vec2(10.0, 10.0),
@@ -1133,7 +1135,14 @@ impl Studio {
                 ui.painter().rect_filled(line, 0, argb(LINE));
                 (card, settings, Rect::from_min_max(pos2(line.right(), screen.top()), screen.max))
             } else {
-                let rail = Rect::from_min_max(screen.min, pos2(screen.left() + TABS_WIDTH, screen.bottom()));
+                let rail = if named {
+                    Rect::from_min_max(
+                        screen.min + vec2(10.0, 10.0),
+                        pos2(screen.left() + 330.0, screen.bottom() - 10.0),
+                    )
+                } else {
+                    Rect::from_min_max(screen.min, pos2(screen.left() + TABS_WIDTH, screen.bottom()))
+                };
                 let pad = Rect::from_min_max(
                     pos2(rail.right(), screen.top()),
                     pos2(screen.right(), screen.top() + upright_pad_height(screen.height())),
@@ -1143,7 +1152,7 @@ impl Studio {
                 ui.painter().rect_filled(line, 0, argb(LINE));
                 (rail, Rect::from_min_max(pos2(rail.right(), line.bottom()), screen.max), pad)
             };
-            if wide {
+            if named {
                 self.pages_card(ui, look, session, pages);
             } else {
                 self.rail(ui, look, pages);

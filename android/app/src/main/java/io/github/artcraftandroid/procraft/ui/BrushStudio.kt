@@ -691,8 +691,10 @@ private fun Studio(vm: CanvasViewModel) {
                 // a short screen (a split window, or a tablet held upright) gives the pad at most 45%
                 // of its height, so the settings under it always have room to show and scroll
                 val pad = if (maxHeight * 0.45f < PadHeight) maxHeight * 0.45f else PadHeight
+                // a wide window upright lists the pages by name, as side by side
+                val named = io.github.artcraftandroid.procraft.core.studioPagesNamed(maxWidth.value)
                 Row(Modifier.fillMaxSize()) {
-                    StudioRail(vm)
+                    if (named) StudioPagesCard(vm) else StudioRail(vm)
                     Column(Modifier.fillMaxSize()) {
                         StudioPad(vm, Modifier.fillMaxWidth().height(pad))
                         Box(Modifier.fillMaxWidth().height(1.dp).background(StudioLine))

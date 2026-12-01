@@ -16,6 +16,18 @@ use crate::{CanvasSession, PenSample, PointerKind, State, ToolKind};
 
 /// The curve through `points` (x, y pairs on the unit square) at `count` (2 to 1024) evenly
 /// spaced x from 0 to 1: the curve as strokes apply it, for drawing.
+/// Laid upright (the pad over the settings), a studio window wider than this (points) lists its
+/// pages by icon and name on a card 320 across, as laid side by side; narrower, by icon alone in a
+/// rail 81 across (a small tablet held upright).
+const PAGES_NAMED_PAST: f32 = 800.0;
+
+/// Whether the studio laid upright in a window `width` points across lists its pages by name on a
+/// card rather than by icon in a rail (see [`PAGES_NAMED_PAST`]).
+#[uniffi::export]
+pub fn studio_pages_named(width: f32) -> bool {
+    width > PAGES_NAMED_PAST
+}
+
 #[uniffi::export]
 pub fn curve_samples(points: Vec<f32>, count: u32) -> Vec<f32> {
     let pts: Vec<Vec2> = points.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
@@ -1320,5 +1332,21 @@ mod naming {
         assert_eq!(s.set_studio_name("Pair".to_owned()), "Pair");
         s.studio_end(true);
         assert_eq!(name(&s, l as usize, 0), "Pair");
+    }
+}
+
+#[cfg(test)]
+mod pages_tests {
+    /// The tester's tablet held upright, wider than a small one: the pages are listed by name on
+    /// the card (they were icons in a narrow rail, the dual brush's previews cut off); a small
+    /// tablet upright (744 across) keeps the rail, as measured.
+    #[test]
+    fn a_wide_upright_studio_lists_its_pages_by_name() {
+        for wide in [810.0, 820.0, 834.0, 1024.0] {
+            assert!(super::studio_pages_named(wide), "{wide}");
+        }
+        for narrow in [744.0, 768.0, 800.0] {
+            assert!(!super::studio_pages_named(narrow), "{narrow}");
+        }
     }
 }
