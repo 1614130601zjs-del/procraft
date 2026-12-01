@@ -26,8 +26,8 @@
 //!
 //! A tablet's driver can take the app down too, in its WinTab (Windows): a record of it says
 //! "trying" while the app starts it, "made" once it has, "crashed" after a crash in its file, then
-//! the app's version. A start after "trying" or "crashed" leaves WinTab off, the pen coming through
-//! Windows Ink alone, until another version tries it again (see [`wintab_trying`]).
+//! the build (see [`build_name`]). A start after "trying" or "crashed" leaves WinTab off, the pen
+//! coming through Windows Ink alone, until another build tries it again (see [`wintab_trying`]).
 //!
 //! A crash in native code is written into the log as it happens, with the frames that led to it:
 //! on Windows by the app's exception filter (`native`), on Linux and a Mac by its signal handler
@@ -642,7 +642,7 @@ static WINTAB_ON: OnceLock<bool> = OnceLock::new();
 static WINTAB_STARTING: AtomicBool = AtomicBool::new(false);
 
 /// A tablet driver's WinTab is about to be started: whether it is to be. Not if the run before
-/// died in it with this version (the record saying "trying" or "crashed"): it stays off then, with
+/// died in it with this build (the record saying "trying" or "crashed"): it stays off then, with
 /// a line in the log, and the record is left for the runs after. Else the record says "trying"
 /// until [`wintab_made`].
 #[cfg(windows)]
@@ -651,10 +651,11 @@ pub fn wintab_trying() -> bool {
         let path = files::app_dir().join(WINTAB);
         // (the unit tests leave the app's own record alone)
         let saved = if cfg!(test) { String::new() } else { std::fs::read_to_string(&path).unwrap_or_default() };
-        let off = wintab_off(&saved, env!("PROCRAFT_VERSION"));
+        let off = wintab_off(&saved, this_build());
         if off {
             log::warn!(
-                "WinTab off: the tablet's driver crashed as this version last started it, so the pen comes through Windows Ink alone (deleting {} tries WinTab again)",
+                "WinTab off: the tablet's driver crashed as this build ({}) last started it, so the pen comes through Windows Ink alone (another build, or deleting {} tries WinTab again)",
+                this_build(),
                 path.display()
             );
         }
@@ -686,32 +687,61 @@ fn wintab_crashed(file: &str) -> bool {
     theirs
 }
 
-/// Writes the WinTab record as at `stage` with this version, whole or not at all: not for a
-/// test's window (see [`kept`]), nor in the unit tests.
+/// Writes the WinTab record as at `stage` with this build, whole or not at all: not for a test's
+/// window (see [`kept`]), nor in the unit tests.
 #[cfg(windows)]
 fn keep_wintab(stage: &str) {
     if cfg!(test) || !kept() {
         return;
     }
-    let record = wintab_record(stage, env!("PROCRAFT_VERSION"));
+    let record = wintab_record(stage, this_build());
     if let Err(e) = files::write_whole(&files::app_dir().join(WINTAB), record.as_bytes()) {
         log::warn!("keeping how far WinTab got: {e}");
     }
 }
 
-/// The WinTab record for `stage` and `version`.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn wintab_record(stage: &str, version: &str) -> String {
-    format!("{stage} {version}")
+/// This build of the app as the WinTab record names it: its version, its .exe's size and when that
+/// file was made (see [`build_name`]).
+#[cfg(windows)]
+fn this_build() -> &'static str {
+    static BUILD: OnceLock<String> = OnceLock::new();
+    BUILD.get_or_init(|| {
+        let exe = std::env::current_exe().and_then(std::fs::metadata).ok();
+        let made = exe.as_ref().and_then(|m| m.created().or_else(|_| m.modified()).ok());
+        let made = made.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+        build_name(env!("PROCRAFT_VERSION"), &procraft_core::build_commit(), exe.map(|m| m.len()).zip(made))
+    })
 }
 
-/// Whether WinTab stays off after the record `saved`, for `version`: the run before died in it
-/// ("trying" or "crashed") with the same version. Another version tries it again; no record, or
-/// one that can't be read, leaves it on.
+/// The name of a build of `version` made from `commit` (see `procraft_core::build_commit`), its
+/// .exe `exe` (its size in bytes, and when the file was made, in seconds since 1970; none where it
+/// can't be read): `0.0.8-beta+ab8255d5a`; where the commit isn't known, by its .exe,
+/// `0.0.8-beta+31457280.1764547200`; else the version alone. Every test build of a version carries
+/// its number: named by that alone, one crash of a tablet's driver left WinTab off in every later
+/// build of the number, installed again or not, their pens without pressure where the tablet's
+/// settings have Windows Ink off.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn wintab_off(saved: &str, version: &str) -> bool {
+fn build_name(version: &str, commit: &str, exe: Option<(u64, u64)>) -> String {
+    match exe {
+        _ if !commit.is_empty() && commit != "unknown" => format!("{version}+{commit}"),
+        Some((size, made)) => format!("{version}+{size}.{made}"),
+        None => version.to_owned(),
+    }
+}
+
+/// The WinTab record for `stage` and the build named `build`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wintab_record(stage: &str, build: &str) -> String {
+    format!("{stage} {build}")
+}
+
+/// Whether WinTab stays off after the record `saved`, for the build named `build`: the run before
+/// died in it ("trying" or "crashed") with the same build. Another build tries it again; no record,
+/// or one that can't be read, leaves it on.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn wintab_off(saved: &str, build: &str) -> bool {
     let mut words = saved.split_whitespace();
-    matches!(words.next(), Some("trying" | "crashed")) && words.next() == Some(version) && words.next().is_none()
+    matches!(words.next(), Some("trying" | "crashed")) && words.next() == Some(build) && words.next().is_none()
 }
 
 /// This run's part in the record, held.
@@ -1130,7 +1160,7 @@ fn stopped_text(what: &str, stop: Stop) -> String {
         Stop::SayAnother | Stop::Again(_) => "\n\nStart it again to try another graphics backend.",
         Stop::SayAllTried => "\n\nEach graphics backend has been tried. Updating the graphics driver may help.",
         Stop::Tablet => {
-            "\n\nIt was the tablet's driver. Next time ProCraft starts without the driver's WinTab: the pen's pressure comes through Windows Ink, if the tablet's settings have it on."
+            "\n\nIt was the tablet's driver. ProCraft now starts without the driver's WinTab until it is updated: the pen's pressure comes through Windows Ink, if the tablet's settings have it on."
         }
         Stop::Say => "",
     };
@@ -1531,7 +1561,7 @@ mod crash_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{Record, Run, Stage, next_start, stopped_text, wintab_off, wintab_record};
+    use super::{Record, Run, Stage, build_name, next_start, stopped_text, wintab_off, wintab_record};
 
     /// The record a run leaves if it stops now with nothing more written (a crash, a log-out, the
     /// app killed): the record is written each time what it says changes.
@@ -2070,6 +2100,52 @@ mod tests {
         let mut run = trying(2, 0);
         run.end();
         assert_eq!(run.awaited(), None);
+    }
+
+    /// Test builds of one version, one after another (as testers install them), the first crashing
+    /// in the tablet's driver as WinTab starts: WinTab stays off in the later starts of that build
+    /// alone, and each later build tries it again. Named by the version alone, as they were, it
+    /// stayed off in every later build of the number, installed again or not, the pen without
+    /// pressure where Windows Ink is off.
+    #[test]
+    fn a_driver_crash_leaves_wintab_off_in_that_build_alone_not_in_later_builds_of_its_version() {
+        // (build, a start in it crashes in the driver)
+        let installed = [(0, true), (0, false), (0, false), (1, false), (2, false), (2, false), (3, false)];
+        let on_per_start = |name: &dyn Fn(usize) -> String| {
+            let mut saved = String::new();
+            installed
+                .iter()
+                .map(|&(build, crashes)| {
+                    let name = name(build);
+                    let on = !wintab_off(&saved, &name);
+                    if on {
+                        saved = wintab_record(if crashes { "crashed" } else { "made" }, &name);
+                    }
+                    on
+                })
+                .collect::<Vec<bool>>()
+        };
+        let commits = ["50ea50bfa", "c19a87913", "ab8255d5f", "544f254a1"];
+        let exe = |b: usize| Some((31_457_280 + b as u64 * 512, 1_764_547_200 + b as u64 * 3600));
+        let by_commit = on_per_start(&|b| build_name("0.0.8-beta", commits[b], exe(b)));
+        let by_exe = on_per_start(&|b| build_name("0.0.8-beta", "unknown", exe(b)));
+        let by_version = on_per_start(&|_| build_name("0.0.8-beta", "unknown", None));
+        let count = |on: &[bool]| on.iter().skip(1).filter(|&&on| on).count();
+        println!(
+            "after a driver crash in the first of 4 builds, WinTab on in {} of 6 later starts (named by commit), \
+             {} of 6 (by .exe), {} of 6 (by version alone)",
+            count(&by_commit),
+            count(&by_exe),
+            count(&by_version)
+        );
+        assert_eq!(by_commit, [true, false, false, true, true, true, true]);
+        assert_eq!(by_exe, by_commit);
+        assert_eq!(by_version, [true, false, false, false, false, false, false]);
+        assert_eq!(build_name("0.0.8-beta", "ab8255d5f", exe(0)), "0.0.8-beta+ab8255d5f");
+        assert_eq!(build_name("0.0.8-beta", "unknown", exe(0)), "0.0.8-beta+31457280.1764547200");
+        assert_eq!(build_name("0.0.8-beta", "", None), "0.0.8-beta");
+        // a record an earlier build left, named by its version alone, leaves WinTab on now
+        assert!(!wintab_off("trying 0.0.8-beta", &build_name("0.0.8-beta", "ab8255d5f", None)));
     }
 
     #[test]
