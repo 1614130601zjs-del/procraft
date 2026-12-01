@@ -654,6 +654,9 @@ impl CanvasSession {
     /// Returns whether one was open.
     pub fn adjustment_end(&self, commit: bool) -> bool {
         self.frames_laid_first();
+        if commit {
+            self.adjustment_preview(false);
+        }
         let open = self.adjusting(|a, _| {
             a.preview = false;
             a.pencil = false;
@@ -841,13 +844,14 @@ impl CanvasSession {
 
     /// The layer shown as it was before the adjustment, or as adjusted.
     pub fn adjustment_preview(&self, original: bool) {
-        // (a filter layer's editor shows its layer as set)
-        if self.shared.lock().filters.layer.is_some() {
-            return;
+        {
+            let mut st = self.shared.lock();
+            if st.filters.layer.is_some() || st.adjust.open.is_none() || st.adjust.preview == original {
+                return;
+            }
+            st.adjust.preview = original;
         }
-        if self.adjusting(|a, _| a.open.map(|_| a.preview = original)).is_some() {
-            self.adjust_preview(original);
-        }
+        self.adjust_preview(original);
     }
 
     /// Every value back to where the adjustment started.

@@ -28699,3 +28699,45 @@ fn the_gaussian_blur_painted_on_reads_its_pyramid_and_on_the_layer_its_sigma() {
     assert_eq!(s.shared.lock().last_filter, Some(Filter::PyramidBlur { amount: 0.6 }));
     s.adjustment_end(false);
 }
+
+/// Preview held shows the layer as it was, let go the adjustment again; Apply or Done while it is
+/// held keeps the adjustment, not the layer as it was (they kept the unadjusted layer).
+#[test]
+fn applying_while_preview_is_held_keeps_the_adjustment() {
+    use crate::Adjustment;
+    let Some(s) = session(64, 64) else { return };
+    s.set_color(1.0, 0.0, 0.0);
+    s.set_brush_size(1.0);
+    s.stroke_begin(PointerKind::Finger, vec![sample(5.0, 32.0, 0.0)]);
+    s.stroke_add((1..12).map(|i| sample(5.0 + i as f32 * 5.0, 32.0, i as f64 * 8.0)).collect());
+    s.stroke_end(vec![]);
+    let red = pixel(&s, 32, 32);
+    assert!(s.adjustment_start(Adjustment::Hsb));
+    s.adjustment_hsb(0.8, 0.5, 0.5);
+    let adjusted = pixel(&s, 32, 32);
+    assert_ne!(adjusted, red);
+    // held (twice, as a hold reports each move), let go
+    s.adjustment_preview(true);
+    s.adjustment_preview(true);
+    assert!(s.adjustment_shown().preview);
+    assert_eq!(pixel(&s, 32, 32), red);
+    s.adjustment_preview(false);
+    assert!(!s.adjustment_shown().preview);
+    assert_eq!(pixel(&s, 32, 32), adjusted);
+    // Apply while held: kept, and the adjustment open again on it
+    s.adjustment_preview(true);
+    s.adjustment_apply();
+    assert_eq!(s.adjustment_shown().adjustment, Some(Adjustment::Hsb));
+    assert!(!s.adjustment_shown().preview);
+    assert_eq!(pixel(&s, 32, 32), adjusted);
+    // Done while held: kept
+    s.adjustment_hsb(0.6, 0.5, 0.5);
+    let again = pixel(&s, 32, 32);
+    assert_ne!(again, adjusted);
+    s.adjustment_preview(true);
+    assert_eq!(pixel(&s, 32, 32), adjusted);
+    assert!(s.adjustment_end(true));
+    assert_eq!(pixel(&s, 32, 32), again);
+    assert!(s.undo().is_some());
+    assert_eq!(pixel(&s, 32, 32), adjusted);
+}

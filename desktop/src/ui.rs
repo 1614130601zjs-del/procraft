@@ -2331,7 +2331,6 @@ impl Interface {
                 self.overlays.done("Adjustment applied", false);
             }
             Asked::Undo => session.adjustment_undo(),
-            Asked::Preview => session.adjustment_preview(!session.adjustment_shown().preview),
             Asked::Cancel => self.end_adjustment(session, false),
             Asked::Reset => session.adjustment_reset(),
         }

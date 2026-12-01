@@ -779,18 +779,38 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     val items = listOf(
         Triple(PcIcons.Apply, "Apply", Offset(0f, -1f)) to { vm.applyAdjustment() },
         Triple(PcIcons.PieUndo, "Undo", Offset(-1f, 0f)) to { vm.undoAdjustment() },
-        Triple(PcIcons.Preview, "Preview", Offset(0f, 0f)) to { vm.togglePreview() },
+        Triple(PcIcons.Preview, "Preview", Offset(0f, 0f)) to null,
         Triple(PcIcons.CancelAdjust, "Cancel", Offset(1f, 0f)) to { vm.cancelAdjustment() },
         Triple(PcIcons.PieReset, "Reset", Offset(0f, 1f)) to { vm.resetAdjustment() },
     )
     for ((item, action) in items) {
         val (icon, label, place) = item
+        val gesture = if (action == null) {
+            Modifier.pointerInput(vm) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    down.consume()
+                    vm.previewAdjustment(true)
+                    try {
+                        while (true) {
+                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                            change.consume()
+                            if (!change.pressed) break
+                        }
+                    } finally {
+                        vm.previewAdjustment(false)
+                    }
+                }
+            }
+        } else {
+            Modifier.tap {
+                vm.adjustMenuAt = null
+                action()
+            }
+        }
         Box(
             Modifier.offset(centre.x - 40.dp + step * place.x, centre.y - 40.dp + step * place.y).size(80.dp)
-                .clip(RoundedCornerShape(22.dp)).background(MenuButton).tap {
-                    vm.adjustMenuAt = null
-                    action()
-                },
+                .clip(RoundedCornerShape(22.dp)).background(MenuButton).then(gesture),
         ) {
             // the icon (a 50 frame) 30 across, centred 33 down; the name from 45 down
             Icon(icon, contentDescription = null, tint = MenuButtonText, modifier = Modifier.align(Alignment.TopCenter).padding(top = 18.dp).requiredSize(30.dp))

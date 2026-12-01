@@ -101,10 +101,11 @@ struct AdjustmentBar: View {
 struct AdjustmentMenu: View {
     let model: CanvasModel
     let screen: CGSize
+    @GestureState private var previewHeld = false
 
     private let step: CGFloat = 88
 
-    private func button(_ glyph: PcIcon, _ label: String, _ place: CGPoint, centre: CGPoint, action: @escaping () -> Void) -> some View {
+    private func buttonFace(_ glyph: PcIcon, _ label: String) -> some View {
         ZStack(alignment: .top) {
             RoundedRectangle(cornerRadius: 22, style: .circular).fill(menuButton)
             PcIconView(glyph, size: 30, color: menuButtonText)
@@ -117,11 +118,15 @@ struct AdjustmentMenu: View {
         }
         .frame(width: 80, height: 80)
         .contentShape(Rectangle())
-        .onTapGesture {
-            model.adjustMenuAt = nil
-            action()
-        }
-        .offset(x: centre.x - 40 + step * place.x, y: centre.y - 40 + step * place.y)
+    }
+
+    private func button(_ glyph: PcIcon, _ label: String, _ place: CGPoint, centre: CGPoint, action: @escaping () -> Void) -> some View {
+        buttonFace(glyph, label)
+            .onTapGesture {
+                model.adjustMenuAt = nil
+                action()
+            }
+            .offset(x: centre.x - 40 + step * place.x, y: centre.y - 40 + step * place.y)
     }
 
     var body: some View {
@@ -135,7 +140,11 @@ struct AdjustmentMenu: View {
             ZStack(alignment: .topLeading) {
                 button(PcIcons.apply, "Apply", CGPoint(x: 0, y: -1), centre: centre) { model.applyAdjustment() }
                 button(PcIcons.pieUndo, "Undo", CGPoint(x: -1, y: 0), centre: centre) { model.undoAdjustment() }
-                button(PcIcons.preview, "Preview", .zero, centre: centre) { model.togglePreview() }
+                buttonFace(PcIcons.preview, "Preview")
+                    .gesture(DragGesture(minimumDistance: 0).updating($previewHeld) { _, held, _ in held = true })
+                    .onChange(of: previewHeld) { _, held in model.previewAdjustment(held) }
+                    .onDisappear { model.previewAdjustment(false) }
+                    .offset(x: centre.x - 40, y: centre.y - 40)
                 button(PcIcons.cancelAdjust, "Cancel", CGPoint(x: 1, y: 0), centre: centre) { model.endAdjustment(commit: false) }
                 button(PcIcons.pieReset, "Reset", CGPoint(x: 0, y: 1), centre: centre) { model.resetAdjustment() }
             }

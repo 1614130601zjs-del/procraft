@@ -470,6 +470,8 @@ mod tests {
         s.plugin_filter_switch(format!("{ID}.keep_colour"), true);
         s.plugin_filter_slider(format!("{ID}.cut"), 0.5, true);
         let filtered = layer(&s);
+        s.adjustment_preview(true);
+        assert_eq!(layer(&s), scan);
         s.adjustment_apply();
         assert_eq!(s.adjustment_shown().adjustment, None);
         assert_eq!(layer(&s), filtered);

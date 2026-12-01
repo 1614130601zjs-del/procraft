@@ -1619,9 +1619,8 @@ final class CanvasModel {
         refresh()
     }
 
-    func togglePreview() {
-        session.adjustmentPreview(original: adjustShown?.preview != true)
-        readAdjust()
+    func previewAdjustment(_ held: Bool) {
+        session.adjustmentPreview(original: held)
     }
 
     /// Every value back to where the adjustment started.

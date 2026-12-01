@@ -59,7 +59,6 @@ fn icon(a: Adjustment) -> &'static Icon {
 pub enum Asked {
     Apply,
     Undo,
-    Preview,
     Cancel,
     Reset,
 }
@@ -182,6 +181,7 @@ pub fn menu(
 pub struct Adjustments {
     /// Where the tap menu is open (points), after a tap on the canvas.
     pub menu_at: Option<Pos2>,
+    preview_held: bool,
     /// The Layer / Pencil choice is open (a touch on the canvas closes it).
     pub modes_open: bool,
     /// The menu has turned to the filters imported.
@@ -204,7 +204,10 @@ impl Adjustments {
         backdrops: &mut Vec<f32>,
     ) -> Option<Asked> {
         let shown = session.adjustment_shown();
-        let a = shown.adjustment?;
+        let Some(a) = shown.adjustment else {
+            self.preview_held = false;
+            return None;
+        };
         if let Some(&[x, y]) = shown.clone_puck.as_deref() {
             clone_puck(ctx, pos2(x, y) / ctx.pixels_per_point());
         }
@@ -239,13 +242,18 @@ impl Adjustments {
             hsb_panel(ctx, session, &shown);
         }
         self.toolbars.show(ctx, look, session, &shown, gradients, colours, backdrops);
-        self.pie(ctx, look)
+        let asked = self.pie(ctx, look);
+        if self.preview_held != shown.preview {
+            session.adjustment_preview(self.preview_held);
+        }
+        asked
     }
 
     /// The menu a tap on the canvas opens: apply above, undo to the left, preview in the middle,
     /// cancel to the right and reset below, round the tap, kept on the screen. A tap elsewhere
     /// closes it.
     fn pie(&mut self, ctx: &egui::Context, look: &mut Look) -> Option<Asked> {
+        let was_held = std::mem::take(&mut self.preview_held);
         let tapped = self.menu_at?;
         let screen = ctx.content_rect();
         // 12 from the sides, against the top, 25 above the bottom (as measured)
@@ -259,12 +267,12 @@ impl Adjustments {
         let mut close = false;
         egui::Area::new(Id::unique("adjustment pie")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
             close = ui.allocate_rect(screen, Sense::click()).clicked();
-            let items: [(&Icon, &str, (f32, f32), Asked); 5] = [
-                (&icons::APPLY, "Apply", (0.0, -1.0), Asked::Apply),
-                (&icons::PIE_UNDO, "Undo", (-1.0, 0.0), Asked::Undo),
-                (&icons::PREVIEW, "Preview", (0.0, 0.0), Asked::Preview),
-                (&icons::CANCEL_ADJUST, "Cancel", (1.0, 0.0), Asked::Cancel),
-                (&icons::PIE_RESET, "Reset", (0.0, 1.0), Asked::Reset),
+            let items = [
+                (&icons::APPLY, "Apply", (0.0, -1.0), Some(Asked::Apply)),
+                (&icons::PIE_UNDO, "Undo", (-1.0, 0.0), Some(Asked::Undo)),
+                (&icons::PREVIEW, "Preview", (0.0, 0.0), None),
+                (&icons::CANCEL_ADJUST, "Cancel", (1.0, 0.0), Some(Asked::Cancel)),
+                (&icons::PIE_RESET, "Reset", (0.0, 1.0), Some(Asked::Reset)),
             ];
             for (glyph, label, (dx, dy), what) in items {
                 let centre = at + vec2(PIE_STEP * dx, PIE_STEP * dy);
@@ -282,13 +290,26 @@ impl Adjustments {
                     Weight::Regular,
                     ink,
                 );
-                if ui.interact(button, ui.scope_id().with(("pie", label)), Sense::click()).clicked() {
-                    asked = Some(what);
+                let id = ui.scope_id().with(("pie", label));
+                if let Some(what) = what {
+                    if ui.interact(button, id, Sense::click()).clicked() {
+                        asked = Some(what);
+                    }
+                } else {
+                    let response = ui.interact(button, id, Sense::click_and_drag());
+                    self.preview_held = response.is_pointer_button_down_on()
+                        && ui.input(|i| {
+                            i.focused
+                                && i.pointer.latest_pos().is_some()
+                                && i.pointer.primary_down()
+                                && (was_held || i.pointer.primary_pressed())
+                        });
                 }
             }
         });
         if asked.is_some() || close {
             self.menu_at = None;
+            self.preview_held = false;
         }
         asked
     }
@@ -701,5 +722,45 @@ mod tests {
     fn turned_to_the_filters_the_chevron_turns_it_back_and_otherwise_nothing_is_there() {
         assert_eq!(tapped_at_the_back(true), Some(MenuRow::Back));
         assert_eq!(tapped_at_the_back(false), None);
+    }
+
+    #[test]
+    fn holding_preview_keeps_the_tap_menu_open() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut look = Look::default();
+        crate::look::install_fonts(&ctx);
+        let at = pos2(600.0, 450.0);
+        let mut adjustments = Adjustments { menu_at: Some(at), ..Default::default() };
+        let mut frame = |events| {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 900.0))),
+                events,
+                ..RawInput::default()
+            };
+            let mut asked = None;
+            let mut output = ctx.run_ui(raw, |ui| asked = adjustments.pie(ui.ctx(), &mut look));
+            output.textures_delta.clear();
+            (adjustments.preview_held, asked, adjustments.menu_at)
+        };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![Event::PointerMoved(at)]);
+        assert_eq!(frame(vec![press(at, true)]), (true, None, Some(at)));
+        assert_eq!(frame(vec![press(at, false)]), (false, None, Some(at)));
+
+        let outside = at + vec2(165.0, 0.0);
+        assert_eq!(frame(vec![press(at, true)]), (true, None, Some(at)));
+        assert_eq!(frame(vec![Event::PointerMoved(outside)]), (true, None, Some(at)));
+        assert_eq!(frame(vec![press(outside, false)]), (false, None, Some(at)));
+
+        assert_eq!(frame(vec![press(at, true)]), (true, None, Some(at)));
+        assert_eq!(frame(vec![Event::PointerGone]), (false, None, Some(at)));
+        assert_eq!(frame(vec![Event::PointerMoved(at)]), (false, None, Some(at)));
     }
 }
