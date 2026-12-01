@@ -152,8 +152,9 @@ impl Shared {
         self.edits_saved.store(if saved { edits } else { crate::project::NOT_SAVED }, Relaxed);
         self.reopened.fetch_add(1, Relaxed);
         log::warn!(
-            "the artwork opened again after the GPU device was lost: {}",
-            if saved { "as last saved" } else { "never saved, its layers empty" }
+            "the artwork opened again after the GPU device was lost: {}; {}",
+            if saved { "as last saved" } else { "never saved, its layers empty" },
+            crate::log_notes::gpu_held_said()
         );
         // the lost artwork's state let go (outside the holds)
         drop(fresh);

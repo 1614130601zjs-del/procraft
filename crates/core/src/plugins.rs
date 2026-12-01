@@ -1374,13 +1374,37 @@ impl Plugins {
         only: Option<&[Hook]>,
         marks: &str,
     ) -> Result<(Running, Vec<Hook>), Stop> {
+        let started = std::time::Instant::now();
         let store = self.store.as_deref().ok_or(Stop::Damaged)?;
         let (hooks, bytes) = plugin_file::read_code(store, id, version).ok_or(Stop::Damaged)?;
         let hooks = only.map_or(hooks, <[Hook]>::to_vec);
         let kept = plugin_file::read_kept(store, id);
-        let mut running = Running::start_told(&bytes, values, &hooks, permissions, kept.as_deref())?;
+        let mut running = Running::start_told(&bytes, values, &hooks, permissions, kept.as_deref())
+            .inspect_err(|stop| log::warn!(target: "plugins", "plugin {id} {version} couldn't start: {stop:?}"))?;
         running.own(id);
         running.own_marks(marks);
+        let took = started.elapsed();
+        // each plugin's first start in a run told, with its version, its size and how long it took
+        static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let first = {
+            let mut told = TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let first = !told.iter().any(|t| t == id);
+            if first && told.len() < 256 {
+                told.push(id.to_owned());
+            }
+            first
+        };
+        if first {
+            log::info!(
+                target: "plugins",
+                "plugin {id} {version} started in {} ms: {} KB of code, {} hooks",
+                took.as_millis(),
+                bytes.len() / 1024,
+                hooks.len()
+            );
+        } else {
+            crate::watch_notes::plugin_took(id, "starting its code", took);
+        }
         Ok((running, hooks))
     }
 
@@ -2315,6 +2339,10 @@ impl Plugins {
             })
         };
         let Some((id, version, index, values, permissions, marks)) = found else { return false };
+        let noted = |ran: bool| {
+            let n = [crate::trail::plugin_number(&id), i64::try_from(index).unwrap_or(-1), i64::from(ran)];
+            crate::trail::note(crate::trail::Act::PluginAction, n);
+        };
         // another action closes a panel open
         *self.open_panel() = None;
         let started = self.start_code(&id, &version, &values, &permissions, None, &marks);
@@ -2326,6 +2354,7 @@ impl Plugins {
             self.keep_from(&id, &mut running)?;
             Ok(running)
         });
+        noted(ran.is_ok());
         match ran {
             Ok(mut running) => {
                 // a panel it showed stays open, with this copy of its code

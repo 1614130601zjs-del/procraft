@@ -7,6 +7,9 @@
 //! - PROCRAFT_PREVIEW_KEY: the brushes' sample strokes (see `src/drawn_previews.rs`), FNV-1a of
 //!   all the code a stroke is drawn by (the engine's, the GPU's with its shaders, the core's but
 //!   its tests) and of the libraries it is built with.
+//! - PROCRAFT_COMMIT: the commit the build was made from (CI's `GITHUB_SHA`, else git's), its first
+//!   nine digits, and "+" after them where the files differ from it; "unknown" without either. A
+//!   shared log says which build it came from: every test build of a version names that version.
 
 use std::path::{Path, PathBuf};
 
@@ -30,6 +33,35 @@ fn main() {
     previews.sort();
     previews.push(PathBuf::from(LOCK));
     println!("cargo:rustc-env=PROCRAFT_PREVIEW_KEY={:016x}", key_of(&previews));
+    println!("cargo:rustc-env=PROCRAFT_COMMIT={}", commit());
+}
+
+/// The commit the build is made from (see PROCRAFT_COMMIT above).
+fn commit() -> String {
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    if let Ok(sha) = std::env::var("GITHUB_SHA")
+        && sha.len() >= 9
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return sha[..9].to_owned();
+    }
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    // (a commit made, or the branch moved, runs this again: git's own record of where HEAD is)
+    for path in ["HEAD", "index"] {
+        if let Some(at) = git(&["rev-parse", "--git-path", path]) {
+            println!("cargo:rerun-if-changed={at}");
+        }
+    }
+    match git(&["rev-parse", "--short=9", "HEAD"]) {
+        Some(sha) if !sha.is_empty() => {
+            let changed = git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty());
+            if changed { format!("{sha}+") } else { sha }
+        }
+        _ => "unknown".to_owned(),
+    }
 }
 
 /// FNV-1a of the files at `paths`, their names with them (the same for a checkout with Windows

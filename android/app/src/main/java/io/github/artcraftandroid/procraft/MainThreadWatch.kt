@@ -13,11 +13,14 @@ import java.util.concurrent.atomic.AtomicLong
  * account of an app it closed as not responding, and a log shared after such a freeze said nothing of it (#448).
  */
 object MainThreadWatch {
-    /** How often the app's thread is asked to answer, ms. */
-    const val LOOK_MS = 500L
+    /** How often the app's thread is asked to answer, ms: often enough to see it kept a quarter second. */
+    const val LOOK_MS = 100L
 
     /** How long it may keep the asker waiting before that is told, ms. */
     const val STALL_MS = 2000L
+
+    /** A wait this long (ms) is counted for the log's line of the thread's waits (see the core's log_main_thread_wait). */
+    const val WAIT_TOLD_MS = 250L
 
     /** How many of the stack's frames are told. */
     private const val FRAMES_TOLD = 40
@@ -48,16 +51,25 @@ object MainThreadWatch {
         val stalls = Stalls()
         val answered = AtomicLong(SystemClock.uptimeMillis())
         val asked = AtomicBoolean(false)
+        // how long the last ask waited for its answer, ms (0: told already)
+        val waited = AtomicLong(0)
         try {
             while (watcher === Thread.currentThread()) {
                 // asked again only once it has answered, so a stalled thread's queue doesn't fill with asks
                 if (asked.compareAndSet(false, true)) {
+                    val at = SystemClock.uptimeMillis()
                     handler.post {
-                        answered.set(SystemClock.uptimeMillis())
+                        val now = SystemClock.uptimeMillis()
+                        answered.set(now)
+                        waited.set(now - at)
                         asked.set(false)
                     }
                 }
                 Thread.sleep(LOOK_MS)
+                // a wait of a quarter second or more, in the log (the core says how many and the longest, at most once a
+                // minute, with the last action taken)
+                val wait = waited.getAndSet(0)
+                if (wait >= WAIT_TOLD_MS) runCatching { io.github.artcraftandroid.procraft.core.logMainThreadWait(wait.toULong(), "") }
                 when (val told = stalls.look(SystemClock.uptimeMillis(), answered.get())) {
                     is Stalls.Told.Stalled -> AppLog.w("ProCraft", "the app's thread hasn't answered for ${told.ms} ms; it is at:\n${stackOf(main)}")
                     is Stalls.Told.Answered -> AppLog.w("ProCraft", "the app's thread answered again after ${told.ms} ms")

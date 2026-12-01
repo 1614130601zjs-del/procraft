@@ -590,6 +590,15 @@ impl CanvasSession {
     /// can't be adjusted. The amount starts at none (a gradient map's at all of it), HSB, colour
     /// balance and curves as they were; the other adjustments keep their settings.
     pub fn adjustment_start(&self, adjustment: Adjustment) -> bool {
+        let opened = self.adjustment_start_now(adjustment);
+        let mut name = crate::trail::Name::NONE;
+        let _ = std::fmt::Write::write_fmt(&mut name, format_args!("{adjustment:?}"));
+        crate::trail::note_named(crate::trail::Act::AdjustmentBegan, name, [i64::from(opened), 0, 0]);
+        opened
+    }
+
+    /// [`CanvasSession::adjustment_start`], before the trail notes it.
+    fn adjustment_start_now(&self, adjustment: Adjustment) -> bool {
         self.frames_laid_first();
         // Liquify leaves an alpha locked layer alone; the others take one layer
         use crate::layers::Blocked;
@@ -664,6 +673,7 @@ impl CanvasSession {
             a.open.take().is_some()
         });
         if open {
+            crate::trail::note(crate::trail::Act::AdjustmentEnded, [i64::from(commit), 0, 0]);
             self.adjust_end(commit);
             let mut st = self.shared.lock();
             st.scene_selection_back();

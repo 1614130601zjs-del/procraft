@@ -207,6 +207,60 @@ fn memory_total() -> Option<u64> {
     Some(kb * 1024).filter(|&b| b > 0)
 }
 
+/// How often the memory left to the system is looked at, and how little of it (a share) is
+/// warned of in the log, as a tablet's system warns of memory.
+const MEMORY_LOOK_EVERY: Duration = Duration::from_secs(10);
+const MEMORY_LOW_SHARE: u64 = 10;
+
+/// What the system has left to give (MB) and the most it could (MB), and what that is called:
+/// on Windows its commit charge (what programs may hold, the page file with the memory), elsewhere
+/// the memory available. None where the system doesn't say.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn memory_left() -> Option<(u64, u64, &'static str)> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: `status` is a MEMORYSTATUSEX with its length set, as the call asks
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some((status.ullAvailPageFile >> 20, status.ullTotalPageFile >> 20, "the commit charge"))
+}
+
+/// What the system has left to give and the most it could (MB): Linux's memory available.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn memory_left() -> Option<(u64, u64, &'static str)> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |key: &str| -> Option<u64> {
+        let line = meminfo.lines().find_map(|l| l.strip_prefix(key))?;
+        line.trim().strip_suffix("kB")?.trim().parse().ok()
+    };
+    Some((kb("MemAvailable:")? >> 10, kb("MemTotal:")? >> 10, "the memory available"))
+}
+
+#[cfg(target_os = "macos")]
+fn memory_left() -> Option<(u64, u64, &'static str)> {
+    None
+}
+
+/// Looks, at most once each [`MEMORY_LOOK_EVERY`], at what memory the system has left, and warns
+/// of it in the log (the core says it at most once a while) when it is within
+/// [`MEMORY_LOW_SHARE`] of its most: a log shared after the app was ended for its memory says so.
+fn watch_memory() {
+    static LOOKED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut looked = LOOKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if looked.is_some_and(|at| at.elapsed() < MEMORY_LOOK_EVERY) {
+            return;
+        }
+        *looked = Some(Instant::now());
+    }
+    if let Some((left, most, what)) = memory_left()
+        && most > 0
+        && left * MEMORY_LOW_SHARE < most
+    {
+        procraft_core::log_memory_warning(format!("{what} within a tenth of its most ({} GB)", most >> 10), left);
+    }
+}
+
 /// How long an artwork opens before it says so, as the tablet's.
 const SLOW_OPENING: Duration = Duration::from_millis(500);
 
@@ -240,6 +294,12 @@ impl Drop for Timed {
             let drew =
                 self.2.as_ref().and_then(std::sync::Weak::upgrade).map(|s| s.slow_frame_note()).unwrap_or_default();
             log::warn!("{} took {} ms{}{drew}", self.0, took.as_millis(), frame_parts::said());
+        }
+        // the window's thread kept from the input a quarter second or more: counted with the
+        // tablets' waits, told at most once a minute with the longest
+        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        if ms >= 250 {
+            procraft_core::log_main_thread_wait(ms, self.0.to_owned());
         }
     }
 }
@@ -1048,6 +1108,7 @@ impl App {
             self.again = Some(self.again.map_or(soon, |due| due.min(soon)));
         }
         self.follow_title();
+        watch_memory();
         self.zoom_on();
         // Project canvas shows the canvas as just drawn
         if let (Some(p), Some(screen)) = (self.projection.as_mut(), &self.screen) {
@@ -1108,6 +1169,8 @@ impl App {
 
     /// The window goes and the app ends, the files still being written finished first.
     fn close_window(&mut self, event_loop: &ActiveEventLoop) {
+        // the last actions, odd strokes and the drawing's pace into the log before it ends
+        procraft_core::log_action_trail("as the app closes".to_owned());
         files::finish_writing();
         files::tell_what_was_told();
         self.closed = true;

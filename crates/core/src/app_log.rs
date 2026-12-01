@@ -11,7 +11,8 @@
 //! files is left out of every line (see [`redact`]).
 //!
 //! Help's Share log hands both logs on as one text file, with the GPU start record the device
-//! module keeps (see [`write_log_to_share`]); so does the gallery's question about an artwork whose
+//! module keeps (see [`write_log_to_share`]), the last actions taken written in first (see
+//! `trail.rs`); so does the gallery's question about an artwork whose
 //! opening closed the app. Each log begins with its run's process, so that the log of a run that
 //! closed while it opened an artwork is kept apart as well (see [`keep_log_of_ended_runs`]): the
 //! starts after it would otherwise push it out before it is shared.
@@ -100,6 +101,14 @@ pub fn start_log_file(dir: String, header: String) {
     } else {
         log::warn!("the log's file couldn't be made");
     }
+}
+
+/// The commit the app was built from (nine hex digits, "+" after them for changes not committed;
+/// "unknown" where it isn't known), for the log's first line: every test build of a version says
+/// that version alone.
+#[uniffi::export]
+pub fn build_commit() -> String {
+    env!("PROCRAFT_COMMIT").to_owned()
 }
 
 /// A line of the interface's log (`tag`: the part of the app it comes from), into the file only:
@@ -201,6 +210,8 @@ fn without_offset(function: &str) -> &str {
 /// whether it was written.
 #[uniffi::export]
 pub fn write_log_to_share(dir: String, to: String) -> bool {
+    // what waits to be told goes in first: the last actions, the odd strokes, the drawing's pace
+    crate::log_notes::tell_what_waits("as the log is shared");
     let text = shared_log(Path::new(&dir));
     let to = Path::new(&to);
     if let Some(folder) = to.parent() {

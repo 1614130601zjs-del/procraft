@@ -681,6 +681,7 @@ impl CanvasSession {
             return false;
         }
         st.doc = trial;
+        note_layers("duplicate layers", before.layers().len(), &st.doc);
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step("duplicate layers");
             canvas.duplicate_layers(pairs, before);
@@ -809,7 +810,7 @@ impl CanvasSession {
     /// Moves layer or group `id` (with its mask, or everything in it) to `position`, counted from
     /// the bottom without them. Landing in a group, it joins it.
     pub fn move_layer(&self, id: u64, position: u32) -> bool {
-        self.change("move layer", |d| {
+        self.change_noted("move layer", Some(Some(LayerId(id))), |d| {
             let to = usize::try_from(position).unwrap_or(usize::MAX);
             let before = d.layers().to_vec();
             (d.move_layer(LayerId(id), to) && d.layers() != before.as_slice()).then_some(())
@@ -837,6 +838,7 @@ impl CanvasSession {
     /// (see [`crate::RowDragging`]).
     pub fn drag_rows(&self, id: Option<u64>) -> std::sync::Arc<crate::RowDragging> {
         let (unit, order) = self.drop_order(id);
+        crate::trail::note(crate::trail::Act::RowDrag, [unit.len() as i64, order.len() as i64, 0]);
         crate::row_drag::RowDragging::new(unit, order)
     }
 
@@ -845,8 +847,16 @@ impl CanvasSession {
     /// picked one) takes them all along, in their order. One undo step; false if nothing moved.
     pub fn drop_row(&self, id: u64, place: RowDrop) -> bool {
         let layers = self.layers();
-        let Some((_, together)) = moving(&layers, id) else { return false };
-        let Some(place) = place.engine() else { return false };
+        let let_go =
+            |why: &str| crate::trail::note_named(crate::trail::Act::RowDropped, crate::trail::Name::of(why), [0; 3]);
+        let Some((_, together)) = moving(&layers, id) else {
+            let_go("no such layer");
+            return false;
+        };
+        let Some(place) = place.engine() else {
+            let_go("where it was");
+            return false;
+        };
         let combined =
             matches!(place, Place::Onto(t) if layers.iter().any(|l| l.id == t.0 && l.kind == LayerType::Paint));
         let name = match (combined, together) {
@@ -854,11 +864,16 @@ impl CanvasSession {
             (false, true) => "move layers",
             (false, false) => "move layer",
         };
-        self.change(name, |d| {
-            let moved = if together { d.move_chosen_to(place) } else { d.move_to(LayerId(id), place) };
-            moved.then_some(())
-        })
-        .is_some()
+        let moved = self
+            .change_noted(name, Some(Some(LayerId(id))), |d| {
+                let moved = if together { d.move_chosen_to(place) } else { d.move_to(LayerId(id), place) };
+                moved.then_some(())
+            })
+            .is_some();
+        if !moved {
+            let_go("nothing moved");
+        }
+        moved
     }
 
     /// Why the current layer takes no change (a stroke, a transform, an adjustment, clearing,
@@ -970,7 +985,7 @@ impl CanvasSession {
     /// Moves the current and picked layers together to `position` of the stack without them
     /// (0 = bottom), as [`CanvasSession::move_layer`] moves one.
     pub fn move_chosen(&self, position: u32) -> bool {
-        self.change("move layers", |d| {
+        self.change_noted("move layers", Some(None), |d| {
             let to = usize::try_from(position).unwrap_or(usize::MAX);
             let before = d.layers().to_vec();
             (d.move_chosen(to) && d.layers() != before.as_slice()).then_some(())
@@ -1019,7 +1034,9 @@ impl CanvasSession {
             canvas.name_next_step("merge down");
             canvas.merge_down_with_masks(upper, lower, masks, drop_lower, before, within);
         }
+        let had = st.doc.layers().len();
         st.doc.finish_merge_down(id);
+        note_layers("merge down", had, &st.doc);
         st.revision += 1;
         self.shared.frame(st);
         true
@@ -1526,7 +1543,9 @@ impl CanvasSession {
                 canvas.collapse_steps();
             }
         }
+        let had = st.doc.layers().len();
         st.doc.finish_merge_chosen(lower, &uppers);
+        note_layers("merge layers", had, &st.doc);
         st.revision += 1;
         self.shared.frame(st);
         true
@@ -1535,12 +1554,24 @@ impl CanvasSession {
     /// An undoable change to the document, called `name` by undo and redo; `f` returns `Some`
     /// when it changed something (and must leave the document alone otherwise).
     pub(crate) fn change<T>(&self, name: &str, f: impl FnOnce(&mut Document) -> Option<T>) -> Option<T> {
+        self.change_noted(name, None, f)
+    }
+
+    /// [`CanvasSession::change`], noted in the actions trail: as a layer `moved` (or the current
+    /// one, `Some(None)`) from its place to its new one, or as a change to the layers.
+    fn change_noted<T>(
+        &self,
+        name: &str,
+        moved: Option<Option<LayerId>>,
+        f: impl FnOnce(&mut Document) -> Option<T>,
+    ) -> Option<T> {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         st.finish_stroke();
         st.settle();
         let before = st.doc.clone();
         let out = f(&mut st.doc)?;
+        note_change(name, moved, &before, &st.doc);
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(name);
             canvas.record_document(before);
@@ -1583,11 +1614,36 @@ impl CanvasSession {
         }
         if done {
             st.settle();
+            note_layers(name, st.doc.layers().len(), &st.doc);
         }
         st.revision += 1;
         self.shared.frame(st);
         true
     }
+}
+
+/// The change `name` from `before` to `after` noted in the actions trail: a layer moved (`moved`:
+/// which, or the current one) from its place to its new one (counted from the bottom), or else
+/// as a change to the layers (see [`note_layers`]).
+fn note_change(name: &str, moved: Option<Option<LayerId>>, before: &Document, after: &Document) {
+    use crate::trail::{Act, Name, note_named};
+    let place = |doc: &Document, id: LayerId| doc.layers().iter().position(|l| l.id == id).map_or(-1, |i| i as i64);
+    match moved {
+        Some(which) => {
+            let id = which.unwrap_or_else(|| before.current());
+            let to = [place(before, id), place(after, id), after.layers().len() as i64];
+            note_named(Act::LayerMoved, Name::step(name), to);
+        }
+        None => note_layers(name, before.layers().len(), after),
+    }
+}
+
+/// The change `name` to the layers, `before` of them before it, noted in the actions trail: how
+/// many there are now, and where the current one is (from the bottom).
+pub(crate) fn note_layers(name: &str, before: usize, after: &Document) {
+    use crate::trail::{Act, Name, note_named};
+    let current = after.layers().iter().position(|l| l.id == after.current()).map_or(-1, |i| i as i64);
+    note_named(Act::Layers, Name::step(name), [before as i64, after.layers().len() as i64, current]);
 }
 
 impl crate::State {

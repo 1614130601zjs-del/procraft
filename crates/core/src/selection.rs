@@ -75,6 +75,11 @@ impl State {
         if self.selection == before {
             return;
         }
+        if self.selection.is_none() {
+            crate::trail::note(crate::trail::Act::SelectionCleared, [0; 3]);
+        } else {
+            crate::trail::note_named(crate::trail::Act::Selection, crate::trail::Name::step(name), [0; 3]);
+        }
         let coverage = self.selection.as_ref().map(|m| m.data.as_slice());
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
             canvas.name_next_step(name);

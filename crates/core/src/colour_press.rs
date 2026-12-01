@@ -226,6 +226,15 @@ impl Press {
     fn tell(&mut self, turn: PressTurn) -> PressTurn {
         if turn != PressTurn::None {
             self.told = true;
+            // the colour button's press, as it was taken, in the actions trail
+            let said = match turn {
+                PressTurn::Tap => "the colour button tapped",
+                PressTurn::Hold => "the colour button held: the previous colour",
+                _ => "the colour button's colour dragged out",
+            };
+            if matches!(self.rules, Rules::Button { .. }) {
+                crate::trail::note_named(crate::trail::Act::Gesture, crate::trail::Name::of(said), [0; 3]);
+            }
         }
         turn
     }

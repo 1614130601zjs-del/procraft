@@ -12,6 +12,7 @@
 //! the canvas's lock (the desktop's after its frame has let go of it), and never waits.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use procraft_engine::document::{Document, LayerId, LayerKind};
@@ -82,6 +83,9 @@ pub(crate) struct BrushNote {
     pub(crate) wet: bool,
     /// How its stamps go down where that is a way of its own (see [`laid_way`]); empty otherwise.
     pub(crate) laid: &'static str,
+    /// How much it smooths the pen's path, 0..1: streamline, stabilisation and motion filtering (a
+    /// brush that feels stiff or late holds the pen back by these).
+    pub(crate) smoothing: [f32; 3],
 }
 
 /// How `brush`'s stamps go down, for the log, where that is a way of its own: dry paint laid in
@@ -115,6 +119,7 @@ impl BrushNote {
             dual: brush.secondary.is_some(),
             wet: brush.mixes_wet(),
             laid: laid_way(brush),
+            smoothing: [brush.streamline, brush.setting("stabilization"), brush.setting("motion_filtering")],
         }
     }
 }
@@ -137,6 +142,15 @@ impl std::fmt::Display for BrushNote {
         }
         if !self.laid.is_empty() {
             write!(f, ", {}", self.laid)?;
+        }
+        // (the smoothing each brush has, said only where it holds the pen back noticeably)
+        let [streamline, stabilisation, filtering] = self.smoothing.map(|s| (s.clamp(0.0, 1.0) * 100.0).round());
+        for (amount, what) in
+            [(streamline, "streamline"), (stabilisation, "stabilisation"), (filtering, "motion filtering")]
+        {
+            if amount >= 5.0 {
+                write!(f, ", {what} {amount}%")?;
+            }
         }
         Ok(())
     }
@@ -257,6 +271,18 @@ impl FrameNotes {
         if notes.memory_looked.is_none_or(|at| now.saturating_duration_since(at) >= MEMORY_LOOK_EVERY) {
             notes.memory_looked = Some(now);
             notes.resident = resident_mb();
+            // what the canvas holds, for a warning of memory from the system (see
+            // [`log_memory_warning`])
+            let canvas = st.canvas.as_deref();
+            let held = canvas.map_or(0, |c| c.texture_bytes().saturating_add(c.work_buffer_bytes()) >> 20);
+            CANVAS_HELD_MB.store(held, Ordering::Relaxed);
+            HISTORY_MB.store(canvas.map_or(0, |c| c.history_bytes() >> 20), Ordering::Relaxed);
+            // a new peak of what the canvas holds on the GPU, a step at a time
+            let peak = GPU_PEAK_MB.load(Ordering::Relaxed);
+            if held >= peak.saturating_add(GPU_PEAK_STEP_MB) {
+                GPU_PEAK_MB.store(held, Ordering::Relaxed);
+                log::info!("{}", gpu_peak_line(held, GPU_BUDGET_MB.load(Ordering::Relaxed)));
+            }
             if let Some(mb) = notes.resident.filter(|&mb| mb >= notes.memory_told.saturating_add(MEMORY_STEP_MB)) {
                 notes.memory_told = mb / MEMORY_STEP_MB * MEMORY_STEP_MB;
                 let canvas = st.canvas.as_deref();
@@ -298,12 +324,353 @@ impl CanvasSession {
     }
 }
 
+/// The canvas made last (its size and layers; none once its artwork is left), and what it held
+/// when the frames last looked (MB): its textures and work buffers, its undo history on the GPU.
+static CANVAS_MADE: std::sync::Mutex<Option<(u32, u32, usize)>> = std::sync::Mutex::new(None);
+static CANVAS_HELD_MB: AtomicU64 = AtomicU64::new(0);
+static HISTORY_MB: AtomicU64 = AtomicU64::new(0);
+
+/// The peak of what the canvas holds on the GPU (MB), told each time it passes another
+/// [`GPU_PEAK_STEP_MB`]; and the budget the canvas made last has for its layers (MB, 0: none).
+static GPU_PEAK_MB: AtomicU64 = AtomicU64::new(0);
+static GPU_BUDGET_MB: AtomicU64 = AtomicU64::new(0);
+const GPU_PEAK_STEP_MB: u64 = 256;
+
+/// The line telling what a canvas just made holds on the GPU: `textures` MB of its layers'
+/// `budget` (MB; 0: every layer kept on the GPU), and the most its undo history may take.
+pub(crate) fn gpu_budget_line(textures: u64, budget: u64, history_most: u64) -> String {
+    let budget = if budget == 0 {
+        "no budget: every layer kept on the GPU".to_owned()
+    } else {
+        format!("a budget of {budget} MB")
+    };
+    format!("the canvas holds {textures} MB on the GPU, of {budget}; its undo history may take {history_most} MB")
+}
+
+/// The line telling a new peak of what the canvas holds on the GPU (MB), of its `budget` (MB).
+pub(crate) fn gpu_peak_line(held: u64, budget: u64) -> String {
+    let of = if budget == 0 { String::new() } else { format!(" (the layers' budget {budget} MB)") };
+    format!("the canvas holds {held} MB on the GPU in its textures and work buffers, its most so far{of}")
+}
+
+/// What the canvas held on the GPU when the frames last looked, at its peak, and its budget, for a
+/// lost device's line.
+pub(crate) fn gpu_held_said() -> String {
+    format!(
+        "the canvas held {} MB on the GPU (at most {} MB), its layers' budget {} MB",
+        CANVAS_HELD_MB.load(Ordering::Relaxed),
+        GPU_PEAK_MB.load(Ordering::Relaxed),
+        GPU_BUDGET_MB.load(Ordering::Relaxed)
+    )
+}
+
+/// A canvas made: what it holds on the GPU, and its budget (see [`gpu_budget_line`]); the peak
+/// counts from it.
+pub(crate) fn canvas_on_gpu(canvas: &procraft_gpu::Canvas) {
+    let (textures, budget) = (canvas.texture_bytes() >> 20, canvas.resident_budget() >> 20);
+    GPU_BUDGET_MB.store(budget, Ordering::Relaxed);
+    GPU_PEAK_MB.store(textures, Ordering::Relaxed);
+    log::info!("{}", gpu_budget_line(textures, budget, canvas.history_most() >> 20));
+}
+
+/// A canvas `size` with `layers` was made (`None`: the artwork was left).
+pub(crate) fn canvas_made(made: Option<((u32, u32), usize)>) {
+    *CANVAS_MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = made.map(|((w, h), l)| (w, h, l));
+    if made.is_none() {
+        CANVAS_HELD_MB.store(0, Ordering::Relaxed);
+        HISTORY_MB.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The least time between two lines telling the system's warnings of memory of one kind.
+const MEMORY_WARNING_EVERY: Duration = Duration::from_secs(30);
+
+/// The warnings of memory told, and held back since (see [`MEMORY_WARNING_EVERY`]).
+#[derive(Default)]
+pub(crate) struct MemoryWarnings {
+    last: Option<(String, Instant)>,
+    held: u32,
+}
+
+impl MemoryWarnings {
+    /// Whether warning `what` at `now` is told: if so, how many were held back before it.
+    pub(crate) fn tell(&mut self, what: &str, now: Instant) -> Option<u32> {
+        let due = self
+            .last
+            .as_ref()
+            .is_none_or(|(last, at)| last != what || now.saturating_duration_since(*at) >= MEMORY_WARNING_EVERY);
+        if !due {
+            self.held += 1;
+            return None;
+        }
+        self.last = Some((what.to_owned(), now));
+        Some(std::mem::take(&mut self.held))
+    }
+}
+
+static MEMORY_WARNINGS: std::sync::Mutex<MemoryWarnings> =
+    std::sync::Mutex::new(MemoryWarnings { last: None, held: 0 });
+
+/// What the app holds as a warning of memory comes: what the system says is there for it and
+/// what it holds resident (MB, where told), the canvas sessions alive, the canvas made last and
+/// what that holds (MB: its textures and work buffers, its undo history).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub(crate) available: Option<u64>,
+    pub(crate) resident: Option<u64>,
+    pub(crate) sessions: u64,
+    pub(crate) canvas: Option<(u32, u32, usize)>,
+    pub(crate) canvas_mb: u64,
+    pub(crate) history_mb: u64,
+}
+
+/// The line telling the system's warning of memory `what`, with what the app holds, and `held`
+/// warnings held back since the last line.
+pub(crate) fn memory_warning_line(what: &str, app: &Held, held: u32) -> String {
+    let mut line = format!("the system warns of memory: {what}");
+    if let Some(mb) = app.available {
+        line += &format!("; {mb} MB available");
+    }
+    if let Some(mb) = app.resident {
+        line += &format!("; the app holds {mb} MB resident");
+    }
+    line += &format!("; {} canvas sessions alive", app.sessions);
+    match app.canvas {
+        Some((w, h, layers)) => {
+            line += &format!(
+                ", the last canvas made {w}×{h} px with {layers} layers, holding {} MB in its textures and work \
+                 buffers and {} MB in its undo history",
+                app.canvas_mb, app.history_mb
+            )
+        }
+        None => line += ", no artwork open",
+    }
+    if held > 0 {
+        line += &format!(" ({held} more warnings since the last line)");
+    }
+    line
+}
+
+/// Tells a warning of memory from the system in the log (`what`: the system's words for it, as the
+/// app has them; `available_mb`: what the system says is still there for the app, 0 if it doesn't
+/// say), with what the app and its canvas hold; at most once each [`MEMORY_WARNING_EVERY`] for the
+/// same warning. The actions trail goes in with it: the system may end the app next.
+#[uniffi::export]
+pub fn log_memory_warning(what: String, available_mb: u64) {
+    let held = MEMORY_WARNINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tell(&what, Instant::now());
+    let Some(held) = held else { return };
+    let app = Held {
+        available: (available_mb > 0).then_some(available_mb),
+        resident: resident_mb(),
+        sessions: crate::live_sessions(),
+        canvas: *CANVAS_MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        canvas_mb: CANVAS_HELD_MB.load(Ordering::Relaxed),
+        history_mb: HISTORY_MB.load(Ordering::Relaxed),
+    };
+    log::warn!(target: "memory", "{}", memory_warning_line(&what, &app, held));
+    tell_what_waits("as the system warns of memory");
+}
+
+/// Writes into the log what waits to be told (`why`: what for): the odd strokes, the pace of the
+/// drawing and the actions trail. Called as the log is shared, as the app crashes or goes away;
+/// never waits on what it reads.
+#[uniffi::export]
+pub fn log_action_trail(why: String) {
+    tell_what_waits(&why);
+}
+
+pub(crate) fn tell_what_waits(why: &str) {
+    crate::watch_notes::tell_states_now();
+    crate::watch_notes::tell_waits_now();
+    crate::odd_strokes::tell_now();
+    tell_pace(true);
+    crate::trail::write_unwritten(why);
+}
+
+/// How the drawing keeps pace, from the input to the frame that shows it, and from one frame to
+/// the next while input comes: told in a line at most once each [`PACE_EVERY`], once
+/// [`PACE_FRAMES_LEAST`] frames have been counted.
+const PACE_EVERY: Duration = Duration::from_secs(60);
+const PACE_FRAMES_LEAST: u32 = 30;
+
+/// Input this far apart is a pause: the frames either side of it aren't counted as apart.
+const PACE_PAUSE: Duration = Duration::from_millis(250);
+
+/// The widest a [`Spread`] counts each millisecond in; longer goes in its last count.
+const SPREAD_MS: usize = 250;
+
+/// How times (ms) spread: a count for each whole millisecond up to [`SPREAD_MS`], and the longest.
+#[derive(Clone)]
+pub(crate) struct Spread {
+    counts: [u32; SPREAD_MS + 1],
+    all: u32,
+    most: f32,
+}
+
+impl Spread {
+    pub(crate) const fn new() -> Spread {
+        Spread { counts: [0; SPREAD_MS + 1], all: 0, most: 0.0 }
+    }
+
+    pub(crate) fn add(&mut self, ms: f32) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let at = (ms as usize).min(SPREAD_MS);
+        if let Some(count) = self.counts.get_mut(at) {
+            *count = count.saturating_add(1);
+        }
+        self.all = self.all.saturating_add(1);
+        self.most = self.most.max(ms);
+    }
+
+    /// The time (whole ms, rounded up) that `share` (0..1) of the times are within; none for none.
+    pub(crate) fn within(&self, share: f32) -> Option<u32> {
+        if self.all == 0 {
+            return None;
+        }
+        let want = ((self.all as f32 * share).ceil() as u32).max(1);
+        let mut seen = 0u32;
+        for (ms, &count) in self.counts.iter().enumerate() {
+            seen = seen.saturating_add(count);
+            if seen >= want {
+                // (past the widest: the longest seen)
+                return Some(if ms == SPREAD_MS { self.most.ceil() as u32 } else { ms as u32 + 1 });
+            }
+        }
+        Some(self.most.ceil() as u32)
+    }
+
+    /// `median 21 ms, 95% within 38 ms, at worst 120 ms`.
+    fn said(&self) -> String {
+        match (self.within(0.5), self.within(0.95)) {
+            (Some(median), Some(most)) => {
+                format!("median {median} ms, 95% within {most} ms, at worst {} ms", self.most.ceil() as u32)
+            }
+            _ => "none counted".to_owned(),
+        }
+    }
+}
+
+/// The drawing's pace (see [`PACE_EVERY`]).
+pub(crate) struct Pace {
+    /// From the input taken to the frame showing it shown; between frames each showing input.
+    latency: Spread,
+    apart: Spread,
+    frames: u32,
+    /// When counting began, when the last line was, and when the last frame showing input was.
+    since: Option<Instant>,
+    told: Option<Instant>,
+    last_inked: Option<Instant>,
+}
+
+impl Pace {
+    pub(crate) const fn new() -> Pace {
+        Pace { latency: Spread::new(), apart: Spread::new(), frames: 0, since: None, told: None, last_inked: None }
+    }
+
+    /// A frame shown at `now`, showing input that came `ms` before it. Frames showing input one
+    /// after another count how far apart they were; a pause in the input (more than
+    /// [`PACE_PAUSE`]) begins that again.
+    pub(crate) fn shown(&mut self, now: Instant, ms: f32) {
+        self.since.get_or_insert(now);
+        self.latency.add(ms);
+        self.frames = self.frames.saturating_add(1);
+        if let Some(last) = self.last_inked {
+            let gap = now.saturating_duration_since(last);
+            if gap <= PACE_PAUSE {
+                self.apart.add(gap.as_secs_f32() * 1000.0);
+            }
+        }
+        self.last_inked = Some(now);
+    }
+
+    /// The line to log at `now`, if [`PACE_FRAMES_LEAST`] frames are counted and none was told in
+    /// the last [`PACE_EVERY`] (or `now_anyway`); counting starts again.
+    pub(crate) fn told(&mut self, now: Instant, now_anyway: bool) -> Option<String> {
+        if self.frames < PACE_FRAMES_LEAST {
+            return None;
+        }
+        if !now_anyway && self.told.is_some_and(|t| now.saturating_duration_since(t) < PACE_EVERY) {
+            return None;
+        }
+        let over = self.since.map_or(0, |s| now.saturating_duration_since(s).as_secs());
+        let line = format!(
+            "drawing's pace over {over} s, {} frames showing new input: from the input to its frame shown {}; \
+             frames apart while input came {}",
+            self.frames,
+            self.latency.said(),
+            self.apart.said()
+        );
+        *self = Pace { told: Some(now), ..Pace::new() };
+        Some(line)
+    }
+}
+
+static PACE: std::sync::Mutex<Pace> = std::sync::Mutex::new(Pace::new());
+
+/// When input for the canvas to show first came that no frame has shown yet: ns after [`epoch`],
+/// 0 for none.
+static INK_AT: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn now_ns() -> u64 {
+    u64::try_from(epoch().elapsed().as_nanos()).unwrap_or(u64::MAX).max(1)
+}
+
+/// Input came for the canvas to show (a stroke's, or kept for later while the canvas is held):
+/// the first since the last frame counts.
+pub(crate) fn ink_arrived() {
+    // (the clock read only when no input is waiting yet: at most once a frame)
+    if INK_AT.load(Ordering::Relaxed) == 0 {
+        let _ = INK_AT.compare_exchange(0, now_ns(), Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// The input a frame being drawn shows: when it came (ns after [`epoch`]), if any came.
+pub(crate) fn ink_taken() -> Option<u64> {
+    Some(INK_AT.swap(0, Ordering::Relaxed)).filter(|&t| t > 0)
+}
+
+/// A frame was shown now, showing the input taken for it (see [`ink_taken`]); a line, at most once
+/// a while (see [`PACE_EVERY`]).
+pub(crate) fn frame_shown(inked: Option<u64>) {
+    let Some(at) = inked else { return };
+    let ms = now_ns().saturating_sub(at) as f32 / 1e6;
+    if let Ok(mut pace) = PACE.try_lock() {
+        pace.shown(Instant::now(), ms);
+    }
+}
+
+/// Logs the drawing's pace if it is due (`now_anyway`: whatever the time since the last line).
+pub(crate) fn tell_pace(now_anyway: bool) {
+    let line = match PACE.try_lock() {
+        Ok(mut pace) => pace.told(Instant::now(), now_anyway),
+        Err(_) => None,
+    };
+    if let Some(line) = line {
+        log::info!(target: "pace", "{line}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn pencil() -> BrushNote {
-        BrushNote { tool: ToolKind::Paint, name: Arc::from("6B Pencil"), size: 24.4, dual: true, wet: true, laid: "" }
+        BrushNote {
+            tool: ToolKind::Paint,
+            name: Arc::from("6B Pencil"),
+            size: 24.4,
+            dual: true,
+            wet: true,
+            laid: "",
+            smoothing: [0.0; 3],
+        }
     }
 
     /// An artwork's canvas made says how big it is and its dots per inch, beside what it said
@@ -492,6 +859,18 @@ mod tests {
         if !laid.is_empty() {
             want += &format!(", {laid}");
         }
+        let brush = s.shared.lock().brush(ToolKind::Erase).clone();
+        let smoothing = [
+            (brush.streamline, "streamline"),
+            (brush.setting("stabilization"), "stabilisation"),
+            (brush.setting("motion_filtering"), "motion filtering"),
+        ];
+        for (amount, what) in smoothing {
+            let amount = (amount.clamp(0.0, 1.0) * 100.0).round();
+            if amount >= 5.0 {
+                want += &format!(", {what} {amount}%");
+            }
+        }
         want += &format!("; canvas 300×200, zoom {}%, 2 of 2 layers visible; 0 new stamps", short(info.zoom * 100.0));
         assert_eq!(without_resident(&s.slow_frame_note()), want);
         // the brush chosen line says the same of the brush
@@ -582,5 +961,168 @@ mod tests {
         let each = t.elapsed() / FRAMES;
         eprintln!("a frame noted in {each:?} with {} layers in 40 groups", st.doc.layers().len());
         assert!(each < Duration::from_micros(200), "{each:?} a frame");
+    }
+}
+
+#[cfg(test)]
+mod warning_and_pace_tests {
+    use super::*;
+
+    /// A warning of memory says what the system said, what is there for the app and what the app
+    /// and its canvas hold; the same warning again within a while is held back and counted into
+    /// the next line, another kind is told at once.
+    #[test]
+    fn a_warning_of_memory_says_what_the_app_holds_at_most_once_a_while() {
+        let app = Held {
+            available: Some(412),
+            resident: Some(1830),
+            sessions: 2,
+            canvas: Some((3000, 2000, 14)),
+            canvas_mb: 274,
+            history_mb: 96,
+        };
+        assert_eq!(
+            memory_warning_line("trim level 15 (running critical)", &app, 3),
+            "the system warns of memory: trim level 15 (running critical); 412 MB available; the app holds 1830 MB \
+             resident; 2 canvas sessions alive, the last canvas made 3000×2000 px with 14 layers, holding 274 MB in \
+             its textures and work buffers and 96 MB in its undo history (3 more warnings since the last line)"
+        );
+        let none = Held { sessions: 0, ..Held::default() };
+        assert_eq!(
+            memory_warning_line("the system's memory warning", &none, 0),
+            "the system warns of memory: the system's memory warning; 0 canvas sessions alive, no artwork open"
+        );
+        let mut warnings = MemoryWarnings::default();
+        let t0 = Instant::now();
+        assert_eq!(warnings.tell("level 10", t0), Some(0));
+        for i in 1..=50 {
+            assert_eq!(warnings.tell("level 10", t0 + Duration::from_millis(i * 500)), None);
+        }
+        assert_eq!(warnings.tell("level 15", t0 + Duration::from_secs(26)), Some(50), "another kind: at once");
+        assert_eq!(warnings.tell("level 15", t0 + Duration::from_secs(27)), None);
+        assert_eq!(warnings.tell("level 15", t0 + Duration::from_secs(26) + MEMORY_WARNING_EVERY), Some(1));
+    }
+
+    /// What a canvas holds on the GPU is told as it is made, against its budget, and as it passes
+    /// a new peak.
+    #[test]
+    fn the_gpu_s_memory_is_told_against_its_budget() {
+        assert_eq!(
+            gpu_budget_line(96, 1536, 768),
+            "the canvas holds 96 MB on the GPU, of a budget of 1536 MB; its undo history may take 768 MB"
+        );
+        assert_eq!(
+            gpu_budget_line(96, 0, 768),
+            "the canvas holds 96 MB on the GPU, of no budget: every layer kept on the GPU; its undo history may take 768 MB"
+        );
+        assert_eq!(
+            gpu_peak_line(1300, 1536),
+            "the canvas holds 1300 MB on the GPU in its textures and work buffers, its most so far (the layers' budget 1536 MB)"
+        );
+    }
+
+    /// The spread of times tells its median, the time 95% are within and the longest, to the
+    /// millisecond, past its widest count too.
+    #[test]
+    fn a_spread_of_times_tells_its_median_and_95_percent() {
+        let mut spread = Spread::new();
+        assert_eq!(spread.within(0.5), None);
+        for i in 0..100 {
+            spread.add(i as f32 + 0.5);
+        }
+        assert_eq!((spread.within(0.5), spread.within(0.95)), (Some(50), Some(95)));
+        spread.add(f32::NAN);
+        spread.add(-3.0);
+        assert_eq!(spread.all, 100, "nothing that isn't a time counts");
+        for _ in 0..100 {
+            spread.add(900.4);
+        }
+        assert_eq!(spread.within(0.95), Some(901), "past the widest: the longest seen");
+        assert_eq!(spread.said(), "median 100 ms, 95% within 901 ms, at worst 901 ms");
+    }
+
+    /// The drawing's pace is told once enough frames are counted, at most once a minute, from the
+    /// input to the frame shown and how far apart the frames came; a pause in the input isn't
+    /// counted as a frame late.
+    #[test]
+    fn the_drawing_s_pace_is_told_at_most_once_a_minute() {
+        let mut pace = Pace::new();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // 20 ms from input to frame, frames 16 ms apart, a pause of two seconds in the middle
+        for i in 0..20 {
+            pace.shown(at(i * 16), 20.0);
+        }
+        assert!(pace.told(at(400), false).is_none(), "too few frames");
+        for i in 0..20 {
+            pace.shown(at(2400 + i * 16), 20.0);
+        }
+        let line = pace.told(at(3000), false).unwrap();
+        assert_eq!(
+            line,
+            "drawing's pace over 3 s, 40 frames showing new input: from the input to its frame shown median 21 ms, \
+             95% within 21 ms, at worst 20 ms; frames apart while input came median 17 ms, 95% within 17 ms, at \
+             worst 16 ms"
+        );
+        for i in 0..100 {
+            pace.shown(at(3100 + i * 33), 80.0);
+        }
+        assert!(pace.told(at(30_000), false).is_none(), "within the minute");
+        assert!(pace.told(at(30_000), true).is_some(), "the log shared: now");
+        for i in 0..40 {
+            pace.shown(at(31_000 + i * 16), 30.0);
+        }
+        assert!(pace.told(at(62_000), false).is_none(), "a minute from the last told");
+        assert!(pace.told(at(91_000), false).is_some());
+    }
+
+    /// Timing the input costs next to nothing on the pen's path: an atomic look per input event,
+    /// the clock read once a frame; measured, with the times printed.
+    #[test]
+    fn timing_the_input_costs_next_to_nothing() {
+        const N: u32 = 200_000;
+        let t = Instant::now();
+        for _ in 0..N {
+            ink_arrived();
+        }
+        let waiting = t.elapsed() / N;
+        let t = Instant::now();
+        for _ in 0..N / 100 {
+            let _ = ink_taken();
+            ink_arrived();
+        }
+        let first = t.elapsed() / (N / 100);
+        eprintln!("input timed in {waiting:?} an event, {first:?} the first of a frame");
+        assert!(waiting < Duration::from_nanos(200), "{waiting:?}");
+        assert!(first < Duration::from_micros(2), "{first:?}");
+    }
+
+    /// A brush that smooths the pen's path noticeably says by how much, as it is chosen and beside a
+    /// slow frame (a stroke that feels stiff or late is often this).
+    #[test]
+    fn a_brush_chosen_says_how_much_it_smooths() {
+        let note = BrushNote {
+            tool: ToolKind::Paint,
+            name: Arc::from("Ink"),
+            size: 12.0,
+            dual: false,
+            wet: false,
+            laid: "",
+            smoothing: [0.3, 0.02, 0.551],
+        };
+        assert_eq!(chosen_line(&note), r#"brush chosen: "Ink" (paint) 12 px, streamline 30%, motion filtering 55%"#);
+        let mut brush = procraft_engine::brush::Brush::round_pen();
+        brush.streamline = 0.42;
+        brush.set_setting("stabilization", 0.25);
+        let s = crate::CanvasSession::new(32, 32);
+        s.set_tool(ToolKind::Paint);
+        {
+            let mut st = s.shared.lock();
+            if let Some(b) = st.brush_mut(ToolKind::Paint) {
+                *b = brush;
+            }
+        }
+        let line = chosen_line(&BrushNote::of(&s.shared.lock(), None));
+        assert!(line.contains(", streamline 42%, stabilisation 25%"), "{line}");
     }
 }

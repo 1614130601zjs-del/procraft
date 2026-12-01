@@ -22,6 +22,8 @@ enum AppLog {
         NSSetUncaughtExceptionHandler { exception in
             let stack = exception.callStackSymbols.joined(separator: "\n")
             AppLog.error("crash", "uncaught \(exception.name.rawValue): \(exception.reason ?? "")\n\(stack)")
+            // what led up to it: the last actions, odd strokes and the drawing's pace
+            logActionTrail(why: "as the app crashed")
         }
         // how the last runs ended, as the system tells it later
         RunReports.start()
@@ -67,7 +69,7 @@ enum AppLog {
         let screen = UIScreen.main
         let started = ISO8601DateFormatter().string(from: Date())
         return [
-            "ProCraft \(version) (build \(build)), started \(started)",
+            "ProCraft \(version) (build \(build), commit \(buildCommit())), started \(started)",
             "device: \(machine) (\(device.model)), \(device.systemName) \(device.systemVersion)",
             "memory: \(gb(Double(ProcessInfo.processInfo.physicalMemory))); the app may use \(gb(Double(os_proc_available_memory()))) now",
             "screen: \(Int(screen.nativeBounds.width))×\(Int(screen.nativeBounds.height)), \(screen.nativeScale)x",

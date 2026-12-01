@@ -270,10 +270,28 @@ impl Prefs {
         }
         // the interface shows as it was left
         crate::look::set_light(p.light_interface);
+        p.tell_changed();
         p
     }
 
-    pub fn keep(&self) {
+    /// The settings changed from their defaults, in the log as the app starts (and as they differ
+    /// from what was last told): a name and its value each, nothing named by the person (their
+    /// layouts' names, the folders they picked) among them.
+    pub fn tell_changed(&self) {
+        let defaults = Prefs::default().setting_lines();
+        let pathish = |c: char| matches!(c, '/' | '@') || c == char::from(92);
+        let changed: Vec<String> = self
+            .setting_lines()
+            .into_iter()
+            .filter(|line| !defaults.contains(line) && !line.chars().any(pathish))
+            .map(|line| line.replacen(' ', "=", 1))
+            .collect();
+        let said = if changed.is_empty() { "none".to_owned() } else { changed.join(", ") };
+        procraft_core::log_state("settings changed".to_owned(), said);
+    }
+
+    /// The settings that are a name and a value each, as [`Prefs::keep`] writes them.
+    fn setting_lines(&self) -> Vec<String> {
         let curve: Vec<String> = self.curve.iter().map(|[x, y]| format!("{x},{y}")).collect();
         let lines = [
             format!("light_interface {}", self.light_interface),
@@ -315,6 +333,11 @@ impl Prefs {
                 procraft_core::pen_buttons_saved(self.pen_buttons.clone(), self.pen_button_plugins.clone())
             ),
         ];
+        lines.into()
+    }
+
+    pub fn keep(&self) {
+        let lines = self.setting_lines();
         let floating = crate::floating_panels::PANELS.into_iter().zip(self.floating).filter_map(|(panel, window)| {
             Some(format!("{} {}", procraft_core::floating_key(panel), procraft_core::floating_kept(window?)))
         });

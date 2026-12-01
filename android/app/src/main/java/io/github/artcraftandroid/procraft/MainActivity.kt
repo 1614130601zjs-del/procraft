@@ -153,11 +153,19 @@ class MainActivity : ComponentActivity() {
         vm.appInFront(true)
         displays.registerDisplayListener(displayListener, null)
         showProjection()
+        // the device's states (thermal, battery saver, input devices, display, window, settings), told as they change
+        DeviceWatch.start(this)
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        DeviceWatch.tellWindow(this)
     }
 
     override fun onStop() {
         super.onStop()
         MainThreadWatch.stop()
+        DeviceWatch.stop()
         vm.appInFront(false)
         vm.saveNow()
         displays.unregisterDisplayListener(displayListener)
@@ -174,17 +182,28 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // told while in front, it goes in the log: a log shared after the system closed the app says why
-        if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
-            val memory = android.app.ActivityManager.MemoryInfo()
-            getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
-            AppLog.w("ProCraft", "the system is short of memory (level $level): %.2f GB available".format(java.util.Locale.ROOT, memory.availMem / 1e9))
-        }
+        // it goes in the log with what the app holds (not the interface merely hidden): a log shared after the
+        // system closed the app says why
+        if (level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) AppLog.memoryWarning(trimLevelSaid(level), availableMb())
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             vm.session?.trimMemory()
             // the library's sample strokes too: the rows showing draw theirs again from the core's copy
             vm.letGoOfPreviews()
         }
+    }
+
+    /** The system all but out of memory (before Android 14 told as such): in the log, as a trim is. */
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        AppLog.memoryWarning("low memory", availableMb())
+    }
+
+    /** The memory the system says is available, MB. */
+    private fun availableMb(): Long {
+        val memory = android.app.ActivityManager.MemoryInfo()
+        getSystemService(android.app.ActivityManager::class.java)?.getMemoryInfo(memory)
+        return memory.availMem shr 20
     }
 
     /** Project canvas: while it is on, the canvas shows on the first second display there is. */

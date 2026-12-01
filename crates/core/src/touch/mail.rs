@@ -88,6 +88,11 @@ impl CanvasSession {
                 mail.last_ms = mail.last_ms.max(ms);
             }
             if !self.shared.free_soon(WAIT_MOST) {
+                // (a stroke's input kept: the frame that shows it is late from now, as the log's
+                // pace of the drawing counts it)
+                if matches!(input, Input::Down(..) | Input::Moves(_) | Input::Move(..) | Input::Up(..)) {
+                    crate::log_notes::ink_arrived();
+                }
                 mail.keep(input);
                 return Vec::new();
             }
@@ -130,6 +135,14 @@ impl CanvasSession {
     }
 
     fn run_input(&self, input: Input) -> Vec<TouchCommand> {
+        // strokes that come out oddly, and the gestures recognised, for the log
+        crate::odd_strokes::see(&input);
+        let out = self.run_input_now(input);
+        crate::trail::note_gestures(&out);
+        out
+    }
+
+    fn run_input_now(&self, input: Input) -> Vec<TouchCommand> {
         match input {
             Input::Down(id, kind, samples) => self.take_down(id, kind, samples),
             Input::Moves(moves) => self.take_moves(moves),

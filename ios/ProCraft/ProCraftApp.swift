@@ -12,6 +12,8 @@ struct ProCraftApp: App {
     init() {
         // the log kept in a file too, for Help's Share log
         AppLog.start()
+        // the thermal state, Low Power Mode and the main thread's waits, told as they change
+        DeviceWatch.start()
         // three fingers are the canvas's, not the system's editing gestures, wherever the touches
         // land (but in text being typed)
         EditingGestures.turnOff()
@@ -257,6 +259,8 @@ struct RootView: View {
                 OpenCanvas.shared.pixels = scale
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+                // in the log with what the app holds (the core says it at most once a while)
+                logMemoryWarning(what: "the system's memory warning", availableMb: UInt64(max(os_proc_available_memory(), 0) >> 20))
                 trimMemory()
             }
             // a file opened with the app is brought into the gallery, which shows: an open artwork

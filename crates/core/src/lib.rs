@@ -103,6 +103,7 @@ mod many_brushes_tests;
 mod memory_tests;
 mod modes;
 mod named_layouts;
+mod odd_strokes;
 mod open_marks;
 mod pacing;
 mod palettes;
@@ -172,12 +173,14 @@ mod timelapse;
 mod touch;
 #[cfg(test)]
 mod touch_gpu_tests;
+mod trail;
 #[cfg(test)]
 mod trail_tests;
 mod transform;
 mod turn;
 mod tween;
 mod view_look;
+mod watch_notes;
 #[cfg(target_os = "android")]
 mod window;
 // the iPad app's window is its layer: taken and drawn into as Android's is
@@ -210,7 +213,7 @@ pub use animation::{
     AnimationPlayback, AnimationSettings, FramePicture, FrameRate, PlayStep, animation_next_due, animation_next_step,
     export_fps_at, export_fps_fraction, export_fps_label, frame_rate,
 };
-pub use app_log::process_line;
+pub use app_log::{build_commit, process_line};
 pub use bars::{BarHang, BarLayout, BarPlace, BarSides, EdgeCollapse, HangSide, LayoutBar, WindowEdge, bar_layout_key};
 pub use big_pictures::{big_pictures_left, wait_for_big_pictures};
 pub use blend_wheel::{
@@ -284,6 +287,7 @@ pub use layout::{
 };
 pub use liquify::liquify_reach;
 pub use list_slider::{ListSliderTouch, list_slider_touch};
+pub use log_notes::{log_action_trail, log_memory_warning};
 pub use modes::{ModeButton, ModeSwitch, Modes, mode_switch, mode_switch_deselects};
 pub use named_layouts::{NamedLayouts, named_layouts_key};
 pub use open_marks::{
@@ -381,6 +385,7 @@ pub use transform::{
     mesh_handle_at, screen_box, shown_mesh_points,
 };
 pub use view_look::ViewLook;
+pub use watch_notes::{log_main_thread_wait, log_state};
 
 /// Colour around the canvas, sRGB; and with the light interface.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -2537,6 +2542,9 @@ fn canvas_of_opened(
         );
         // (a device lost soon after this was lost by its opening: see `device::lost`)
         device::canvas_made();
+        log_notes::canvas_made(Some(((w, h), ids.len())));
+        log_notes::canvas_on_gpu(&c);
+        trail::note(trail::Act::CanvasMade, [i64::from(w), i64::from(h), ids.len() as i64]);
         Ok((c, hashes, unread))
     });
     made.and_then(|made| made)
@@ -2923,6 +2931,7 @@ impl CanvasSession {
 
     /// A stroke starts: `samples` are its first input.
     pub fn stroke_begin(&self, pointer: PointerKind, samples: Vec<PenSample>) {
+        log_notes::ink_arrived();
         self.brush_pictures_ahead(pointer);
         let mut guard = self.shared.lock();
         self.stroke_begin_held(&mut guard, pointer, samples);
@@ -2933,6 +2942,7 @@ impl CanvasSession {
     /// wait in a queue of their own, taken all together by the next frame or the next input: the
     /// pen is never held up by the GPU's work, nor does each event's work pile up behind it.
     pub fn stroke_add(&self, samples: Vec<PenSample>) {
+        log_notes::ink_arrived();
         let Some(mut guard) = self.shared.try_lock() else {
             self.shared.queue_input(samples, false);
             return;
@@ -3395,9 +3405,12 @@ impl Shared {
 impl CanvasSession {
     /// The stroke ends (the pen or finger lifted) after `samples`.
     pub fn stroke_end(&self, samples: Vec<PenSample>) {
+        log_notes::ink_arrived();
         let mut guard = self.shared.lock();
         let told = self.stroke_end_held(&mut guard, samples);
         drop(guard);
+        // how the drawing kept pace, once a while
+        log_notes::tell_pace(false);
         if told {
             self.tell_plugins(plugin_run::Hook::StrokeKept);
         }
@@ -3497,6 +3510,10 @@ impl CanvasSession {
         st.hidden = !shown;
         if shown {
             self.shared.frame(&mut st);
+        } else {
+            // the system may end the app while it is away: what waits to be told goes in first
+            drop(st);
+            log_notes::tell_what_waits("as the app goes away");
         }
     }
 
@@ -3783,14 +3800,19 @@ impl CanvasSession {
     /// or not, and a model's), once the artwork is saved and left: a large artwork's memory is
     /// free at once rather than whenever this object is collected. Nothing is drawn after.
     pub fn release_canvas(&self) {
-        let mut st = self.shared.lock();
-        st.closed = true;
-        st.canvas = None;
-        st.pending_pixels.clear();
-        st.scene = None;
-        // and the canvas the brushes' sample strokes are drawn on, and the pictures they drew
-        st.preview = None;
-        st.preview_pictures.clear();
+        {
+            let mut st = self.shared.lock();
+            st.closed = true;
+            st.canvas = None;
+            st.pending_pixels.clear();
+            st.scene = None;
+            // and the canvas the brushes' sample strokes are drawn on, and the pictures they drew
+            st.preview = None;
+            st.preview_pictures.clear();
+        }
+        log_notes::canvas_made(None);
+        trail::note(trail::Act::CanvasLetGo, [0; 3]);
+        log_notes::tell_what_waits("as the artwork is left");
     }
 
     /// Canvas Orientation Memory: on, the quarter turn the artwork is kept at (which it opens
@@ -3839,6 +3861,12 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         if st.tool != tool {
             st.previous_tool = Some(st.tool);
+            let name = match tool {
+                ToolKind::Paint => "paint",
+                ToolKind::Erase => "erase",
+                ToolKind::Smudge => "smudge",
+            };
+            trail::note_named(trail::Act::Tool, trail::Name::of(name), [0; 3]);
         }
         st.tool = tool;
         crate::brushes::warm_pictures([st.brush(tool)]);
@@ -3896,8 +3924,17 @@ impl CanvasSession {
 
     /// Undoes the last step; returns what it was called, if it was named.
     pub fn undo(&self) -> Option<String> {
+        let before = self.steps_ahead();
+        let name = self.undo_now();
+        self.note_step(trail::Act::Undo, before, name.as_deref());
+        name
+    }
+
+    /// [`CanvasSession::undo`], before the trail notes it.
+    fn undo_now(&self) -> Option<String> {
         // (nothing while a plugin changes the artwork: its step isn't one yet)
         if self.shared.lock().plugin_stepping > 0 {
+            trail::note(trail::Act::UndoRefused, [0; 3]);
             return None;
         }
         // a freehand selection being drawn: its last stretch or point goes back first, the path
@@ -3962,7 +3999,16 @@ impl CanvasSession {
 
     /// Redoes the last step undone; returns what it was called, if it was named.
     pub fn redo(&self) -> Option<String> {
+        let before = self.steps_ahead();
+        let name = self.redo_now();
+        self.note_step(trail::Act::Redo, before, name.as_deref());
+        name
+    }
+
+    /// [`CanvasSession::redo`], before the trail notes it.
+    fn redo_now(&self) -> Option<String> {
         if self.shared.lock().plugin_stepping > 0 {
+            trail::note(trail::Act::UndoRefused, [0; 3]);
             return None;
         }
         // a freehand selection being drawn: what of it was taken back comes back first
@@ -4181,6 +4227,22 @@ impl CanvasSession {
             st.revision += 1;
             self.shared.frame(st);
         }
+    }
+}
+
+impl CanvasSession {
+    /// The steps undo and redo have, as the canvas's history will be once its queued work is laid.
+    fn steps_ahead(&self) -> (usize, usize) {
+        self.shared.lock().canvas.as_deref().map_or((0, 0), Canvas::steps_ahead)
+    }
+
+    /// An undo or a redo (`act`) done, the history `before` it as it was, named `name`: noted in
+    /// the actions trail, with the steps left and whether the history changed.
+    fn note_step(&self, act: trail::Act, before: (usize, usize), name: Option<&str>) {
+        let after = self.steps_ahead();
+        let name = name.map_or(trail::Name::NONE, trail::Name::step);
+        let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        trail::note_named(act, name, [count(after.0), count(after.1), i64::from(after != before)]);
     }
 }
 

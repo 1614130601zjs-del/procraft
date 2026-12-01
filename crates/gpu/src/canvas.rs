@@ -296,6 +296,8 @@ const PACED_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(5);
 /// but never less than the least (a budget that small isn't a device's).
 const MAX_UNDO: usize = 100;
 const MAX_UNDO_BYTES: u64 = 768 << 20;
+/// The least time between two lines telling undo steps let go for memory.
+const HISTORY_TRIM_TOLD_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 const LEAST_UNDO_BYTES: u64 = 256 << 20;
 
 /// A device of little memory (3 or 4 GB): its layers' textures given at most this much (a
@@ -4090,6 +4092,9 @@ pub struct Canvas {
     recent_history: Option<u64>,
     /// The most undo steps kept: [`MAX_UNDO`], or fewer where [`Canvas::keep_steps`] says.
     steps_most: usize,
+    /// The oldest undo steps let go to keep the history within its memory (not its count) since
+    /// that was last told, and when it was (see [`HISTORY_TRIM_TOLD_EVERY`]).
+    trimmed: (u64, Option<std::time::Instant>),
     transforming: Option<Transforming>,
     /// Other layers transformed along with it (layers picked together, the planes of their stores).
     transform_more: Vec<Transforming>,
@@ -4528,6 +4533,7 @@ impl Canvas {
             packer: None,
             recent_history: None,
             steps_most: MAX_UNDO,
+            trimmed: (0, None),
             transforming: None,
             transform_more: Vec::new(),
             stores: HashMap::new(),
@@ -4960,6 +4966,12 @@ impl Canvas {
     /// The open stroke's tool, if a stroke is open.
     pub fn stroke_tool(&self) -> Option<StrokeTool> {
         self.active.map(|a| a.style.tool)
+    }
+
+    /// How many steps undo and redo have, counting queued work.
+    pub fn steps_ahead(&self) -> (usize, usize) {
+        let ahead = self.history_ahead();
+        (ahead.undo, ahead.redo)
     }
 
     /// Whether an undo is possible, counting queued work (an undo or redo queued among it too).
@@ -11765,11 +11777,35 @@ impl Canvas {
         let held = |s: &Step| s.bytes() + s.packed_bytes();
         let mut bytes: u64 = self.undo.iter().map(held).sum();
         let most = self.history_most();
+        let mut trimmed = 0;
         while self.undo.len() > self.steps_most || (bytes > most && self.undo.len() > 1) {
+            trimmed += u64::from(self.undo.len() <= self.steps_most);
             let dropped = self.undo.remove(0);
             bytes = bytes.saturating_sub(held(&dropped));
             self.keep_spare_snapshot(dropped);
         }
+        if trimmed > 0 {
+            self.tell_trimmed(trimmed, bytes, most);
+        }
+    }
+
+    /// `trimmed` of the oldest undo steps were let go to keep the history within `most` bytes (it
+    /// holds `bytes` now): said in the log at most once each [`HISTORY_TRIM_TOLD_EVERY`], with
+    /// those let go since.
+    fn tell_trimmed(&mut self, trimmed: u64, bytes: u64, most: u64) {
+        let now = std::time::Instant::now();
+        self.trimmed.0 += trimmed;
+        if self.trimmed.1.is_some_and(|at| now.saturating_duration_since(at) < HISTORY_TRIM_TOLD_EVERY) {
+            return;
+        }
+        log::info!(
+            "the undo history let go of its {} oldest steps to stay within {} MB: {} steps kept, {} MB",
+            self.trimmed.0,
+            most >> 20,
+            self.undo.len(),
+            bytes >> 20
+        );
+        self.trimmed = (0, Some(now));
     }
 
     /// Keeps at most `most` undo steps from now on (one at least, [`MAX_UNDO`] at most), the oldest

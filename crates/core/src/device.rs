@@ -177,6 +177,8 @@ pub(crate) fn start_log() {
                     return;
                 }
                 log::error!("{info}");
+                // what led up to it
+                crate::log_notes::tell_what_waits("as the app crashed");
                 before(info);
             }));
         });

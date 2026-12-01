@@ -27,8 +27,9 @@ class MainThreadWatchTest {
     fun aStallIsToldOnceThenHowLongItLasted() {
         val stalls = MainThreadWatch.Stalls()
         val answered = 10_000L
-        // looked at every half second while it doesn't answer: told once, at two seconds
-        val told = (1..12).mapNotNull { stalls.look(answered + it * MainThreadWatch.LOOK_MS, answered) }
+        // looked at every half second while it doesn't answer: told once, at two seconds (the watch looks more often,
+        // which changes nothing of when a stall is told)
+        val told = (1..12).mapNotNull { stalls.look(answered + it * 500L, answered) }
         assertEquals(listOf<Told>(Told.Stalled(STALL_MS)), told)
         // it answers 6.2 s after its last answer: told how long it was gone, and nothing after
         assertEquals(Told.Answered(6_200L), stalls.look(answered + 6_500L, answered + 6_200L))

@@ -267,6 +267,8 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         };
         failures = 0;
         let view = screen.view(&image);
+        // when the input the frame being drawn shows came (see `log_notes::ink_taken`)
+        let inked;
         {
             let mut guard = shared.lock();
             // frames held since the image was asked for (the brush studio's pad being drawn again
@@ -299,6 +301,8 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             // frosted panels told meanwhile
             shared.take_queued_input(st);
             shared.take_glass(st);
+            // the input this frame shows, timed to its being shown (see `log_notes::Pace`)
+            inked = crate::log_notes::ink_taken();
             let waited = procraft_gpu::gpu_waited_here();
             st.draw_frame(&view, format, size, profile, started);
             let waited = procraft_gpu::gpu_waited_here().saturating_sub(waited);
@@ -322,6 +326,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             parking_lot::MutexGuard::unlock_fair(guard);
         }
         screen.present(image);
+        crate::log_notes::frame_shown(inked);
         // timed from when it was to begin (a wait for the canvas or a late wake counts in it); its
         // GPU work, which the compositor waits for before it takes the frame, is looked at while
         // the next frame is waited for

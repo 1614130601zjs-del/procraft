@@ -97,6 +97,11 @@ pub(crate) struct OnCopy {
 /// The most brushes whose looks couldn't be made are remembered, the latest kept.
 const MOST_NO_LOOKS: usize = 1024;
 
+/// A plugin's hook is timed once in this many asks (see [`Hooks::through_by_id`]), and how many
+/// there have been.
+const HOOK_SAMPLED: u64 = 64;
+static SAMPLED: AtomicU64 = AtomicU64::new(0);
+
 /// Starts a copy of a plugin's code of its own, as it is on now, with that much memory at most.
 pub(crate) type Copier = Arc<dyn Fn(usize) -> Result<Running, Stop> + Send + Sync>;
 
@@ -211,7 +216,15 @@ impl Hooks {
                 i += 1;
                 continue;
             }
+            // how long it took, told if slow: one call in [`HOOK_SAMPLED`] timed (a hook slow at
+            // all is slow on most of its calls), so most read no clock: some are asked for each
+            // sample of a stroke, or many times as the interface is laid out
+            let timed = SAMPLED.fetch_add(1, Ordering::Relaxed).is_multiple_of(HOOK_SAMPLED);
+            let started = timed.then(std::time::Instant::now);
             let answer = step(&plugin.id, &mut at_work(&plugin.running), at);
+            if let Some(took) = started.map(|s| s.elapsed()).filter(|t| *t >= crate::watch_notes::PLUGIN_SLOW) {
+                crate::watch_notes::plugin_took(&plugin.id, &format!("its {hook:?} hook"), took);
+            }
             match answer {
                 Ok(to) => {
                     at = to;

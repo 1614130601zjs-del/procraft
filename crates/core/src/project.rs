@@ -928,7 +928,8 @@ impl CanvasSession {
                         unsaved = Some(unsaved.map_or(again, |w| (w * 2).min(AUTOSAVE_LONGEST)));
                     }
                     Err(e) => {
-                        log::error!("keeping the artwork saved: {e}");
+                        let full = if crate::storage::full() { " (the storage was found full)" } else { "" };
+                        log::error!("keeping the artwork saved: {e}{full}");
                         if !failure.1 {
                             *failure = (Some(e.to_string()), true);
                         }
@@ -961,12 +962,17 @@ impl CanvasSession {
         // read ahead first, and again only when the snapshot finds more left than it may start
         let mut read = true;
         let mut until = std::time::Instant::now();
+        // how long it read ahead, all told (a slow save says where its time went)
+        let began = std::time::Instant::now();
+        let mut reading = std::time::Duration::ZERO;
         loop {
             // a model's layers are its colour's only while the snapshot is taken: read in its hold
             let flat = self.shared.lock().scene.is_none();
             if read {
                 if flat {
+                    let t = std::time::Instant::now();
                     self.read_layers_ahead(&mut ahead, dir, &known)?;
+                    reading += t.elapsed();
                 }
                 read = false;
                 until = std::time::Instant::now() + SNAPSHOT_WAIT;
@@ -980,12 +986,19 @@ impl CanvasSession {
                     // a model saves its colour as the artwork's document
                     let ahead = (flat && st.scene.is_none()).then_some(&mut ahead);
                     let bounded = ahead.is_some();
+                    let read_ahead = ahead.as_ref().map_or(0, |a| a.layers.len());
+                    let layer_mb = (layer_read_bytes(st.doc.width(), st.doc.height()) >> 20) as u64;
+                    let snapped = std::time::Instant::now();
                     match st.with_colour(|st| st.save_snapshot(dir, &known, ahead, bounded))? {
                         Some(snapshot) => {
                             let edits = st.edits();
+                            let held = snapped.elapsed();
                             drop(guard);
+                            let t = std::time::Instant::now();
                             write_or_keep_changed(self, saved, dir, snapshot, edits)?;
                             self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
+                            let took = SaveTook { all: began.elapsed(), reading, held, writing: t.elapsed() };
+                            took.tell(read_ahead, read_ahead as u64 * layer_mb);
                             return Ok(true);
                         }
                         // more changed since the look ahead than may come back after the hold
@@ -1070,6 +1083,50 @@ std::thread_local! {
     /// The tests' pause after each lot read ahead on this thread (ms), so painting goes on
     /// between lots.
     pub(crate) static TESTS_READ_AHEAD_PAUSE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A save this long is told in the log, with where its time went; at most once each
+/// [`SLOW_SAVE_TOLD_EVERY`].
+const SLOW_SAVE: std::time::Duration = std::time::Duration::from_secs(2);
+const SLOW_SAVE_TOLD_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Where a save's time went: all told, reading the layers ahead (the canvas held only a moment at a
+/// time), the snapshot (the canvas held all through), and writing the files.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SaveTook {
+    pub(crate) all: std::time::Duration,
+    pub(crate) reading: std::time::Duration,
+    pub(crate) held: std::time::Duration,
+    pub(crate) writing: std::time::Duration,
+}
+
+impl SaveTook {
+    /// The line telling a slow save, `layers` of `mb` MB read ahead; none for one not slow.
+    pub(crate) fn line(&self, layers: usize, mb: u64) -> Option<String> {
+        let ms = |d: std::time::Duration| d.as_millis();
+        (self.all >= SLOW_SAVE).then(|| {
+            format!(
+                "a save took {} ms: {layers} layers read ahead ({mb} MB) in {} ms, the canvas held {} ms for the \
+                 snapshot, the files written in {} ms, the rest waiting for a moment with nothing under way",
+                ms(self.all),
+                ms(self.reading),
+                ms(self.held),
+                ms(self.writing)
+            )
+        })
+    }
+
+    /// Logs a slow save (see [`SLOW_SAVE`]), at most once each [`SLOW_SAVE_TOLD_EVERY`].
+    fn tell(&self, layers: usize, mb: u64) {
+        static TOLD: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let Some(line) = self.line(layers, mb) else { return };
+        let mut told = TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if told.is_some_and(|t| t.elapsed() < SLOW_SAVE_TOLD_EVERY) {
+            return;
+        }
+        *told = Some(std::time::Instant::now());
+        log::info!("{line}");
+    }
 }
 
 /// The bytes a layer of a `width` x `height` canvas takes on its way back from the GPU (its rows
@@ -3581,5 +3638,29 @@ mod signature_tests {
         left.sort();
         assert_eq!(left, ["photo.jpg", "signature.json"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod slow_save_tests {
+    use std::time::Duration;
+
+    use super::SaveTook;
+
+    /// A save of two seconds or more says where its time went (reading ahead, the snapshot holding
+    /// the canvas, writing, waiting for a quiet moment); a quicker one says nothing.
+    #[test]
+    fn a_slow_save_says_where_its_time_went() {
+        let ms = Duration::from_millis;
+        let quick = SaveTook { all: ms(1900), reading: ms(1000), held: ms(200), writing: ms(600) };
+        assert_eq!(quick.line(3, 72), None);
+        let slow = SaveTook { all: ms(5300), reading: ms(1200), held: ms(3900), writing: ms(150) };
+        assert_eq!(
+            slow.line(3, 72).as_deref(),
+            Some(
+                "a save took 5300 ms: 3 layers read ahead (72 MB) in 1200 ms, the canvas held 3900 ms for the \
+                 snapshot, the files written in 150 ms, the rest waiting for a moment with nothing under way"
+            )
+        );
     }
 }

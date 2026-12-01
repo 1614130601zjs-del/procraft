@@ -535,6 +535,18 @@ impl CanvasSession {
     /// Other changes to the artwork keep an open transform first; strokes are ignored while one is
     /// open.
     pub fn transform_begin(&self) -> Option<TransformBox> {
+        let begun = self.transform_begin_now();
+        let (moves, (shown, all)) = {
+            let st = self.shared.lock();
+            let moves = if begun.is_some() { st.edited_layers().len() } else { 0 };
+            (moves, crate::log_notes::layers_shown(&st.doc))
+        };
+        crate::trail::note(crate::trail::Act::TransformBegan, [moves as i64, shown as i64, all as i64]);
+        begun
+    }
+
+    /// [`CanvasSession::transform_begin`], before the trail notes it.
+    fn transform_begin_now(&self) -> Option<TransformBox> {
         self.frames_laid_first();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -781,6 +793,8 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         if st.transform.is_some() {
+            let (shown, all) = crate::log_notes::layers_shown(&st.doc);
+            crate::trail::note(crate::trail::Act::TransformEnded, [i64::from(commit), shown as i64, all as i64]);
             st.flush();
             let steps = |st: &State| st.canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
             let before = steps(st);
