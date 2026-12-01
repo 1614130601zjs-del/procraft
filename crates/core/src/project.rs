@@ -1202,10 +1202,12 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     let mut stored = stores_kept;
     let written = (|| {
         // only those not already there as they are, encoded and written side by side, each
-        // layer's PNG made in memory before it is written
-        let each = w as usize * h as usize * 4;
-        let results = procraft_engine::par::side_by_side_within(&layers, each, |(id, _, rgba)| {
-            stage_beside(&layer_path(dir, *id), |p| write_layer_file(p, w, h, rgba))
+        // layer's PNG made in memory before it is written, and each read back and checked
+        // against its pixels' hash before the save puts any in place (with what reading it back
+        // holds: the layer's pixels twice over)
+        let each = w as usize * h as usize * 4 * 2;
+        let results = procraft_engine::par::side_by_side_within(&layers, each, |(id, hash, rgba)| {
+            stage_beside(&layer_path(dir, *id), |p| write_layer_checked(p, w, h, rgba, *hash))
         });
         // every one written kept track of, so a failure among them leaves none of them beside
         let mut failed = None;
@@ -2773,6 +2775,11 @@ pub(crate) fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8], icc: 
 /// layer of a 2732 × 2048 canvas took 114 KB, as the fast PNG packing spends bits on every run of
 /// 258 clear bytes. Lossless: what is left out is all zeros, which is what opening fills in.
 pub(crate) fn write_layer_file(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), MobileError> {
+    // pixels of another size would be written with the wrong rows (#485): refused
+    let expected = width as usize * height as usize * 4;
+    if rgba.len() != expected {
+        return Err(file_error("saving a layer", format!("{} bytes for {width}×{height} pixels", rgba.len())));
+    }
     let (w, h) = painted_extent(rgba, width, height);
     if (w, h) == (width, height) {
         return write_png(path, width, height, rgba, &[]);
@@ -2785,6 +2792,60 @@ pub(crate) fn write_layer_file(path: &Path, width: u32, height: u32, rgba: &[u8]
     // (a clear layer: one clear pixel)
     part.resize(kept * h as usize, 0);
     write_png(path, w, h, &part, &[])
+}
+
+/// [`write_layer_file`], then the file read back from the storage and its pixels checked against
+/// `hash`, their [`pixels_hash`] as they were to be written: one that doesn't hold them exactly
+/// (written wrong by the storage, or by the packing) fails, and so does the save, which then puts
+/// none of its files in place: the layer's file from the last save stays as it was (#485).
+pub(crate) fn write_layer_checked(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    hash: u64,
+) -> Result<(), MobileError> {
+    write_layer_file(path, width, height, rgba)?;
+    #[cfg(test)]
+    damaged_writes::after_writing(path);
+    let file = fs::File::open(path).map_err(|e| file_error("checking a layer", e))?;
+    let back = decode_png_into(BufReader::new(file), width, height, true)?;
+    if pixels_hash(&back) != hash {
+        return Err(file_error("saving a layer", "its file didn't read back as written"));
+    }
+    Ok(())
+}
+
+/// Tests have the storage write layer files wrong, as a failing disk would: in one folder only, so
+/// the saves of tests running beside are left alone.
+#[cfg(test)]
+pub(crate) mod damaged_writes {
+    use std::path::{Path, PathBuf};
+
+    static IN: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+    /// Layer files written into the artwork folder `dir` from now on come out with a byte changed
+    /// (none: written as they are).
+    pub(crate) fn in_folder(dir: Option<&Path>) {
+        *IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = dir.map(Path::to_path_buf);
+    }
+
+    /// A layer file just written at `path` (in its folder's `layers`), changed if its folder is
+    /// the one asked for: a byte in the middle of its pixels' data.
+    pub(crate) fn after_writing(path: &Path) {
+        let dir = path.parent().and_then(Path::parent);
+        let wanted = IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if wanted.is_none() || dir != wanted.as_deref() {
+            return;
+        }
+        if let Ok(mut bytes) = std::fs::read(path) {
+            let at = bytes.len() / 2;
+            if let Some(b) = bytes.get_mut(at) {
+                *b ^= 0x5A;
+            }
+            let _ = std::fs::write(path, bytes);
+        }
+    }
 }
 
 /// How far from its top left corner `rgba` (`width` × `height`, 4 bytes a pixel) holds anything

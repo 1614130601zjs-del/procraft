@@ -147,6 +147,8 @@ mod reference_window;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod render;
 mod reveal;
+#[cfg(test)]
+mod round_trip_tests;
 mod row_drag;
 mod run_ends;
 mod scene3d;

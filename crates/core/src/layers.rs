@@ -375,7 +375,18 @@ pub fn set_resident_budget(bytes: u64) {
 }
 
 pub(crate) fn resident_budget() -> u64 {
+    #[cfg(test)]
+    if let Some(budget) = TEST_RESIDENT_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
     RESIDENT_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's own [`RESIDENT_BUDGET`] for the canvases made on its thread, tests on other threads
+    /// keeping theirs.
+    pub(crate) static TEST_RESIDENT_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// What a canvas holds besides its layers, in layers' worth: its stroke (two), composite and

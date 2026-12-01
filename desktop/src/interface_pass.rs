@@ -56,12 +56,12 @@ pub fn record(
     Some(uploads)
 }
 
-/// Sends egui's change `delta` to texture `id` up to the GPU. Where new textures start stale (Iris
-/// Xe on Direct3D 12, see `procraft_gpu::StaleTextures`), each clear texel goes up as black of the
-/// least alpha there is: the driver leaves out of a copy the blocks of 4 by 4 texels it would write
-/// all zero, and egui's textures are copies the whole of them, so those blocks showed what the
-/// memory last held, boxes of red and other colours in the icons and the layers' and brushes'
-/// pictures (#386). At most a level of 255 darker, where it shows at all.
+/// Sends egui's change `delta` to texture `id` up to the GPU. Where new textures start stale
+/// (Intel's GPUs on Direct3D 12, see `procraft_gpu::StaleTextures`), each clear texel goes up as
+/// black of the least alpha there is: the driver leaves out of a copy the blocks of 4 by 4 texels
+/// it would write all zero, and egui's textures are copies the whole of them, so those blocks
+/// showed what the memory last held, boxes of red and other colours in the icons and the layers'
+/// and brushes' pictures (#386). At most a level of 255 darker, where it shows at all.
 pub fn upload(renderer: &mut egui_wgpu::Renderer, gpu: &Gpu, id: egui::TextureId, delta: &egui::epaint::ImageDelta) {
     let guarded = if gpu.textures_start_stale() { without_clear_texels(delta) } else { None };
     renderer.update_texture(&gpu.device, &gpu.queue, id, guarded.as_ref().unwrap_or(delta));
@@ -172,7 +172,7 @@ mod tests {
         Some((target, uploads.into_iter().chain([encoder.finish()]).collect()))
     }
 
-    /// Where new textures start stale (Iris Xe on Direct3D 12), the clear texels of what egui
+    /// Where new textures start stale (Intel's GPUs on Direct3D 12), the clear texels of what egui
     /// sends up go as black of the least alpha, so no block of 4 by 4 of it is all zero and none
     /// is left out holding what the memory held (#386); the rest as egui gives it, where it goes
     /// and how. Elsewhere egui's textures go up as they are. The interface draws the same.

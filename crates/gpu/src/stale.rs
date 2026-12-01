@@ -13,6 +13,15 @@
 //! and is cleared by drawing as it is made, before anything else reaches it: what a copy then
 //! leaves out is clear.
 //!
+//! The same GPU is named otherwise as well: an Iris Xe with one channel of memory is "Intel(R) UHD
+//! Graphics", and Intel's other integrated GPUs and its Arc cards run the same driver. There wgpu
+//! places each texture in memory of its own heaps, shared with textures let go before (it gives
+//! Iris Xe resources of their own because placed ones came out stale there, gfx-rs/wgpu#3552), so
+//! the blocks a copy leaves out keep what textures let go of held: opening an artwork again, a
+//! layer painted to its edges goes up whole into a new texture, and its clear blocks showed the
+//! canvas let go before, scrambled, which the next save wrote into the layer's file (#485). So
+//! every Intel GPU on Direct3D 12 has its textures cleared as they are made, whatever its name.
+//!
 //! Tests on other GPUs can make textures as such a GPU's (see [`Gpu::emulate_stale_textures`]):
 //! with the clear, or without it, when a copy into a texture not yet written leaves the blocks it
 //! would write all zero holding [`STALE`] instead, as the memory would.
@@ -36,7 +45,7 @@ pub enum StaleTextures {
     /// Cleared before they are first read (wgpu's own doing): every GPU but those below.
     Fresh,
     /// Stale until written, so each is made one that can be drawn into and is cleared by drawing
-    /// as it is made: Iris Xe on Direct3D 12.
+    /// as it is made: Intel's GPUs on Direct3D 12.
     Cleared,
     /// Stale, and left so (a test's, to see what the clear keeps from happening): a copy into a
     /// texture not yet written leaves the blocks it would write all zero holding [`STALE`].
@@ -78,10 +87,13 @@ pub(crate) struct StaleLayer {
     all: bool,
 }
 
-/// Whether new textures start stale on a GPU (see the module's note): Iris Xe on Direct3D 12, as
-/// wgpu tells them (by name, as it does itself).
+/// Intel's PCI vendor id, as wgpu tells a GPU's maker.
+const INTEL: u32 = 0x8086;
+
+/// Whether new textures start stale on a GPU (see the module's note): Intel's on Direct3D 12,
+/// whatever it is named (by its maker, or by its name where the driver doesn't say the maker).
 pub fn starts_stale(info: &wgpu::AdapterInfo) -> bool {
-    info.backend == wgpu::Backend::Dx12 && info.name.contains("Iris(R) Xe")
+    info.backend == wgpu::Backend::Dx12 && (info.vendor == INTEL || info.name.starts_with("Intel(R)"))
 }
 
 /// A part of a texture not yet written, made while textures were made as stale ones without the
@@ -934,16 +946,34 @@ mod tests {
         crate::read_texture(gpu, &texture, SIDE, SIDE).unwrap()
     }
 
+    /// Every Intel GPU on Direct3D 12, by its maker or its name: an Iris Xe with one channel of
+    /// memory is "Intel(R) UHD Graphics", whose textures wgpu places in shared heaps, where its
+    /// driver leaves them stale too (#485); never on another backend, nor another maker's GPU.
     #[test]
-    fn new_textures_start_stale_only_on_iris_xe_with_direct3d_12() {
-        let gpu = |name: &str, backend| wgpu::AdapterInfo {
+    fn new_textures_start_stale_on_every_intel_gpu_with_direct3d_12() {
+        let gpu = |name: &str, vendor: u32, backend| wgpu::AdapterInfo {
             name: name.into(),
+            vendor,
             ..wgpu::AdapterInfo::new(wgpu::DeviceType::IntegratedGpu, backend)
         };
-        assert!(starts_stale(&gpu("Intel(R) Iris(R) Xe Graphics", wgpu::Backend::Dx12)));
-        assert!(!starts_stale(&gpu("Intel(R) Iris(R) Xe Graphics", wgpu::Backend::Vulkan)));
-        assert!(!starts_stale(&gpu("Intel(R) UHD Graphics 620", wgpu::Backend::Dx12)));
-        assert!(!starts_stale(&gpu("NVIDIA GeForce RTX 5060", wgpu::Backend::Dx12)));
+        for name in [
+            "Intel(R) Iris(R) Xe Graphics",
+            "Intel(R) UHD Graphics",
+            "Intel(R) UHD Graphics 620",
+            "Intel(R) UHD Graphics 770",
+            "Intel(R) Arc(TM) Graphics",
+            "Intel(R) Arc(TM) A770 Graphics",
+            "Intel(R) Graphics",
+        ] {
+            assert!(starts_stale(&gpu(name, INTEL, wgpu::Backend::Dx12)), "{name}");
+            // told by its name alone
+            assert!(starts_stale(&gpu(name, 0, wgpu::Backend::Dx12)), "{name}, no maker told");
+            for other in [wgpu::Backend::Vulkan, wgpu::Backend::Gl] {
+                assert!(!starts_stale(&gpu(name, INTEL, other)), "{name} on {other:?}");
+            }
+        }
+        assert!(!starts_stale(&gpu("NVIDIA GeForce RTX 5060", 0x10de, wgpu::Backend::Dx12)));
+        assert!(!starts_stale(&gpu("AMD Radeon(TM) Graphics", 0x1002, wgpu::Backend::Dx12)));
     }
 
     /// A picture with clear parts put whole into a new texture, written or copied from a texture

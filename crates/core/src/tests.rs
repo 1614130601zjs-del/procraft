@@ -23087,7 +23087,7 @@ fn wet_paint_comes_out_alike_where_copies_write_their_rows_whole() {
 
 /// A picture with clear parts, wet paint over it, a stroke undone on a layer of its own, and the
 /// brushes' and the layer's pictures come out the same on a GPU whose new textures start stale
-/// (Iris Xe on Direct3D 12, see `procraft_gpu::StaleTextures`), each texture cleared as it is
+/// (Intel's on Direct3D 12, see `procraft_gpu::StaleTextures`), each texture cleared as it is
 /// made, as on any other. Left stale, as the app had them, the blocks of 4 by 4 a copy into a new
 /// texture writes all zero kept what the memory held: the picture's clear parts, the tiles wet
 /// paint keeps and the undo steps came out in boxes of another texture's colour, and the layer's
