@@ -172,6 +172,21 @@ pub fn row_hold_seconds() -> f32 {
     ROW_HOLD_SECONDS
 }
 
+/// A layer's row swiped left this far (points the finger went) and let go opens on its buttons
+/// all the way; less springs back. Short of it, a quick flick too.
+pub const ROW_SWIPE_OPENS: f32 = 21.0;
+
+/// An open row swiped back right more than this (points) and let go shuts.
+pub const ROW_SWIPE_SHUTS: f32 = 2.0;
+
+/// Whether a layer's row, open on its buttons (`open`) or shut, is open once let go after the
+/// finger went `moved` points across it (left negative), all told from where it came down: shut,
+/// a slight swipe left past [`ROW_SWIPE_OPENS`] opens it all; open, any swipe back right shuts it.
+#[uniffi::export]
+pub fn layer_row_opens(moved: f32, open: bool) -> bool {
+    if open { moved <= ROW_SWIPE_SHUTS } else { moved < -ROW_SWIPE_OPENS }
+}
+
 impl RowDrop {
     /// The engine's place for it; none for [`RowDrop::Stays`].
     pub(crate) fn engine(self) -> Option<Place> {
@@ -1892,7 +1907,7 @@ impl crate::State {
 #[cfg(test)]
 mod tests {
     use super::RowDrop::{Above, Below, Bottom, Onto, Stays};
-    use super::{DropRow, LayerType, ShownRow, only_chosen, place_drop};
+    use super::{DropRow, LayerType, ShownRow, layer_row_opens, only_chosen, place_drop};
     use crate::CanvasSession;
     use procraft_engine::document::Document;
 
@@ -1916,6 +1931,25 @@ mod tests {
         let mut added = before.clone();
         added.add_layer();
         assert!(!only_chosen(&before, &added), "one added (and chosen)");
+    }
+
+    /// As measured on the iPad, slow swipes across a shut row: 21.5 points or more opened it all,
+    /// 20 or less sprang back, and so did a quick 15-point flick; an open row swiped back shut at
+    /// 4 points already. Before, a shut row took a quarter of its buttons' reach (64 points).
+    #[test]
+    fn a_layer_s_row_opens_past_a_slight_swipe_and_shuts_at_any_swipe_back() {
+        for moved in [-21.5f32, -23.0, -30.0, -60.0, -200.0] {
+            assert!(layer_row_opens(moved, false), "shut, {moved} points");
+        }
+        for moved in [-20.0f32, -18.0, -15.0, -8.0, 0.0, 10.0] {
+            assert!(!layer_row_opens(moved, false), "shut, {moved} points");
+        }
+        for moved in [4.0f32, 9.0, 15.0, 30.0] {
+            assert!(!layer_row_opens(moved, true), "open, {moved} points back");
+        }
+        for moved in [0.0f32, 1.0, -20.0] {
+            assert!(layer_row_opens(moved, true), "open, {moved} points");
+        }
     }
 
     #[test]

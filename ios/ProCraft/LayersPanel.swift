@@ -728,6 +728,11 @@ private struct LayerSwipe<Content: View>: View {
                         }
                     }
                 }
+                // only the part the row has slid off shows, sliding in from the right (they showed
+                // whole through its clear row, Delete first, as soon as it moved)
+                .mask(alignment: .trailing) {
+                    Rectangle().frame(width: max(0, -offset))
+                }
             }
             content()
                 .offset(x: offset)
@@ -743,7 +748,7 @@ private struct LayerSwipe<Content: View>: View {
                                 offset = min(max((open ? -reach : 0) + drag.translation.width, -reach), open ? 0 : pickReach)
                             }
                         }
-                        .onEnded { _ in
+                        .onEnded { drag in
                             guard sliding else { return }
                             sliding = false
                             if offset > pickReach / 2 {
@@ -751,7 +756,9 @@ private struct LayerSwipe<Content: View>: View {
                                 withAnimation(Motion.swipeSettle) { offset = 0 }
                                 return
                             }
-                            let opened = offset < -reach / 2
+                            // a slight swipe left opens it all, any swipe back shuts it (the core's rule,
+                            // by the finger's whole way)
+                            let opened = layerRowOpens(moved: Float(drag.translation.width), open: open)
                             if opened == open {
                                 withAnimation(Motion.swipeSettle) { offset = open ? -reach : 0 }
                             } else {

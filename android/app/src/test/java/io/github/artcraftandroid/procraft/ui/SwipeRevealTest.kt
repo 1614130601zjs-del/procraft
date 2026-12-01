@@ -51,3 +51,29 @@ class SwipeRevealTest {
         }
     }
 }
+
+/**
+ * Discord (a layer's swipe): its row swiped left shows Lock, Duplicate and Delete only where it has slid off them,
+ * sliding in from the right (Delete showed at once through its clear row), and a slight swipe opens (or shuts) it all.
+ */
+class LayerSwipeTest {
+    private val width = 360
+    private val reach = 3 * 82f * 2.625f + 2 * 2f * 2.625f + 6f * 2.625f
+
+    @Test
+    fun aLayersButtonsShowOnlyWhereItsRowHasSlidAndDeleteNotFirst() {
+        // slid 20 pixels: only the last 20 of the row show buttons, Delete's right end, not all of it
+        assertEquals(width - 20, swipeButtonsFrom(swipeShownAt(-20f, false), width))
+        assertNull(swipeButtonsFrom(swipeShownAt(0f, false), width))
+    }
+
+    @Test
+    fun aSwipeIsTheFingersWholeWayInPoints() {
+        // at 2.625 pixels a point with an 8-point slop: a row slid 35 pixels left went 21.3 points, the slop's
+        // 21 pixels added back (the core opens it past 21); one open slid 10 back, 11.8 points back
+        val (density, slop) = 2.625f to 8f * 2.625f
+        assertEquals(-56f / density, layerSwipeMoved(-35f, 0f, slop, density), 1e-4f)
+        assertEquals(31f / density, layerSwipeMoved(-reach + 10f, -reach, slop, density), 1e-4f)
+        assertTrue(layerSwipeMoved(-reach - 3f, -reach, slop, density) < 0f)
+    }
+}

@@ -285,9 +285,10 @@ pub use kept_colours::{COLOUR_WRITE_GAP_MS, FIRST_BRUSH_COLOUR, FIRST_MASK_COLOU
 pub use keys::{KEY_ZOOM, KeyCombo, KeyDrag, KeyShortcut, ShortcutGroup, ShortcutRow, key_shortcut, key_shortcut_list};
 pub use layer_bundle::{LayerBundle, LayerDrop};
 pub use layers::{
-    BlendModeInfo, Blocked, HiddenBy, LayerInfo, LayerOption, LayerOptionRow, LayerType, ROW_HOLD_SECONDS, RowDrop,
-    ShownRow, ThumbnailImage, blend_modes, brush_blend_modes, combine_blend_modes, grain_blend_modes, layers_for,
-    row_hold_seconds, set_layer_budget, set_resident_budget,
+    BlendModeInfo, Blocked, HiddenBy, LayerInfo, LayerOption, LayerOptionRow, LayerType, ROW_HOLD_SECONDS,
+    ROW_SWIPE_OPENS, ROW_SWIPE_SHUTS, RowDrop, ShownRow, ThumbnailImage, blend_modes, brush_blend_modes,
+    combine_blend_modes, grain_blend_modes, layer_row_opens, layers_for, row_hold_seconds, set_layer_budget,
+    set_resident_budget,
 };
 pub use layout::{
     BeltShown, LayoutDock, LayoutInsets, LayoutPiece, LayoutRect, PanelLayout, PanelLayoutLook, PieceShown, PieceSizes,

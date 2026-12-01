@@ -81,6 +81,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -712,10 +713,20 @@ private fun SwipeRow(
     val offset = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(open, reach) { offset.animateTo(if (open) -reach else 0f, Motion.swipeSettle()) }
+    var width by remember { mutableIntStateOf(0) }
+    // the buttons show only where the row has slid off them, sliding in from the right (they
+    // showed whole through its clear row, Delete first, as soon as it moved)
+    val slid = { swipeShownAt(offset.value, false) }
     // the list only clips top and bottom; a slid row stops at its edge
-    Box(Modifier.clipToBounds()) {
-        if (offset.value < 0f) {
-            Row(Modifier.matchParentSize(), horizontalArrangement = Arrangement.spacedBy(SwipeGap, Alignment.End)) {
+    Box(Modifier.clipToBounds().onSizeChanged { width = it.width }) {
+        if (swipeButtonsFrom(slid(), width) != null) {
+            Row(
+                Modifier.matchParentSize().drawWithContent {
+                    val from = swipeButtonsFrom(slid(), size.width.roundToInt()) ?: return@drawWithContent
+                    clipRect(left = from.toFloat()) { this@drawWithContent.drawContent() }
+                },
+                horizontalArrangement = Arrangement.spacedBy(SwipeGap, Alignment.End),
+            ) {
                 SwipeAction(if (l.locked) "Unlock" else "Lock", SwipeFill, SwipeInk) {
                     vm.toggleLocked(l)
                     onOpen(false)
@@ -735,7 +746,10 @@ private fun SwipeRow(
         Box(
             Modifier.offset { IntOffset(offset.value.roundToInt(), 0) }.pointerInput(l.id, open, enabled, reach) {
                 if (!enabled) return@pointerInput
+                // where the row lay as the drag began
+                var start = 0f
                 detectHorizontalDragGestures(
+                    onDragStart = { start = offset.value },
                     onHorizontalDrag = { change, amount ->
                         change.consume()
                         // closed, it goes right as far as picking takes
@@ -747,7 +761,8 @@ private fun SwipeRow(
                             scope.launch { offset.animateTo(0f, Motion.swipeSettle()) }
                             return@detectHorizontalDragGestures
                         }
-                        val opened = offset.value < -reach / 2f
+                        val moved = layerSwipeMoved(offset.value, start, viewConfiguration.touchSlop, density)
+                        val opened = io.github.artcraftandroid.procraft.core.layerRowOpens(moved, open)
                         if (opened == open) scope.launch { offset.animateTo(if (open) -reach else 0f, Motion.swipeSettle()) } else onOpen(opened)
                     },
                     onDragCancel = { scope.launch { offset.animateTo(if (open) -reach else 0f, Motion.swipeSettle()) } },
@@ -755,6 +770,16 @@ private fun SwipeRow(
             },
         ) { content() }
     }
+}
+
+/**
+ * How far (points, left negative) the finger went across a layer's row that lay at [start] and slid to [at]
+ * (pixels, [density] a point): the drag's moves leave out its touch slop ([slop] pixels), added back here, so the
+ * core's slight swipe (`layerRowOpens`) is the finger's whole way.
+ */
+internal fun layerSwipeMoved(at: Float, start: Float, slop: Float, density: Float): Float {
+    val slid = at - start
+    return (slid + Math.copySign(slop, slid)) / density
 }
 
 @Composable

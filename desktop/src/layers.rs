@@ -628,7 +628,7 @@ impl Layers {
                                 let row = row.translate(vec2(0.0, aside));
                                 let at = row.translate(vec2(slide, 0.0));
                                 if slide < 0.0 {
-                                    self.swipe_buttons(ui, session, l, row, alone);
+                                    self.swipe_buttons(ui, session, l, row, slide, alone);
                                 }
                                 let id = ui.scope_id().with(("row", l.id));
                                 let response = ui.interact(at.intersect(row), id, Sense::click_and_drag());
@@ -1147,7 +1147,12 @@ impl Layers {
 
     /// The buttons a row slid left shows behind it: Lock (or Unlock), Duplicate (not for a mask)
     /// and Delete (Clear for the only layer).
-    fn swipe_buttons(&mut self, ui: &Ui, session: &CanvasSession, l: &LayerInfo, row: Rect, alone: bool) {
+    /// The buttons under a row slid `slide` (points, left negative): only where it has slid off
+    /// them, revealed from the right (they showed whole through its clear row, Delete first, as
+    /// soon as it moved).
+    fn swipe_buttons(&mut self, ui: &Ui, session: &CanvasSession, l: &LayerInfo, row: Rect, slide: f32, alone: bool) {
+        let shown = Rect::from_min_max(pos2(row.right() + slide.min(0.0), row.top()), row.max);
+        let painter = ui.painter().with_clip_rect(shown.intersect(ui.clip_rect()));
         let mut buttons = vec![(if l.locked { "Unlock" } else { "Lock" }, SWIPE_FILL, SWIPE_INK)];
         if l.kind != LayerType::Mask {
             buttons.push(("Duplicate", SWIPE_FILL, SWIPE_INK));
@@ -1157,9 +1162,12 @@ impl Layers {
         for (label, fill, ink) in buttons.into_iter().rev() {
             let rect = Rect::from_min_max(pos2(right - SWIPE_BUTTON, row.top()), pos2(right, row.bottom()));
             right -= SWIPE_BUTTON + SWIPE_GAP;
-            ui.painter().rect_filled(rect, 8, argb(fill));
-            text(ui.painter(), rect.center(), Align2::CENTER_CENTER, label, 15.0, Weight::Medium, argb(ink));
-            if ui.interact(rect, ui.scope_id().with(("swipe", l.id, label)), Sense::click()).clicked() {
+            painter.rect_filled(rect, 8, argb(fill));
+            text(&painter, rect.center(), Align2::CENTER_CENTER, label, 15.0, Weight::Medium, argb(ink));
+            let seen = rect.intersect(shown);
+            if seen.is_positive()
+                && ui.interact(seen, ui.scope_id().with(("swipe", l.id, label)), Sense::click()).clicked()
+            {
                 match label {
                     "Lock" | "Unlock" => {
                         let said = session.lock_said(l.id, !l.locked);
@@ -1466,7 +1474,7 @@ impl Layers {
                 if slide > PICK_REACH / 2.0 {
                     session.pick_layer(p.id);
                 } else {
-                    let opened = slide < -reach / 2.0;
+                    let opened = procraft_core::layer_row_opens(slide - p.start, open);
                     if opened != open {
                         self.swiped = opened.then_some(p.id);
                     }
@@ -2472,6 +2480,19 @@ impl Pinch {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    /// Discord (a layer's swipe), as measured on the iPad: a slight swipe opens a shut row's buttons
+    /// all the way (21.5 points opened it, 20 sprang back), and any swipe back shuts an open one;
+    /// what the row slid is told from where it lay (before, a quarter of the buttons' reach).
+    #[test]
+    fn a_slight_swipe_opens_and_shuts_a_layer_s_buttons() {
+        let reach = 3.0 * SWIPE_BUTTON + 2.0 * SWIPE_GAP + 6.0;
+        let opens = |slide: f32, start: f32| procraft_core::layer_row_opens(slide - start, start < 0.0);
+        assert!(opens(-23.0, 0.0), "a slight swipe left");
+        assert!(!opens(-20.0, 0.0));
+        assert!(!opens(-reach + 4.0, -reach), "four points back");
+        assert!(opens(-reach, -reach));
+    }
 
     #[test]
     fn blend_highlight_stays_centered_while_rows_move() {
