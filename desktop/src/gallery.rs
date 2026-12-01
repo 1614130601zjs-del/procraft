@@ -374,8 +374,16 @@ const LIFTED: (f32, f32) = (1.07, 0.25);
 const DROPPED: (f32, f32) = (1.0, 0.25);
 
 impl Gallery {
+    /// The app's gallery. Artworks kept in it that it can't show (a newer version's, or damaged)
+    /// are told once, from the window's thread; they are kept as they are.
     pub fn new() -> Gallery {
-        Gallery::with_store(ArtworkStore::open(crate::files::app_dir().join("artworks").to_string_lossy().into_owned()))
+        let gallery = Gallery::with_store(ArtworkStore::open(
+            crate::files::app_dir().join("artworks").to_string_lossy().into_owned(),
+        ));
+        if let Some(said) = gallery.store.take_unreadable_said() {
+            crate::files::tell_later("Not every artwork can be shown", &said);
+        }
+        gallery
     }
 
     /// The gallery of the artworks kept in `store`.

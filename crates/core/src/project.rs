@@ -2652,12 +2652,12 @@ impl Drop for SavingInto {
 
 /// Whether a save is being written into `dir` in this run (what it has written beside isn't left
 /// from a save cut short).
-fn being_saved(dir: &Path) -> bool {
+pub(crate) fn being_saved(dir: &Path) -> bool {
     SAVING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|d| d == dir)
 }
 
 /// Whether the file at `path` holds an artwork's document whole.
-fn whole_document(path: &Path) -> bool {
+pub(crate) fn whole_document(path: &Path) -> bool {
     fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())

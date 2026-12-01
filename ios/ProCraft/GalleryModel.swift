@@ -178,13 +178,16 @@ final class GalleryModel {
         work.async { [weak self] in
             // (bringing an artwork in goes deep into the core)
             let brought = onBigStack { PluginsModel.shared.store.galleryOpened(store: Gallery.store) }
+            // artworks kept that the gallery can't show (a newer version's, or damaged), told once
+            let unreadable = Gallery.store.takeUnreadableSaid()
             DispatchQueue.main.async {
                 guard let self else { return }
                 if brought.added + brought.updated + brought.copies > 0 {
                     self.artworkSaved()
                 }
-                if let notice = brought.notice {
-                    self.message = notice
+                let told = [brought.notice, unreadable].compactMap { $0 }
+                if !told.isEmpty {
+                    self.message = told.joined(separator: "\n\n")
                 }
             }
         }

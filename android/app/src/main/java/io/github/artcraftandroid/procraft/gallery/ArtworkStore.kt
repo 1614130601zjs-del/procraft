@@ -118,6 +118,9 @@ class ArtworkStore(val root: File) {
     /** Puts artworks the gallery can't show in a new stack, Recovered Artworks; how many it found. */
     fun recoverLost(): Int = core.recoverLostArtworks().toInt()
 
+    /** What to tell of artworks kept here that the gallery can't show (a newer version's, or damaged), once; they are kept as they are. */
+    fun takeUnreadableSaid(): String? = core.takeUnreadableSaid()
+
     fun renameStack(s: Stack, name: String) = core.renameStack(s.dir.path, name)
 
     private fun artwork(a: GalleryArtwork) = Artwork(File(a.dir), a.name, a.width.toInt(), a.height.toInt(), a.modifiedMs, a.turns.toInt())

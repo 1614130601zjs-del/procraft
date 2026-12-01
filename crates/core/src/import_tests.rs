@@ -65,7 +65,7 @@ fn a_psd_comes_in_a_layer_at_a_time_as_the_files_the_artwork_opens_and_is_only_r
     assert_eq!(fs::read(&path).unwrap(), bytes);
     // in the gallery whole, its import's note gone
     assert_eq!(listed(&store), ["Imported"]);
-    assert!(!Path::new(&dir).join("import.run").exists());
+    assert!(!Path::new(&dir).join("making.run").exists() && !Path::new(&dir).join("import.run").exists());
     assert!(Path::new(&dir).join("thumbnail.png").exists());
     // it opens as the file has it: each layer's file the pixels the PSD reads as
     let read = procraft_engine::psd::read(&bytes).unwrap();
@@ -117,6 +117,11 @@ fn a_psd_of_more_layers_than_any_canvas_holds_is_turned_away_whole_leaving_nothi
     let _ = fs::remove_dir_all(&root);
 }
 
+/// An import the app stopped during is never an artwork while its note says it is being made, and
+/// one a run that has ended left half made (its document not written: written last) goes when the
+/// gallery next opens. One that got to its end and kept its note (the app stopped just as it was to
+/// take it away, or something held the note a moment) is whole: it stays, its note taken away. It was
+/// taken away with the rest, a whole artwork lost.
 #[test]
 fn an_import_the_app_stopped_during_is_never_an_artwork_and_goes_when_the_gallery_next_opens() {
     let root = folder("psd-cut-short");
@@ -124,21 +129,39 @@ fn an_import_the_app_stopped_during_is_never_an_artwork_and_goes_when_the_galler
     let store = ArtworkStore::open(gallery.to_string_lossy().into_owned());
     let path = root.join("in.psd");
     fs::write(&path, small_psd(20, 10)).unwrap();
-    // one whole, and one as an import stopped just before its end leaves it: whole but for its note
+    // one whole, one as an import stopped just before its end leaves it (whole but for its note),
+    // and one stopped part way (its layers written, not its document)
     let whole = store.new_folder(None);
     assert_eq!(import_psd(path.to_string_lossy().into_owned(), whole, "Whole".to_owned()), PsdOutcome::Imported);
+    let ended = store.new_folder(None);
+    assert_eq!(
+        import_psd(path.to_string_lossy().into_owned(), ended.clone(), "Ended".to_owned()),
+        PsdOutcome::Imported
+    );
+    fs::write(Path::new(&ended).join("making.run"), "1").unwrap();
     let cut = store.new_folder(None);
     assert_eq!(import_psd(path.to_string_lossy().into_owned(), cut.clone(), "Cut".to_owned()), PsdOutcome::Imported);
-    fs::write(Path::new(&cut).join("import.run"), "1").unwrap();
+    fs::remove_file(Path::new(&cut).join("artwork.json")).unwrap();
+    fs::write(Path::new(&cut).join("making.run"), "1").unwrap();
     assert_eq!(listed(&store), ["Whole"]);
-    // an import under way in this run is left alone; one a run that has ended left is taken away
-    fs::write(Path::new(&cut).join("import.run"), std::process::id().to_string()).unwrap();
+    // imports under way in this run are left alone
+    for dir in [&ended, &cut] {
+        fs::write(Path::new(dir).join("making.run"), std::process::id().to_string()).unwrap();
+    }
     drop(ArtworkStore::open(gallery.to_string_lossy().into_owned()));
-    assert!(Path::new(&cut).exists());
-    fs::write(Path::new(&cut).join("import.run"), "1").unwrap();
+    assert!(Path::new(&ended).exists() && Path::new(&cut).exists());
+    assert_eq!(listed(&store), ["Whole"]);
+    // a run that has ended left them: the half made one goes, the whole one stays, its note gone
+    for dir in [&ended, &cut] {
+        fs::write(Path::new(dir).join("making.run"), "1").unwrap();
+    }
     let again = ArtworkStore::open(gallery.to_string_lossy().into_owned());
     assert!(!Path::new(&cut).exists());
-    assert_eq!(listed(&again), ["Whole"]);
+    assert!(!Path::new(&ended).join("making.run").exists());
+    let mut names = listed(&again);
+    names.sort();
+    assert_eq!(names, ["Ended", "Whole"]);
+    assert!(CanvasSession::open(ended).is_ok());
     let _ = fs::remove_dir_all(&root);
 }
 

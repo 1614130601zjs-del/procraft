@@ -2374,6 +2374,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         refreshGallery()
+        // artworks kept that the gallery can't show (a newer version's, or damaged) are told once
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { runCatching { store.takeUnreadableSaid() }.getOrNull() }?.let { message = it }
+        }
         // (nothing is being saved yet as the app starts)
         viewModelScope.launch { bringIn() }
         // the GPU made while the gallery shows, so the first artwork opens at once
