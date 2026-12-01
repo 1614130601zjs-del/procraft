@@ -459,11 +459,18 @@ impl CanvasSession {
                 };
                 drop(t);
                 self.set_tool(next);
+                if next != tool {
+                    out.push(TouchCommand::ToolChanged);
+                }
             }
             PenPreferred::SwitchPrevious => {
-                let previous = self.shared.lock().previous_tool;
-                if let Some(tool) = previous {
-                    self.set_tool(tool);
+                let (tool, previous) = {
+                    let st = self.shared.lock();
+                    (st.tool, st.previous_tool)
+                };
+                if let Some(next) = previous.filter(|&p| p != tool) {
+                    self.set_tool(next);
+                    out.push(TouchCommand::ToolChanged);
                 }
             }
             PenPreferred::ShowColours => out.push(TouchCommand::ShowColours),
@@ -696,7 +703,7 @@ mod tests {
     #[test]
     fn a_double_tap_left_alone_does_what_the_platform_asks() {
         let s = session();
-        assert!(s.touch_pen_double_tap(PenPreferred::SwitchEraser, 0.0, 0.0).is_empty());
+        assert_eq!(s.touch_pen_double_tap(PenPreferred::SwitchEraser, 0.0, 0.0), vec![TouchCommand::ToolChanged]);
         assert_eq!(s.info().tool, ToolKind::Erase);
         s.touch_pen_double_tap(PenPreferred::SwitchEraser, 0.0, 0.0);
         assert_eq!(s.info().tool, ToolKind::Paint);
@@ -904,5 +911,27 @@ mod tests {
         s.touch_pen_squeeze(SqueezePhase::Began, PenPreferred::SwitchEraser, None, 200.0);
         assert_eq!(s.info().tool, ToolKind::Erase);
         assert!(s.touch_pen_squeeze(SqueezePhase::Began, PenPreferred::Ignore, None, 300.0).is_empty());
+    }
+
+    /// A double-tap switching to the eraser and back says the tool changed each time, so the top
+    /// bar lights the tool the pen chose (it kept the brush lit while the eraser erased).
+    #[test]
+    fn a_double_tap_switching_the_tool_says_so_each_time() {
+        let s = session();
+        let to_eraser = s.touch_pen_double_tap(PenPreferred::SwitchEraser, 10.0, 10.0);
+        assert_eq!(to_eraser, vec![TouchCommand::ToolChanged]);
+        assert_eq!(s.info().tool, ToolKind::Erase);
+        let back = s.touch_pen_double_tap(PenPreferred::SwitchEraser, 10.0, 10.0);
+        assert_eq!(back, vec![TouchCommand::ToolChanged]);
+        assert_eq!(s.info().tool, ToolKind::Paint);
+        // to the previous tool, and with none other to go to, nothing changes and nothing is said
+        s.set_tool(ToolKind::Smudge);
+        assert_eq!(s.touch_pen_double_tap(PenPreferred::SwitchPrevious, 0.0, 0.0), vec![TouchCommand::ToolChanged]);
+        assert_eq!(s.info().tool, ToolKind::Paint);
+        let fresh = session();
+        assert!(fresh.touch_pen_double_tap(PenPreferred::SwitchPrevious, 0.0, 0.0).is_empty());
+        // a pen button left to switch to the eraser says so too
+        assert_eq!(fresh.touch_pen_button(false, 5.0, 5.0), vec![TouchCommand::ToolChanged]);
+        assert_eq!(fresh.info().tool, ToolKind::Erase);
     }
 }

@@ -112,14 +112,30 @@ const PEN_PRESSURE_WAIT_MS: f64 = 150.0;
 /// gesture, as long as a gesture takes fingers joining it; one landing alone is a hand resting on
 /// the screen. Hands tap two fingers up to 200 apart, so a shorter wait lost taps after the pen.
 const TOGETHER_MS: f64 = 250.0;
+/// A finger's stroke shows the brush's outline (Brush cursor, while painting) only once it has
+/// been down this long (milliseconds) alone: a pinch's second finger lands sooner, and the
+/// outline flashed under the first as each pinch began (see
+/// [`CanvasSession::painting_outline_shows`]).
+const FINGER_CURSOR_MS: f64 = 150.0;
 /// Two fingers parting while they close faster than this (their spread, as a part of where it
 /// started, a second) fit the canvas if it is pinched smaller than it fits; the speed is taken
 /// over this long (milliseconds) before they part.
 const QUICK_PINCH_SPEED: f32 = -2.5;
 const QUICK_PINCH_WINDOW_MS: f64 = 40.0;
-/// Three fingers turning back and forth this often clear the layer, each leg this far (points).
-const SCRUB_TURNS: i32 = 3;
-const SCRUB_STEP: f32 = 24.0;
+/// A freehand path closed into a selection: the undo step that did it, and the path and its steps
+/// as they were (canvas pixels), to open it again as it was.
+#[derive(Clone, Debug)]
+struct ClosedFreehand {
+    step: u64,
+    path: Vec<(f32, f32)>,
+    steps: Vec<(usize, bool)>,
+}
+
+/// Three fingers scrubbed clear the layer: this many legs, each farther than [`SCRUB_LEG`]
+/// (points) from where the last one counted, and each after the first turned more than a right
+/// angle from it, in any direction across the screen.
+const SCRUB_LEGS: i32 = 3;
+const SCRUB_LEG: f32 = 40.0;
 /// Three fingers swiped down this far (points), mostly straight.
 const SWIPE_DOWN: f32 = 70.0;
 /// A touch waited on to be held still keeps still while it has gone less than this (points, all
@@ -398,6 +414,9 @@ pub enum TouchCommand {
     TextLayer,
     /// The brush's size or opacity changed (Hover's touch): its sliders show it again.
     BrushChanged,
+    /// A pen gesture chose another tool (the eraser and back, the previous tool): the top bar
+    /// lights it, and its sliders and brush show it.
+    ToolChanged,
     /// Recolor's reticle dragged to window pixel (`x`, `y`)
     /// ([`CanvasSession::recolor_move_to`]), or a tap there starting it again
     /// ([`CanvasSession::recolor_tap`]): the app moves it, at once or on its fill thread.
@@ -601,6 +620,10 @@ pub(crate) struct Touches {
     /// of them lifted, how many there were, and how far they have gone (see
     /// [`CanvasSession::note_fingers_moved`]).
     tap_start: f64,
+    /// When a finger's stroke may show the brush's outline (see [`FINGER_CURSOR_MS`]), and whether
+    /// the stroke's last sample came then or later.
+    cursor_from: f64,
+    outline_shows: bool,
     tap_lifted: Option<f64>,
     tap_pointers: usize,
     tap_moved: f32,
@@ -622,10 +645,11 @@ pub(crate) struct Touches {
     fit_locked: bool,
     gesture_pair: Option<(u64, u64)>,
     last: (f32, f32, f32, f32),
-    scrub_x: f32,
-    scrub_direction: i32,
-    scrub_travel: f32,
-    scrub_turns: i32,
+    /// Where the scrub's last leg counted, the way it went (radians), and the legs counted so
+    /// far (-1: no scrub this gesture).
+    scrub_from: (f32, f32),
+    scrub_angle: f32,
+    scrub_legs: i32,
     swipe_start: (f32, f32),
     swiped: bool,
     /// How far the touch waited on for a hold or draw and hold has gone.
@@ -776,6 +800,8 @@ impl Default for Touches {
             assisted: false,
             down_at: (0.0, 0.0),
             tap_start: 0.0,
+            cursor_from: 0.0,
+            outline_shows: true,
             tap_lifted: None,
             tap_pointers: 0,
             tap_moved: 0.0,
@@ -788,10 +814,9 @@ impl Default for Touches {
             fit_locked: false,
             gesture_pair: None,
             last: (0.0, 0.0, 0.0, 0.0),
-            scrub_x: 0.0,
-            scrub_direction: 0,
-            scrub_travel: 0.0,
-            scrub_turns: 0,
+            scrub_from: (0.0, 0.0),
+            scrub_angle: 0.0,
+            scrub_legs: 0,
             swipe_start: (0.0, 0.0),
             swiped: false,
             travel: Travel::default(),
@@ -1339,6 +1364,15 @@ impl CanvasSession {
             .collect()
     }
 
+    /// Whether the brush's outline shows where a stroke paints now ([`TouchCommand::Cursor`], with
+    /// Brush cursor set to show while painting): a finger's only once it has painted alone for
+    /// [`FINGER_CURSOR_MS`], as a pinch's first finger may yet turn out to be; a pen's or a
+    /// pointer's at once.
+    pub fn painting_outline_shows(&self) -> bool {
+        let t = self.touches();
+        t.mode != Mode::Finger || t.outline_shows
+    }
+
     /// The selection tool closes: a freehand path still open is closed into the selection. With
     /// Color Fill on (`colour_fill`), what is selected is then filled with the paint colour and the
     /// selection ends with it, as one undo step that brings the selection back when undone; but a
@@ -1863,6 +1897,7 @@ impl CanvasSession {
                 if t.travelled(&samples, shapes) && self.shared.lock().shape.is_some() {
                     t.quickshape_due = None;
                 }
+                t.outline_shows = last.time_ms >= t.cursor_from;
                 drop(t);
                 self.clone_stroke_at(at, false);
                 self.stroke_add(samples);
@@ -2092,6 +2127,9 @@ impl CanvasSession {
                 Self::note_fingers_moved(&mut t);
                 if t.down.len() >= 3 {
                     Self::scrub(&mut t, &mut out);
+                } else if t.tap_pointers >= 3 {
+                    // three fingers' gesture (a swipe, a scrub, a tap) never moves the canvas, nor
+                    // do the two left down as the others lift first
                 } else if t.box_pinch.is_some() {
                     self.pinch_box(&mut t, &mut out);
                 } else if self.move_gesture(&mut t, last.time_ms) {
@@ -2635,6 +2673,10 @@ impl CanvasSession {
             out.push(TouchCommand::TextLayer);
         }
         self.stroke_begin(kind, samples.to_vec());
+        // a finger's outline waits: it may yet be a pinch's first
+        let finger = kind == PointerKind::Finger;
+        t.cursor_from = if finger { now + FINGER_CURSOR_MS } else { now };
+        t.outline_shows = !finger;
         out.push(TouchCommand::Cursor { x: at.0, y: at.1 });
         if t.mode == Mode::Finger && t.settings.hold.is_some() {
             t.hold_due = Some(now + t.settings.hold_ms);
@@ -2752,10 +2794,9 @@ impl CanvasSession {
             let c = Self::centre(t);
             t.swipe_start = c;
             t.swiped = false;
-            t.scrub_x = c.0;
-            t.scrub_direction = 0;
-            t.scrub_travel = 0.0;
-            t.scrub_turns = if t.settings.scrub { 0 } else { -1 };
+            t.scrub_from = c;
+            t.scrub_angle = 0.0;
+            t.scrub_legs = if t.settings.scrub { 0 } else { -1 };
         }
         t.rapid_due = Some(now + t.settings.rapid_undo_ms);
         // in the guide editor the fingers only move the view: the handle taken stays where it was
@@ -2763,7 +2804,7 @@ impl CanvasSession {
         if t.guide_editing {
             t.guide_grab = None;
             t.rapid_due = None;
-            t.scrub_turns = -1;
+            t.scrub_legs = -1;
             t.swiped = true;
         }
     }
@@ -2862,6 +2903,8 @@ impl CanvasSession {
             if t.mode == Mode::Gesture {
                 let first = t.tap_lifted.is_none();
                 t.tap_lifted.get_or_insert(now);
+                let at = last_of(&samples).map_or(gone.at, |s| (s.x, s.y));
+                Self::swiped_down(&mut t, at, cancelled, &mut out);
                 let parted = t.gesture_pair.is_some_and(|(a, b)| a == id || b == id);
                 let pinched = parted && self.end_box_pinch(&mut t, cancelled, &mut out);
                 Self::follow_fingers(&mut t);
@@ -3509,38 +3552,53 @@ impl CanvasSession {
         true
     }
 
-    /// Three fingers rubbed back and forth (three turns) clear the current layer, once a gesture;
-    /// swiped down, they do what Three-finger swipe is set to.
+    /// Three fingers rubbed back and forth (three legs, whichever way across the screen) clear the
+    /// current layer, once a gesture, as the third leg is made; swiped down, they do what
+    /// Three-finger swipe is set to as they lift (see [`Self::swiped_down`]).
     fn scrub(t: &mut Touches, out: &mut Vec<TouchCommand>) {
         let c = Self::centre(t);
-        if !t.swiped && t.down.len() == 3 {
-            let (dx, dy) = (c.0 - t.swipe_start.0, c.1 - t.swipe_start.1);
-            if dy >= SWIPE_DOWN * t.scale && dx.abs() <= dy / 2.0 {
-                t.swiped = true;
-                t.scrub_turns = -1;
-                if let Some(a) = t.settings.three_swipe {
-                    t.pick_pen &= a != GestureAction::Eyedropper;
-                    Self::act(a, c, out);
-                }
-            }
-        }
-        let dx = c.0 - t.scrub_x;
-        t.scrub_x = c.0;
-        if dx == 0.0 || t.scrub_turns < 0 {
+        if t.scrub_legs < 0 {
             return;
         }
-        let direction = if dx > 0.0 { 1 } else { -1 };
-        if direction != t.scrub_direction {
-            if t.scrub_direction != 0 && t.scrub_travel >= SCRUB_STEP * t.scale {
-                t.scrub_turns += 1;
-            }
-            t.scrub_direction = direction;
-            t.scrub_travel = 0.0;
+        // a leg counts once the fingers are far enough from where the last one counted, going
+        // the first way they go, or back more than a right angle from the last leg's way
+        let (dx, dy) = (c.0 - t.scrub_from.0, c.1 - t.scrub_from.1);
+        if dx.hypot(dy) <= SCRUB_LEG * t.scale {
+            return;
         }
-        t.scrub_travel += dx.abs();
-        if t.scrub_turns >= SCRUB_TURNS {
-            t.scrub_turns = -1;
+        let angle = dy.atan2(dx);
+        let turn =
+            (angle - t.scrub_angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        if t.scrub_legs == 0 || turn.abs() > std::f32::consts::FRAC_PI_2 {
+            t.scrub_legs += 1;
+            t.scrub_from = c;
+            t.scrub_angle = angle;
+        }
+        if t.scrub_legs >= SCRUB_LEGS {
+            t.scrub_legs = -1;
+            t.swiped = true;
             out.push(TouchCommand::ClearLayer);
+        }
+    }
+
+    /// Three fingers' first lift (`gone` lifting at `at`, the other two still down): swiped down
+    /// far enough and no more across than half that, and not scrubbed, they do what Three-finger
+    /// swipe is set to. Only then: fingers swiped down and back up, or scrubbed up and down, do
+    /// nothing more.
+    fn swiped_down(t: &mut Touches, at: (f32, f32), cancelled: bool, out: &mut Vec<TouchCommand>) {
+        if t.swiped || t.down.len() != 2 {
+            return;
+        }
+        t.swiped = true;
+        let (x, y) = t.down.iter().fold(at, |(x, y), d| (x + d.at.0, y + d.at.1));
+        let c = (x / 3.0, y / 3.0);
+        let (dx, dy) = (c.0 - t.swipe_start.0, c.1 - t.swipe_start.1);
+        if cancelled || dy < SWIPE_DOWN * t.scale || dx.abs() > dy / 2.0 {
+            return;
+        }
+        if let Some(a) = t.settings.three_swipe {
+            t.pick_pen &= a != GestureAction::Eyedropper;
+            Self::act(a, c, out);
         }
     }
 
@@ -4597,6 +4655,59 @@ mod tests {
         assert!(!out.contains(&TouchCommand::PanelTapped), "{out:?}");
     }
 
+    /// Painting with a finger on, each pinch begins with one finger down a moment before the other
+    /// (here 20 to 120 ms, moving as it lands): the brush's outline (Brush cursor shown while
+    /// painting) flashed under that first finger each time the tester zoomed. The outline shows
+    /// only once a finger has painted alone for 150 ms, as a lone finger's stroke still shows it;
+    /// the stroke itself still says where it paints at once (the desktop paints by it).
+    #[test]
+    fn a_pinch_s_first_finger_never_flashes_the_brush_outline() {
+        for second_ms in [20.0, 60.0, 120.0] {
+            let s = session();
+            let mut shown = false;
+            let mut seen = |s: &CanvasSession, out: Vec<TouchCommand>| {
+                shown |= out.iter().any(|c| matches!(c, TouchCommand::Cursor { .. })) && s.painting_outline_shows();
+            };
+            let out = s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 0.0));
+            assert!(out.iter().any(|c| matches!(c, TouchCommand::Cursor { .. })), "it paints at once: {out:?}");
+            seen(&s, out);
+            let mut ms = 8.0;
+            while ms < second_ms {
+                let out = s.touch_move(1, at(100.0 - ms as f32 * 0.2, 100.0, ms));
+                seen(&s, out);
+                ms += 8.0;
+            }
+            let out = s.touch_down(2, PointerKind::Finger, at(200.0, 100.0, second_ms));
+            seen(&s, out);
+            for k in 1..=20 {
+                let t = second_ms + 8.0 * f64::from(k);
+                let out = s.touch_move(1, at(90.0 - 3.0 * k as f32, 100.0, t));
+                seen(&s, out);
+                let out = s.touch_move(2, at(200.0 + 3.0 * k as f32, 100.0, t));
+                seen(&s, out);
+            }
+            s.touch_up(1, at(30.0, 100.0, 400.0));
+            s.touch_up(2, at(260.0, 100.0, 400.0));
+            assert!(!shown, "second finger at {second_ms} ms");
+        }
+        // a lone finger's stroke shows it once it has painted alone that long
+        let s = session();
+        s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 0.0));
+        assert!(!s.painting_outline_shows());
+        let first = (1..=30).map(|k| 8.0 * f64::from(k)).find(|&t| {
+            s.touch_move(1, at(100.0 + t as f32 * 0.5, 100.0, t));
+            s.painting_outline_shows()
+        });
+        assert_eq!(first, Some(152.0));
+        // a pen's and a mouse's show at once
+        for kind in [PointerKind::Stylus, PointerKind::Mouse] {
+            let s = session();
+            let out = s.touch_down(1, kind, at(100.0, 100.0, 0.0));
+            assert!(out.contains(&TouchCommand::Cursor { x: 100.0, y: 100.0 }), "{kind:?}: {out:?}");
+            assert!(s.painting_outline_shows(), "{kind:?}");
+        }
+    }
+
     #[test]
     fn a_finger_held_still_with_a_panel_open_picks_and_leaves_the_panel() {
         let s = session();
@@ -4713,7 +4824,7 @@ mod tests {
     fn the_pen_button_switches_to_the_eraser_and_back_unless_set_otherwise() {
         let s = session();
         s.set_tool(ToolKind::Smudge);
-        assert!(s.touch_pen_button(false, 10.0, 10.0).is_empty());
+        assert_eq!(s.touch_pen_button(false, 10.0, 10.0), vec![TouchCommand::ToolChanged]);
         assert_eq!(s.info().tool, ToolKind::Erase);
         // letting go leaves it: the next press goes back
         assert!(!s.touch_pen_button_up(false));
@@ -4752,7 +4863,7 @@ mod tests {
             assert!(!s.touch_pen_button_up(true));
         }
         assert_eq!(s.info().tool, ToolKind::Paint);
-        assert!(s.touch_pen_button(false, 10.0, 10.0).is_empty());
+        assert_eq!(s.touch_pen_button(false, 10.0, 10.0), vec![TouchCommand::ToolChanged]);
         assert_eq!(s.info().tool, ToolKind::Erase);
         assert_eq!(s.touch_pen_button(true, 10.0, 10.0), vec![TouchCommand::Undo]);
         assert_eq!(s.info().tool, ToolKind::Erase);
@@ -5502,7 +5613,8 @@ mod tests {
                 copy_paste |= out.contains(&TouchCommand::CopyPaste);
             }
         }
-        assert!(copy_paste);
+        assert!(!copy_paste, "opened before a finger lifted");
+        assert!(s.touch_up(1, at(100.0, 300.0, 2200.0)).contains(&TouchCommand::CopyPaste));
     }
 
     /// As a hand does them on a tablet at twice the pixels a point: the fingers landing and moving
@@ -5526,7 +5638,7 @@ mod tests {
             }
         }
         for (id, x) in fingers {
-            s.touch_up(id, at(x, 600.0, 300.0));
+            copy_paste |= s.touch_up(id, at(x, 600.0, 300.0)).contains(&TouchCommand::CopyPaste);
         }
         assert!(copy_paste && !cleared, "swipe: copy and paste {copy_paste}, cleared {cleared}");
 
@@ -5549,6 +5661,193 @@ mod tests {
             }
         }
         assert!(cleared && !copy_paste, "scrub: cleared {cleared}, copy and paste {copy_paste}");
+    }
+
+    /// Three fingers swiped down fast, as the tester's video shows: they land a few milliseconds
+    /// apart and lift one at a time at the bottom, still going. The canvas neither turns nor zooms
+    /// at any point, the two fingers left moving after the first lifts included; Copy & Paste opens
+    /// as the first lifts.
+    #[test]
+    fn three_fingers_swiped_never_move_the_canvas() {
+        let s = shown(1.0);
+        s.set_display_scale(2.0);
+        let before = (zoom(&s), s.view_turn());
+        let fingers = [(1, 300.0f32), (2, 420.0), (3, 540.0)];
+        let mut moved = false;
+        let mut copy_paste_while_down = false;
+        let mut copy_paste_lifting = false;
+        for (k, (id, x)) in fingers.into_iter().enumerate() {
+            moved |=
+                s.touch_down(id, PointerKind::Finger, at(x, 200.0, 6.0 * k as f64)).contains(&TouchCommand::ViewMoved);
+        }
+        // down 15 pixels a step, the hand turning a little as it goes (the outer fingers apart)
+        let place = |x: f32, step: f32| {
+            let spread = (x - 420.0) * (1.0 + 0.01 * step);
+            let turn = 0.004 * step * (x - 420.0);
+            (420.0 + spread, 200.0 + 15.0 * step + turn)
+        };
+        for step in 1..=12 {
+            for (id, x) in fingers {
+                let (px, py) = place(x, step as f32);
+                let out = s.touch_move(id, at(px, py, 20.0 + 8.0 * f64::from(step)));
+                moved |= out.contains(&TouchCommand::ViewMoved);
+                copy_paste_while_down |= out.contains(&TouchCommand::CopyPaste);
+            }
+        }
+        // the first lifts; the two left go on down, spreading and turning, then lift
+        let (px, py) = place(300.0, 12.0);
+        let out = s.touch_up(1, at(px, py, 130.0));
+        moved |= out.contains(&TouchCommand::ViewMoved);
+        copy_paste_lifting |= out.contains(&TouchCommand::CopyPaste);
+        for step in 13..=20 {
+            for (id, x) in [(2, 420.0f32), (3, 540.0)] {
+                let (px, py) = place(x + 3.0 * (step - 12) as f32, step as f32);
+                moved |= s.touch_move(id, at(px, py, 20.0 + 8.0 * f64::from(step))).contains(&TouchCommand::ViewMoved);
+            }
+        }
+        for id in [2, 3] {
+            s.touch_up(id, at(500.0, 700.0, 300.0));
+        }
+        assert!(!copy_paste_while_down && copy_paste_lifting);
+        assert!(!moved, "the view moved");
+        assert_eq!(before, (zoom(&s), s.view_turn()));
+        // two fingers alone still move it
+        s.touch_down(1, PointerKind::Finger, at(300.0, 300.0, 1000.0));
+        s.touch_down(2, PointerKind::Finger, at(500.0, 300.0, 1002.0));
+        let mut two_moved = false;
+        for step in 1..=10 {
+            two_moved |= s
+                .touch_move(1, at(300.0 - 10.0 * step as f32, 300.0, 1010.0 + f64::from(step)))
+                .contains(&TouchCommand::ViewMoved);
+            two_moved |= s
+                .touch_move(2, at(500.0 + 10.0 * step as f32, 300.0, 1010.0 + f64::from(step)))
+                .contains(&TouchCommand::ViewMoved);
+        }
+        assert!(two_moved);
+    }
+
+    /// Three fingers scrubbed as a hand does on the iPad: three legs about 60 points long, the
+    /// way the hand rubs (diagonally, or up and down), clear the layer; the third leg does it, not
+    /// a fourth. Before, only side-to-side turns counted, four legs at that.
+    #[test]
+    fn three_legs_scrubbed_any_way_across_clear_the_layer() {
+        let fingers = [(1, 400.0f32, 300.0f32), (2, 520.0, 340.0), (3, 640.0, 380.0)];
+        // (way across, legs): each leg 120 pixels (60 points at twice the pixels a point)
+        let ways = [((0.707f32, -0.707f32), 3), ((0.0, 1.0), 3), ((1.0, 0.0), 3)];
+        for ((wx, wy), legs) in ways {
+            let s = session();
+            s.set_display_scale(2.0);
+            for (k, (id, x, y)) in fingers.into_iter().enumerate() {
+                s.touch_down(id, PointerKind::Finger, at(x, y, 4.0 * k as f64));
+            }
+            // the leg the layer cleared on, counted from 1
+            let mut cleared_on = None;
+            let mut ms = 20.0;
+            for leg in 0..legs {
+                for step in 1..=8 {
+                    let along = 120.0 * step as f32 / 8.0;
+                    let off = if leg % 2 == 0 { along } else { 120.0 - along };
+                    ms += 12.0;
+                    for (id, x, y) in fingers {
+                        let out = s.touch_move(id, at(x + wx * off, y + wy * off, ms));
+                        if out.contains(&TouchCommand::ClearLayer) {
+                            assert!(cleared_on.is_none(), "cleared twice");
+                            cleared_on = Some(leg + 1);
+                        }
+                    }
+                }
+            }
+            assert_eq!(cleared_on, Some(3), "way ({wx}, {wy})");
+        }
+        // two legs, or legs shorter than 40 points, don't
+        for (legs, length) in [(2, 120.0f32), (6, 70.0)] {
+            let s = session();
+            s.set_display_scale(2.0);
+            for (id, x, y) in fingers {
+                s.touch_down(id, PointerKind::Finger, at(x, y, 0.0));
+            }
+            let mut cleared = false;
+            let mut ms = 20.0;
+            for leg in 0..legs {
+                for step in 1..=8 {
+                    let along = length * step as f32 / 8.0;
+                    let off = if leg % 2 == 0 { along } else { length - along };
+                    ms += 12.0;
+                    for (id, x, y) in fingers {
+                        cleared |= s.touch_move(id, at(x + off, y, ms)).contains(&TouchCommand::ClearLayer);
+                    }
+                }
+            }
+            assert!(!cleared, "{legs} legs of {length} pixels");
+        }
+    }
+
+    /// Three fingers at twice the pixels a point, as measured on the iPad: swiped down 80 points
+    /// and held still 1.5 s, they open Copy & Paste as the first finger lifts (two lifting at once,
+    /// the third held on, too), not before and not again; 60 points down, or 100 down and back up,
+    /// do nothing. Scrubbed up and down in three legs of 100 points, they clear the layer on the
+    /// third leg, still down, and open nothing as they lift. Legs of 46 points clear, 38 don't.
+    #[test]
+    fn three_fingers_swiped_down_act_as_they_lift_and_scrubbed_clear_as_they_go() {
+        let fingers = [(1, 560.0f32), (2, 640.0), (3, 720.0)];
+        // three fingers down at y 900, through the offsets given (pixels down), then held and
+        // lifted: the first two together, the third later; what came while down and at each lift
+        let run = |offsets: &[f32], sideways: bool| {
+            let s = session();
+            s.set_display_scale(2.0);
+            for (k, (id, x)) in fingers.into_iter().enumerate() {
+                s.touch_down(id, PointerKind::Finger, at(x, 900.0, k as f64));
+            }
+            let (mut down, mut ms, mut last) = (Vec::new(), 10.0, 0.0f32);
+            for &off in offsets {
+                for (id, x) in fingers {
+                    let (px, py) = if sideways { (x + off, 900.0) } else { (x, 900.0 + off) };
+                    down.extend(s.touch_move(id, at(px, py, ms)));
+                }
+                ms += 16.0;
+                last = off;
+            }
+            let place = |x: f32| if sideways { (x + last, 900.0) } else { (x, 900.0 + last) };
+            let mut lifts = Vec::new();
+            for (id, x) in fingers {
+                let (px, py) = place(x);
+                let when = if id == 3 { ms + 4000.0 } else { ms + 1500.0 };
+                lifts.push(s.touch_up(id, at(px, py, when)));
+            }
+            (down, lifts)
+        };
+        let legs = |n: usize, length: f32| {
+            let mut offs = Vec::new();
+            for leg in 0..n {
+                for step in 1..=25 {
+                    let along = length * step as f32 / 25.0;
+                    offs.push(if leg % 2 == 0 { along } else { length - along });
+                }
+            }
+            offs
+        };
+        let copy = |out: &Vec<TouchCommand>| out.contains(&TouchCommand::CopyPaste);
+        let clear = |out: &Vec<TouchCommand>| out.contains(&TouchCommand::ClearLayer);
+
+        let (down, lifts) = run(&legs(1, 160.0), false);
+        assert!(!copy(&down) && !clear(&down));
+        assert!(copy(&lifts[0]), "80 points down opened nothing as the first lifted");
+        assert!(!copy(&lifts[1]) && !copy(&lifts[2]), "opened again");
+
+        let (down, lifts) = run(&legs(1, 120.0), false);
+        assert!(!copy(&down) && lifts.iter().all(|l| !copy(l)), "60 points down opened it");
+
+        let (down, lifts) = run(&legs(2, 200.0), false);
+        assert!(!copy(&down) && !clear(&down) && lifts.iter().all(|l| !copy(l)), "down and back up");
+
+        let (down, lifts) = run(&legs(3, 200.0), false);
+        assert!(clear(&down), "three legs of 100 points up and down left the layer");
+        assert!(lifts.iter().all(|l| !copy(l) && !clear(l)), "a scrub opened Copy & Paste");
+
+        let (down, _) = run(&legs(3, 92.0), true);
+        assert!(clear(&down), "legs of 46 points");
+        let (down, _) = run(&legs(3, 76.0), true);
+        assert!(!clear(&down), "legs of 38 points");
     }
 
     #[test]

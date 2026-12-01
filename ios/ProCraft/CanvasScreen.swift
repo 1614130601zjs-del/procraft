@@ -1023,8 +1023,11 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
             case .viewSettles:
                 model.followView()
             case let .cursor(x, y):
-                let pixels = model.pixels
-                canvas.showCursor(at: CGPoint(x: CGFloat(x) / pixels, y: CGFloat(y) / pixels), hovering: false)
+                // (a finger's outline waits a moment: it may yet be a pinch's first)
+                if model.session.paintingOutlineShows() {
+                    let pixels = model.pixels
+                    canvas.showCursor(at: CGPoint(x: CGFloat(x) / pixels, y: CGFloat(y) / pixels), hovering: false)
+                }
             case .cursorGone:
                 canvas.showCursor(at: nil, hovering: false)
             // a pen touching at no pressure before it presses: shown as it hovering there
@@ -1094,6 +1097,8 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
                 }
             case .brushChanged:
                 model.brushTouched()
+            case .toolChanged:
+                model.toolTouched()
             case .showColours:
                 model.toggle(.color)
             case .showBrushes:

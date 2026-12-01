@@ -276,7 +276,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.ViewMoved -> vm.refreshView()
             TouchCommand.ViewSettles -> vm.followView()
             is TouchCommand.Cursor -> {
-                vm.showCursor(Offset(c.x, c.y))
+                // (a finger's outline waits a moment: it may yet be a pinch's first)
+                if (session?.paintingOutlineShows() != false) vm.showCursor(Offset(c.x, c.y))
                 // cloning, the source follows the brush
                 if (vm.adjustment == Adjustment.CLONE) vm.followClonePuck()
             }
@@ -289,6 +290,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             is TouchCommand.PenHovers -> hovered(Offset(c.x, c.y), height = 0f)
             TouchCommand.TextLayer -> vm.askRasterize = true
             TouchCommand.BrushChanged -> vm.brushTouched()
+            // a pen gesture chose another tool: the top bar lights it
+            TouchCommand.ToolChanged -> vm.penButtonDone()
             // Recolor's reticle dragged or tapped elsewhere (its fills on the view model's fill thread)
             is TouchCommand.RecolorMoved -> vm.recolorMoveTo(Offset(c.x, c.y))
             is TouchCommand.RecolorTapped -> vm.recolorTap(Offset(c.x, c.y))

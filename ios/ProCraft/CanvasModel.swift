@@ -1728,6 +1728,17 @@ final class CanvasModel {
         readSliders()
     }
 
+    /// A Pencil gesture chose another tool (the eraser and back): the top bar lights it, and the
+    /// sliders and brush are its own.
+    func toolTouched() {
+        let now = session.info().tool
+        guard now != tool else { return }
+        feedback()
+        tool = now
+        readSliders()
+        currentBrush = session.currentBrush()
+    }
+
     func readSliders() {
         let info = session.info()
         size = info.size

@@ -979,7 +979,7 @@ impl Interface {
             self.run_plugin_action(&ctx, session, key);
         }
         self.hover_cursor(&ctx, session, &info, input);
-        self.selection_pointer(&ctx, input);
+        self.selection_pointer(&ctx, session, input);
         if let Some(kind) = self.overlays.show(ui, &mut self.look, colour, true) {
             self.overlays.shape = session.quickshape_choose(kind).or(self.overlays.shape.take());
         }
@@ -1436,34 +1436,29 @@ impl Interface {
         }
     }
 
-    /// While selecting, the pointer over the canvas shows how: a fine cross where it points and
-    /// the selection's kind beside it (wand, lasso, rectangle, ellipse), in place of the system's
-    /// pointer. The desktop's own, as a mouse is used (the tablet shows none).
-    fn selection_pointer(&mut self, ctx: &egui::Context, input: &Input) {
-        if !self.selection.on || self.popover_open || !input.inside() {
-            return;
-        }
+    /// While selecting, the pointer over the canvas shows the selection tool's mark where it points
+    /// (four short bars round a gap, as the pen's hover shows it), in place of the system's pointer,
+    /// and an open lasso's next side is pulled to it. Nothing beside it: the bottom bar shows the
+    /// selection's kind.
+    fn selection_pointer(&mut self, ctx: &egui::Context, session: &CanvasSession, input: &Input) {
         let ppp = ctx.pixels_per_point();
-        let Some(at) = input.cursor().map(|(x, y)| egui::pos2(x, y) / ppp) else { return };
-        if !self.canvas_rect.contains(at) || ctx.layer_id_at(at).is_some_and(|l| l.order != egui::Order::Background) {
-            return;
-        }
+        let at = input.cursor().map(|(x, y)| egui::pos2(x, y) / ppp).filter(|&at| {
+            self.selection.on
+                && !self.popover_open
+                && input.inside()
+                && !input.pressing()
+                && self.canvas_rect.contains(at)
+                && ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background)
+        });
+        // (the desktop reads the lasso's path each frame)
+        session.set_select_hover(at.map_or(0.0, |a| a.x * ppp), at.map_or(0.0, |a| a.y * ppp), at.is_some());
+        let Some(at) = at else { return };
         ctx.set_cursor_icon(egui::CursorIcon::None);
-        let icon = self.selection.kind_icon();
-        let look = &mut self.look;
         egui::Area::new(egui::Id::unique("selection pointer"))
             .order(egui::Order::Tooltip)
             .interactable(false)
             .fixed_pos(at)
-            .show(ctx, |ui| {
-                fine_cross(ui.painter(), at);
-                // the kind below right of it, dark in a light halo (seen on any colour)
-                let beside = at + egui::vec2(20.0, 20.0);
-                for nudge in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
-                    look.icon(ui, icon, beside + egui::vec2(nudge.0, nudge.1), 26.0, Color32::WHITE);
-                }
-                look.icon(ui, icon, beside, 26.0, Color32::from_gray(0x20));
-            });
+            .show(ctx, |ui| select_mark(ui.painter(), at));
         ctx.request_repaint();
     }
 
@@ -1577,8 +1572,11 @@ impl Interface {
                     self.overlays.shape_editing = false;
                 }
                 // (from afar it shows however it is set to, the hand not being on the stroke)
+                // (a finger's waits a moment: it may yet be a pinch's first)
                 TouchCommand::Cursor { x, y }
-                    if self.prefs.cursor_shown(false) || (self.prefs.brush_cursor && input.pressing_from_afar()) =>
+                    if session.painting_outline_shows()
+                        && (self.prefs.cursor_shown(false)
+                            || (self.prefs.brush_cursor && input.pressing_from_afar())) =>
                 {
                     self.overlays.cursor(ctx, session, Some((x, y)));
                 }
@@ -1663,6 +1661,8 @@ impl Interface {
                 // (the pen's hover, which sets the brush with a finger, isn't the desktop's)
                 // (the view moving on its own is drawn as it goes)
                 TouchCommand::ViewMoved | TouchCommand::ViewSettles | TouchCommand::BrushChanged => {}
+                // (the top bar reads the tool each frame)
+                TouchCommand::ToolChanged => self.library.tool_changed(),
                 // the guide editor: a touch on the canvas closes its options; the guide is read each frame
                 TouchCommand::GuideTouched => self.guide_editor.touched(),
                 TouchCommand::GuideChanged => {}
@@ -4060,6 +4060,18 @@ fn hover_ring(ctx: &egui::Context, at: egui::Pos2, radius: f32) {
 
 /// The desktop's pointer over the canvas where no outline shows: a fine cross at `at` (points),
 /// dark on a light edge, seen on any colour.
+/// The selection tool's mark at `at`: four short bars round a gap, as the core lays them out, a
+/// thin dark line over a light edge so it shows on any colour.
+fn select_mark(painter: &egui::Painter, at: egui::Pos2) {
+    let bars = procraft_core::select_mark_segments();
+    for (width, colour) in [(2.5, Color32::from_white_alpha(140)), (1.0, Color32::from_black_alpha(140))] {
+        for bar in bars.as_chunks::<4>().0 {
+            let [x0, y0, x1, y1] = *bar;
+            painter.line_segment([at + vec2(x0, y0), at + vec2(x1, y1)], Stroke::new(width, colour));
+        }
+    }
+}
+
 fn fine_cross(painter: &egui::Painter, at: egui::Pos2) {
     for (width, colour) in [(3.0, Color32::WHITE), (1.0, Color32::BLACK)] {
         let stroke = Stroke::new(width, colour);
@@ -4703,6 +4715,25 @@ mod tests {
         w.hover(to + vec2(5.0, 0.0));
         w.frame();
         assert!(w.ui.overlays.outline_shown(), "hovering again, it shows again");
+    }
+
+    /// The tester's video: a big brush's outline (and its hover fill) hovering by the top bar and
+    /// the side bar ran over them. It is drawn on the canvas, under the bars and panels, as the
+    /// canvas is: its layer is the bottom one, the bars' above it.
+    #[test]
+    fn the_brush_outline_is_drawn_under_the_bars() {
+        let prefs = crate::prefs::Prefs { cursor_style: crate::prefs::CursorStyle::Contrast, ..Default::default() };
+        let Some(mut w) = Window::open_with(vec2(1200.0, 800.0), prefs) else { return };
+        w.session.set_brush_size(1.0);
+        // just under the top bar, a big brush's outline reaching over it
+        let at = pos2(400.0, pc::BAR_HEIGHT + 20.0);
+        w.hover(at);
+        w.frame();
+        assert!(w.ui.overlays.outline_shown(), "hovering, the outline shows");
+        let cursor = w.area_shown(egui::Order::Background, egui::Id::unique("brush cursor"));
+        assert!(cursor.is_some(), "the outline's layer is under the bars'");
+        // the bars' layers are the middle ones, over it (the side bar's, as the others find it)
+        assert!(w.area_shown(egui::Order::Middle, egui::Id::unique("side bar")).is_some(), "the side bar is over it");
     }
 
     #[test]
