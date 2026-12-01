@@ -1070,6 +1070,129 @@ fn dual_strokes_over_more_layers_than_fit_keep_the_caches() {
     }
 }
 
+/// #484: an artwork of more layers than fit on the GPU, most of them hidden in groups, and another
+/// layer chosen again and again (as the Layers panel does). Choosing another in the same item keeps
+/// the caches as they are; choosing one lower or higher brings back only the layers that show (the
+/// hidden ones stay parked); choosing one higher up the stack makes the picture below from the items
+/// between, onto what it was (bit for bit what a remake from nothing makes); and a choice undone
+/// brings back no hidden layer either. Before, each choice let the caches go, and the remake brought back every
+/// layer of every group, hidden ones too: 2 to 11 s a choice on a 3 GB phone's PowerVR with 60
+/// layers.
+#[test]
+fn choosing_layers_keeps_the_caches_and_brings_back_only_what_shows() {
+    let Some((gpu, _, _)) = setup() else { return };
+    // the artwork: a filled base, three groups of four (all but the first of each hidden), and two
+    // plain layers on top; the twin gets no budget and composites every layer every time
+    let make = |doc: &mut Document, canvas: &mut Canvas| -> Vec<LayerId> {
+        let base = doc.current();
+        fill(canvas, doc, base, [170, 170, 170]);
+        let mut shown = Vec::new();
+        for g in 0..3u8 {
+            let mut ids = Vec::new();
+            for k in 0..4u8 {
+                let id = doc.add_layer();
+                let at = Vec2::new(2.0 + f32::from(k) * 3.0, 2.0 + f32::from(g) * 4.0);
+                paint(canvas, doc, id, [40 + g * 60, 200 - k * 40, 90], at, 2.5, StrokeTool::Paint);
+                if k > 0 {
+                    doc.set_visible(id, false);
+                }
+                ids.push(id);
+            }
+            shown.push(ids[0]);
+            doc.set_current(ids[0]);
+            for &id in &ids[1..] {
+                doc.toggle_pick(id);
+            }
+            let group = doc.group_chosen().unwrap();
+            doc.set_current(group);
+        }
+        for i in 0..2u8 {
+            let id = doc.add_layer();
+            let at = Vec2::new(4.0 + f32::from(i) * 6.0, 14.0);
+            paint(canvas, doc, id, [230, 120 + i * 50, 30], at, 2.0, StrokeTool::Paint);
+        }
+        shown
+    };
+    let docs = [Document::new(W, W), Document::new(W, W)];
+    let canvases = [Canvas::new(&gpu, &docs[0]).unwrap(), Canvas::new(&gpu, &docs[1]).unwrap()];
+    let mut t = Twins { docs, canvases };
+    t.canvases[0].set_resident_budget(5 * u64::from(W * W * 4));
+    let shown = {
+        let (doc, canvas) = (&mut t.docs[0], &mut t.canvases[0]);
+        make(doc, canvas)
+    };
+    {
+        let (doc, canvas) = (&mut t.docs[1], &mut t.canvases[1]);
+        make(doc, canvas);
+    }
+    let hidden: Vec<LayerId> = t.docs[0].pixel_layer_ids().filter(|&id| !t.docs[0].shows(id)).collect();
+    assert_eq!(hidden.len(), 9, "the hidden layers");
+    // (those of the two lower groups, parked once the top group's layer is chosen)
+    let top_group = t.docs[0].group_of(shown[2]);
+    let low_hidden: Vec<LayerId> = hidden.iter().copied().filter(|&id| t.docs[0].group_of(id) != top_group).collect();
+    let resident_hidden = |canvas: &Canvas| low_hidden.iter().filter(|id| canvas.layer_on_gpu(**id)).count();
+    let choose = |t: &mut Twins, id: LayerId| {
+        t.each(|doc, canvas| {
+            let before = doc.clone();
+            doc.clear_picks();
+            doc.set_current(id);
+            canvas.record_chosen(before);
+        });
+    };
+    // the top group's shown layer: what is below is cached, its hidden layers parked
+    choose(&mut t, shown[2]);
+    t.same(&gpu, 2, "the top group's layer chosen");
+    assert!(t.canvases[0].composites_cached(), "made around caches");
+    assert_eq!(resident_hidden(&t.canvases[0]), 0, "the lower groups' hidden layers parked");
+    // another layer of the same group: nothing is remade
+    let remade = t.canvases[0].last_remake();
+    let sibling = t.docs[0]
+        .pixel_layer_ids()
+        .find(|&id| t.docs[0].group_of(id) == t.docs[0].group_of(shown[2]) && id != shown[2]);
+    choose(&mut t, sibling.unwrap());
+    t.same(&gpu, 2, "another of the same group chosen");
+    assert_eq!(t.canvases[0].last_remake(), remade, "the caches were remade for another layer of the same group");
+    // down the stack, group by group: no hidden layer comes back
+    for (i, &id) in shown.iter().enumerate().rev().skip(1) {
+        choose(&mut t, id);
+        t.same(&gpu, 2, &format!("group {i}'s layer chosen, down the stack"));
+        assert!(t.canvases[0].composites_cached(), "group {i}: made around caches");
+        assert_eq!(resident_hidden(&t.canvases[0]), 0, "group {i}: hidden layers brought back");
+    }
+    // and up again: the picture below grows as a remake from nothing would make it, bit for bit
+    for (i, &id) in shown.iter().enumerate().skip(1) {
+        choose(&mut t, id);
+        t.same(&gpu, 2, &format!("group {i}'s layer chosen, up the stack"));
+        assert!(t.canvases[0].composites_cached(), "group {i}, up: made around caches");
+        assert_eq!(resident_hidden(&t.canvases[0]), 0, "group {i}, up: hidden layers brought back");
+        let grown = t.canvases[0].read_composite(&gpu).unwrap();
+        let mut doc = t.docs[0].clone();
+        let mut fresh = Canvas::new(&gpu, &doc).unwrap();
+        let ids: Vec<LayerId> = doc.pixel_layer_ids().collect();
+        for l in ids {
+            let px = t.canvases[1].read_layer(&gpu, l).unwrap();
+            fresh.upload_layer(&gpu, l, &px).unwrap();
+        }
+        fresh.set_resident_budget(5 * u64::from(W * W * 4));
+        fresh.invalidate();
+        for _ in 0..1000 {
+            fresh.render(&gpu, &mut doc, None);
+            if !fresh.wants_render() {
+                break;
+            }
+        }
+        assert!(
+            fresh.read_composite(&gpu).unwrap() == grown,
+            "group {i}: the picture below grown differs from one made anew"
+        );
+    }
+    // a choice undone: no hidden layer comes back
+    t.each(|_, canvas| canvas.undo());
+    t.same(&gpu, 2, "a choice undone");
+    assert!(t.canvases[0].composites_cached(), "undone: made around caches");
+    assert_eq!(resident_hidden(&t.canvases[0]), 0, "undone: hidden layers brought back");
+}
+
 #[test]
 fn parked_layers_come_back_as_they_were() {
     let Some((gpu, _, _)) = setup() else { return };

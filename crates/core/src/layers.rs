@@ -1575,7 +1575,12 @@ impl CanvasSession {
         note_change(name, moved, &before, &st.doc);
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(name);
-            canvas.record_document(before);
+            // (another layer chosen, nothing else: the composite's caches kept, #484)
+            if only_chosen(&before, &st.doc) {
+                canvas.record_chosen(before);
+            } else {
+                canvas.record_document(before);
+            }
         }
         st.revision += 1;
         self.shared.frame(st);
@@ -1621,6 +1626,18 @@ impl CanvasSession {
         self.shared.frame(st);
         true
     }
+}
+
+/// Whether `after` differs from `before` only in which layers are chosen (the current one, those
+/// picked).
+fn only_chosen(before: &Document, after: &Document) -> bool {
+    let mut chosen = before.clone();
+    chosen.clear_picks();
+    chosen.set_current(after.current());
+    for id in after.picked() {
+        chosen.toggle_pick(id);
+    }
+    chosen == *after
 }
 
 /// The change `name` from `before` to `after` noted in the actions trail: a layer moved (`moved`:
@@ -1864,8 +1881,31 @@ impl crate::State {
 #[cfg(test)]
 mod tests {
     use super::RowDrop::{Above, Below, Bottom, Onto, Stays};
-    use super::{DropRow, LayerType, ShownRow, place_drop};
+    use super::{DropRow, LayerType, ShownRow, only_chosen, place_drop};
     use crate::CanvasSession;
+    use procraft_engine::document::Document;
+
+    /// Another layer chosen, or one picked, is a change of what is chosen alone (the composite's
+    /// caches are kept: #484); one hidden, renamed or added is not, nor one chosen with it.
+    #[test]
+    fn only_another_layer_chosen_keeps_to_what_is_chosen() {
+        let mut before = Document::new(64, 64);
+        let a = before.add_layer();
+        let b = before.add_layer();
+        assert!(before.set_current(a));
+        let mut after = before.clone();
+        assert!(after.set_current(b));
+        assert!(only_chosen(&before, &after), "another layer chosen");
+        assert!(after.toggle_pick(a));
+        assert!(only_chosen(&before, &after), "and one picked");
+        assert!(only_chosen(&before, &before.clone()), "nothing changed");
+        let mut hidden = after.clone();
+        assert!(hidden.set_visible(a, false));
+        assert!(!only_chosen(&before, &hidden), "one hidden as well");
+        let mut added = before.clone();
+        added.add_layer();
+        assert!(!only_chosen(&before, &added), "one added (and chosen)");
+    }
 
     #[test]
     fn a_row_dropped_by_another_goes_above_or_below_it_with_its_mask() {
