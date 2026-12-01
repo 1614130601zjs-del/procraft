@@ -22,6 +22,8 @@ mod app_log;
 mod artwork_size_tests;
 mod bars;
 mod big_pictures;
+#[cfg(test)]
+mod blank_grain_tests;
 mod blend_wheel;
 #[cfg(test)]
 mod brush_cost_tests;

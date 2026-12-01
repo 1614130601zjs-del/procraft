@@ -14,7 +14,7 @@ use procraft_engine::textures::{self, TEXTURE_SIZE, grain, shape};
 
 use crate::brush_library::LibrarySet;
 pub use crate::plugin_brushes::BrushFileBytes;
-use crate::stand_ins::{drawn_grain, drawn_shape};
+use crate::stand_ins::{blank_grain, drawn_grain, drawn_shape};
 use crate::{CanvasSession, MobileError};
 
 /// The set brushes from single brush files go into.
@@ -2681,34 +2681,42 @@ const EVEN_PREVIEW: f32 = 0.95;
 /// says nothing of its grain.
 const OPAQUE_PREVIEW: f32 = 0.99;
 
-/// The grain for a file's: its image, or our nearest, or none. A stock grain whose name says nothing
-/// we know stands in as a dark speckle if the brush's own preview (`preview`, a PNG) draws faintly,
-/// as none if its middle draws evenly, else as a light mottle, as most stock grains are.
+/// The grain for a file's: its image, or our nearest. A file with no grain to show (none named or
+/// carried, or a picture that can't be read) has the blank grain, white all over, as it does when
+/// it names it: its grain blend mode still combines it with the shape (a white grain dodged paints
+/// in full), so it is never left out. A stock grain whose name says nothing we know stands in as a
+/// dark speckle if the brush's own preview (`preview`, a PNG) draws faintly, as the blank grain if
+/// its middle draws evenly, else as a light mottle, as most stock grains are.
 pub(crate) fn grain_for(t: &Texture, preview: Option<&[u8]>) -> (Option<u32>, Option<Source>) {
     match t {
-        Texture::None => (None, None),
+        Texture::None => blank_grain(false),
         Texture::Image { bytes, inverted } => match gray_texture(bytes, *inverted) {
             Some(s) => (None, Some(s)),
-            None => (Some(grain::PAPER), None),
+            None => {
+                log::warn!("a brush file's grain can't be read: drawing with a blank one");
+                blank_grain(*inverted)
+            }
         },
         Texture::Stock { name, inverted } => drawn_grain(&grain_stand_in(name, *inverted, preview)),
         Texture::Drawn(s) => drawn_grain(s),
     }
 }
 
-/// Our stand-in for the stock grain a brush file names `name`, chosen by what its name says (none
-/// for a blank one); one whose name says nothing we know by the brush's own preview (`preview`, a
-/// PNG): a dark speckle if it draws faintly, none if its middle draws evenly, else a light mottle.
+/// Our stand-in for the stock grain a brush file names `name`, chosen by what its name says (the
+/// blank grain for a blank one); one whose name says nothing we know by the brush's own preview
+/// (`preview`, a PNG): a dark speckle if it draws faintly, the blank grain if its middle draws
+/// evenly, else a light mottle.
 pub(crate) fn grain_stand_in(name: &str, inverted: bool, preview: Option<&[u8]>) -> StandIn {
     let n = name.to_lowercase();
     let unknown = || match preview.and_then(preview_look) {
-        Some(PreviewLook::Faint) => Some(grain::SPECKLED),
-        // about white: as good as none
-        Some(PreviewLook::Even) => None,
-        _ => Some(grain::MOTTLED),
+        Some(PreviewLook::Faint) => Pick::Ours(Some(grain::SPECKLED)),
+        // about white
+        Some(PreviewLook::Even) => Pick::Blank,
+        _ => Pick::Ours(Some(grain::MOTTLED)),
     };
-    let image = if n.contains("blank") { None } else { named_grain(&n).map_or_else(unknown, Some) };
-    StandIn { pick: Pick::Ours(image), key: textures::stock_key(name), inverted }
+    let pick =
+        if n.contains("blank") { Pick::Blank } else { named_grain(&n).map_or_else(unknown, |g| Pick::Ours(Some(g))) };
+    StandIn { pick, key: textures::stock_key(name), inverted }
 }
 
 /// The source a file's metalness or roughness is painted through: its image, or our nearest grain
@@ -3589,6 +3597,37 @@ mod tests {
         assert_eq!(second.setting("pressure_flow"), 0.0);
     }
 
+    /// Whether a grain (as [`grain_for`] gives it) is a plain image all `value`: none of ours, a
+    /// picture of its own of that one value throughout.
+    fn plain_grain(grain: &(Option<u32>, Option<Source>), value: u8) -> bool {
+        grain.0.is_none() && grain.1.as_ref().is_some_and(|s| s.pixels.iter().all(|&v| v == value))
+    }
+
+    #[test]
+    fn a_grain_with_nothing_to_show_is_the_blank_grain_white_all_over() {
+        // the stock blank grain by its name, none at all, a picture that can't be read: white
+        let blank = |inverted| Texture::Stock { name: "Brush-Preset-Blank.png".into(), inverted };
+        let unreadable = |inverted| Texture::Image { bytes: b"not a picture".to_vec(), inverted };
+        for t in [blank(false), Texture::None, unreadable(false)] {
+            assert!(plain_grain(&grain_for(&t, None), 255), "{t:?}");
+        }
+        // inverted (as the grain is read through, whatever it is): black
+        for t in [blank(true), unreadable(true)] {
+            assert!(plain_grain(&grain_for(&t, None), 0), "{t:?}");
+        }
+        // each the same picture, drawn once for every brush that has it
+        let (Some(a), Some(b)) = (grain_for(&Texture::None, None).1, grain_for(&blank(false), None).1) else {
+            panic!("no grain")
+        };
+        assert_eq!(a.id, b.id);
+        assert!(procraft_engine::brush::Pixels::same(&a.pixels, &b.pixels));
+        // a file's own white picture is white too, and its metalness and roughness on the blank
+        // image stay the amount all over
+        let white = Texture::Image { bytes: crate::project::rgba_png(8, 8, &[255; 256]), inverted: false };
+        assert!(plain_grain(&grain_for(&white, None), 255));
+        assert_eq!(material_for(&blank(false)), (None, None));
+    }
+
     #[test]
     fn stock_names_find_our_nearest() {
         // a hard tip: our disc as its picture; a medium one, the round tip by its hardness
@@ -3620,7 +3659,7 @@ mod tests {
         assert_eq!(shape("Old-Square-Dots.jpg"), Some(shape::STOCK_SQUARE_DOTS));
         // a stock blot keeps its drops close, not ours that are pushed out for stamps that turn
         assert_eq!(shape("Old-Ink-Blot.jpg"), Some(shape::STOCK_BLOT));
-        assert_eq!(grain_for(&Texture::Stock { name: "Blank.png".into(), inverted: false }, None), (None, None));
+        assert!(plain_grain(&grain_for(&Texture::Stock { name: "Blank.png".into(), inverted: false }, None), 255));
         assert_eq!(
             grain_for(&Texture::Stock { name: "Old-Canvas.jpg".into(), inverted: false }, None).0,
             Some(grain::ROUGH_CANVAS)
@@ -3645,7 +3684,7 @@ mod tests {
             let px: Vec<u8> = (0..60 * 30).flat_map(|i| [alpha(i); 4]).collect();
             crate::project::rgba_png(60, 30, &px)
         };
-        assert_eq!(grain_for(&mystery, Some(&stroke(&|_| 220))).0, None);
+        assert!(plain_grain(&grain_for(&mystery, Some(&stroke(&|_| 220))), 255));
         assert_eq!(grain_for(&mystery, Some(&stroke(&|i| if i % 3 == 0 { 120 } else { 240 }))).0, Some(grain::MOTTLED));
         assert_eq!(
             grain_for(&Texture::Stock { name: "Munched-Paper.png".into(), inverted: false }, None).0,

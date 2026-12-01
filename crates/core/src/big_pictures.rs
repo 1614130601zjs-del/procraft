@@ -718,11 +718,17 @@ mod tests {
         let noise = [grain::NOISE, grain::SHEET, grain::FINE_NOISE, grain::SPECKLED, grain::MOTTLED, grain::SPRAYED];
         let (mut grains, mut had, mut have, mut by_octaves) = (0, 0, 0, 0);
         let (mut shapes, mut shapes_have, mut soft) = (0, 0, 0);
+        // the blank grain, white all over, shows nothing more big
+        let blank = Some(procraft_engine::textures::stock_key(crate::stand_ins::BLANK_GRAIN));
+        let mut plain = 0;
         for brush in sets.iter().flat_map(|s| &s.brushes) {
             let second = brush.secondary.as_deref().map(|b| b.clone().as_second());
             for b in std::iter::once(brush).chain(second.as_ref()) {
                 let most = b.diameter(1.0);
-                if b.grain.depth > 0.0
+                if b.grain.source.as_ref().is_some_and(|s| s.stand_in_for == blank) {
+                    assert!(grain_of(b).is_none(), "{}", b.name);
+                    plain += 1;
+                } else if b.grain.depth > 0.0
                     && (b.grain.image.is_some() || b.grain.source.is_some())
                     && past_held(grain_tile(b, most))
                 {
@@ -761,6 +767,7 @@ mod tests {
         );
         assert_eq!(have + by_octaves, grains);
         assert!(have > had);
+        assert!(plain >= 94, "{plain} on the blank grain");
     }
 
     #[test]

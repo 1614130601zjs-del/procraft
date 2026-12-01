@@ -8165,3 +8165,52 @@ fn work_past_what_a_buffer_of_uniforms_holds_waits_for_the_next_render() {
     assert!(roomy.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count() > 3000);
     assert_eq!(roomy, held, "laid over more renders, it came out otherwise");
 }
+
+/// A grain one value all over is read as it is, even read sharp: a stand-in's texels, stirred for
+/// fine detail, would give it detail it hasn't. A white one multiplied leaves a soft stamp's
+/// coverage as it is, a grey one at 200 takes the same share of it everywhere; a grain with
+/// detail is still stirred, read sharp.
+#[test]
+fn a_plain_grain_is_read_as_it_is_even_sharp() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let n = TEXTURE_SIZE;
+    // a soft stamp's coverage along its middle row, its grain `grain` (none: no grain) multiplied
+    // in, read sharp; and whether it was read sharp
+    let laid = |grain: Option<Vec<u8>>| {
+        let mut doc = Document::new(64, 64);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let mut brush = Brush::round_pen();
+        brush.grain.source = grain.and_then(Source::new);
+        let mut s = StrokeStyle {
+            grain_mode: procraft_engine::brush::GrainMode::Moving,
+            grain_depth: 1.0,
+            grain_scale: 40.0,
+            grain_blend: 1,
+            grain_sharp: true,
+            hardness: 0.0,
+            ..StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0)
+        };
+        canvas.use_sources(&gpu, &mut s, &brush);
+        let sharp = s.grain_sharp;
+        canvas.begin_stroke(doc.current(), s);
+        canvas.add_stamps(&[Stamp::round(Vec2::new(32.0, 32.0), 24.0, 1.0)]);
+        canvas.end_stroke();
+        canvas.render(&gpu, &mut doc, None);
+        let layer = canvas.read_layer(&gpu, doc.current()).unwrap();
+        ((8..56).map(|x| pixel(&layer, 64, x, 32)[3]).collect::<Vec<u8>>(), sharp)
+    };
+    let (bare, _) = laid(None);
+    assert!(bare.iter().any(|&a| a > 0 && a < 200), "a soft stamp: {bare:?}");
+    let (white, sharp) = laid(Some(vec![255; n * n]));
+    assert!(!sharp);
+    let most = bare.iter().zip(&white).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(most <= 1, "{most} apart on white: {bare:?} {white:?}");
+    let (grey, _) = laid(Some(vec![200; n * n]));
+    for (a, g) in bare.iter().zip(&grey) {
+        let want = f32::from(*a) * 200.0 / 255.0;
+        assert!((f32::from(*g) - want).abs() <= 1.5, "{g} for {want} on grey: {bare:?} {grey:?}");
+    }
+    let (_, sharp) = laid(Some((0..n * n).map(|i| if i % 2 == 0 { 255 } else { 128 }).collect()));
+    assert!(sharp, "a grain with detail is still read sharp");
+}

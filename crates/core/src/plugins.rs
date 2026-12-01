@@ -5703,9 +5703,14 @@ mod tests {
                 ["Solid Fill", "Screentone Fill", "Debris Fill", "Grunge Fill", "Scratch Fill", "Checker Fill"]
             );
             assert!(set.brushes.iter().all(|b| b.setting(&row) == 1.0), "{row}");
-            // the solid one plain, the rest with a grain
-            let grained = |b: &procraft_engine::brush::Brush| b.grain.image.is_some() || b.grain.source.is_some();
-            assert!(!grained(&set.brushes[0]) && set.brushes[1..].iter().all(grained));
+            // the solid one plain (its file has no grain: read as the blank one, white all over),
+            // the rest with one of the app's grains
+            let blank = |b: &procraft_engine::brush::Brush| {
+                b.grain.image.is_none() && b.grain.source.as_ref().is_some_and(|s| s.pixels.iter().all(|&v| v == 255))
+            };
+            let grained =
+                |b: &procraft_engine::brush::Brush| !blank(b) && (b.grain.image.is_some() || b.grain.source.is_some());
+            assert!(blank(&set.brushes[0]) && set.brushes[1..].iter().all(grained));
         }
         // again: nothing given again, nothing to read again; off, the set goes (see
         // `lasso_fill_s_brushes_come_and_go_with_its_switch_as_they_were_left`), and on again it

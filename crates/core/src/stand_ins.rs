@@ -156,6 +156,16 @@ fn emptied_border(mut pixels: Vec<u8>, side: usize) -> Vec<u8> {
     pixels
 }
 
+/// The stock blank grain's name, as brush files give it.
+pub(crate) const BLANK_GRAIN: &str = "Brush-Preset-Blank.png";
+
+/// The grain of a brush file that has none to show (it names none and carries none, or carries a
+/// picture that can't be read): the stock blank grain, white all over (black, inverted), as brush
+/// files take such a brush's grain to be.
+pub(crate) fn blank_grain(inverted: bool) -> (Option<u32>, Option<Source>) {
+    drawn_grain(&StandIn { pick: Pick::Blank, key: textures::stock_key(BLANK_GRAIN), inverted })
+}
+
 /// What [`drawn`] draws: a shape or a grain.
 const SHAPE: u8 = 0;
 const GRAIN: u8 = 1;
@@ -228,9 +238,19 @@ fn sharpest(side: Option<usize>) -> usize {
 /// The grain a stand-in for a stock one draws (see [`grain_for`]), its image drawn the first time
 /// it is wanted: our pattern with the stock grain's own lights and darks, where they were measured;
 /// one drawn to the stock image's proportions as it is drawn (measured smaller, the stock image's
-/// fine lines and dots go grey, which would take the pattern's contrast).
+/// fine lines and dots go grey, which would take the pattern's contrast); the blank one plain.
 pub(crate) fn drawn_grain(s: &StandIn) -> (Option<u32>, Option<Source>) {
-    let Pick::Ours(Some(i)) = s.pick else { return (None, None) };
+    let i = match s.pick {
+        // a plain image: white all over (black, inverted), which the grain's blend mode combines
+        // with the shape as it does any grain's (white dodged is full, white subtracted none), so
+        // never left out
+        Pick::Blank => {
+            let fill = if s.inverted { 0 } else { 255 };
+            return (None, Some(drawn(GRAIN, s, TEXTURE_SIZE, move |side| Some(vec![fill; side * side]))));
+        }
+        Pick::Ours(Some(i)) => i,
+        _ => return (None, None),
+    };
     let (key, inverted) = (s.key, s.inverted);
     let invert = move |mut pixels: Vec<u8>| {
         if inverted {
