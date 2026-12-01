@@ -858,7 +858,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 "activity",
                 "${if (front) "away" else "in front"} $seconds s: ${after.frames - before.frames} frames drawn, " +
                     "${after.wakeups - before.wakeups} render wakeups, ${after.retries - before.retries} retries, " +
-                    "${after.autosaveLooks - before.autosaveLooks} autosave looks",
+                    "${after.autosaveLooks - before.autosaveLooks} autosave looks, " +
+                    "${after.coalesced - before.coalesced} frames waited for the GPU",
             )
         }
         activityLogged = after?.let { now.first to it }

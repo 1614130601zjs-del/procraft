@@ -209,6 +209,7 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
         gpu,
         caps: None,
         config: None,
+        shown: None,
         #[cfg(target_os = "android")]
         refreshes: crate::window::Refreshes::start(),
     };
@@ -233,6 +234,9 @@ struct WindowScreen {
     gpu: Gpu,
     caps: Option<wgpu::SurfaceCapabilities>,
     config: Option<wgpu::SurfaceConfiguration>,
+    /// The work sent up to the last frame shown, until the GPU is through it (see
+    /// [`crate::frame_loop::Screen::behind`]).
+    shown: Option<procraft_gpu::Sent>,
     #[cfg(target_os = "android")]
     refreshes: Option<crate::window::Refreshes>,
 }
@@ -263,11 +267,22 @@ impl crate::frame_loop::Screen for WindowScreen {
 
     fn present(&mut self, image: wgpu::SurfaceTexture) {
         self.queue.present(image);
+        self.shown = Some(self.gpu.sent());
     }
 
     #[cfg(target_os = "android")]
     fn refreshes(&mut self, drawing: bool) -> Option<crate::pacing::Timeline> {
         self.refreshes.as_ref().and_then(|r| r.timeline(drawing))
+    }
+
+    fn behind(&mut self) -> bool {
+        // (looked at by a poll that waits for nothing, as `gpu_idle`; a device lost is behind no
+        // more: nothing more comes of it)
+        let behind = self.shown.as_ref().is_some_and(|s| !self.gpu.is_lost() && !self.gpu.finished(s));
+        if !behind {
+            self.shown = None;
+        }
+        behind
     }
 
     fn gpu_idle(&mut self) -> bool {

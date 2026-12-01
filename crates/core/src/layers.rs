@@ -450,18 +450,19 @@ impl CanvasSession {
     /// Lets go of the GPU memory kept only to make later work quicker (spare textures, upload and
     /// readback buffers, the canvas the brushes' sample strokes are drawn on): for when the system
     /// is short of memory or the app is put away. Nothing shown changes; what is let go is made
-    /// again when next wanted.
+    /// again when next wanted. Called on the app's own thread, it never waits on the canvas: held
+    /// a while (a frame on a slow GPU), the next frame lets it go instead. (A tablet short of memory
+    /// had its interface wait seconds here behind a frame, and the system asked whether to close
+    /// the app.)
     pub fn trim_memory(&self) {
-        let mut guard = self.shared.lock();
-        let st = &mut *guard;
-        if let Some(canvas) = st.canvas.as_mut() {
-            canvas.let_go_of_spares();
-        }
-        st.preview = None;
-        if let Some(gpu) = st.gpu.as_ref() {
-            gpu.let_go_of_kept_buffers();
-        }
         crate::big_pictures::let_go();
+        match self.shared.lock_soon(crate::touch::mail::WAIT_MOST) {
+            Some(mut guard) => guard.trim_memory_now(),
+            None => {
+                self.shared.trim_wanted.store(true, std::sync::atomic::Ordering::Release);
+                self.shared.wake.notify_all();
+            }
+        }
     }
 
     /// The visible paint layers with something drawn under window point (`x`, `y`), top first.

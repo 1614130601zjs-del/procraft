@@ -63,6 +63,7 @@ impl Queue {
     pub fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(&self, command_buffers: I) -> wgpu::SubmissionIndex {
         sent_here();
         let index = self.queue.submit(command_buffers);
+        crate::slow_model::submitted(&self.device, &index);
         let wait_for = {
             let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
             in_flight.push_back(index.clone());

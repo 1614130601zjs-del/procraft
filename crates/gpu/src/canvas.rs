@@ -241,6 +241,78 @@ fn least_within(least: u64, rate: Option<f64>) -> u64 {
         _ => least,
     }
 }
+
+/// The last few renders of a kind of a stroke's stamps seen done: the work each laid and the while
+/// it took, from its beginning to being seen done (ms), the newest last (see [`Seen::rate_beside`]).
+#[derive(Clone, Debug, Default)]
+struct Seen(VecDeque<(u64, f64)>);
+
+/// The renders [`Seen`] keeps.
+const SEEN_KEPT: usize = 8;
+
+impl Seen {
+    fn add(&mut self, work: u64, ms: f64) {
+        if self.0.len() == SEEN_KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((work, ms));
+    }
+
+    /// How fast the GPU gets through such work beside what a render takes anyway (its compositing,
+    /// the screen, the CPU's recording), for the least share a render is held to on OpenGL (ES)
+    /// (see [`least_within`]): by the line through the renders kept, the while each took against
+    /// its work, its slope taken for the work's own pace where their work differed enough to tell
+    /// it (a quarter of their mean, three renders at least), no slower than `rate` (the newest's
+    /// work over all of its while) and no more than [`SEEN_RATE_MOST`] times it; and where their
+    /// whiles didn't grow with their work at all, or their work was too alike to tell, so fast that
+    /// the next render lays twice the newest's work, so that the renders after tell the work's pace
+    /// (held to `rate` there, renders laying the least share each, one like the other, never told
+    /// it). Whatever the line says, a render lays no more than twice what the newest laid (at least
+    /// as `rate` has it): one made of noise, or of renders whose own while hid how long their work
+    /// took, grows a render's work only so fast before renders are seen that correct it (eight
+    /// times as much a render, a modelled Mali-G68's renders on OpenGL ES grew to 12 s). Fewer than
+    /// three, `rate`. Held
+    /// to `rate` alone, renders whose own while was most of theirs (a tablet's Mali-G68 on OpenGL
+    /// ES took some 250 ms a frame however little a big brush built up by its rule laid in it) each
+    /// laid less than the last, its rate seen lower each time: 335k work, then 208k, then 69k, a
+    /// few stamps a frame at three frames a second while the pen went on, and the stroke drew
+    /// seconds behind it. Held to this, a render still gives the work itself no more than about
+    /// [`PACED_MOST_MS`] of the GPU, however slow that work is.
+    fn rate_beside(&self, rate: f64) -> f64 {
+        let n = self.0.len() as f64;
+        if self.0.len() < 3 || !rate.is_finite() {
+            return rate;
+        }
+        let mean_w = self.0.iter().map(|&(w, _)| w as f64).sum::<f64>() / n;
+        let mean_t = self.0.iter().map(|&(_, t)| t).sum::<f64>() / n;
+        let (mut sww, mut swt) = (0.0f64, 0.0f64);
+        for &(w, t) in &self.0 {
+            let dw = w as f64 - mean_w;
+            sww += dw * dw;
+            swt += dw * (t - mean_t);
+        }
+        if mean_w <= 0.0 {
+            return rate;
+        }
+        // (twice the newest render's work in a render's share of the GPU)
+        let newest = self.0.back().map_or(0.0, |&(w, _)| w as f64);
+        let twice = (2.0 * newest / PACED_MOST_MS).max(rate);
+        // (work too alike to tell the work's pace from the render's own while by, or no more time
+        // for more work, the render's own while all of it: more laid next, to tell it)
+        if (sww / n).sqrt() < mean_w / 4.0 || swt <= 0.0 {
+            return twice;
+        }
+        let beside = sww / swt;
+        if beside.is_finite() { beside.clamp(rate, rate * SEEN_RATE_MOST).min(twice) } else { rate }
+    }
+}
+
+/// The most times faster than the newest render's rate over all its while [`Seen::rate_beside`]
+/// takes the work's own pace to be: a render lays at most this many times what that rate would
+/// have it lay. (No more than twice, the line's own slope cut to it, renders whose own while was
+/// more than twice a render's share of the GPU, a modelled Mali-G68's on OpenGL ES, laid less
+/// each time, down to a few stamps.)
+const SEEN_RATE_MOST: f64 = 8.0;
 /// The work (see [`stamp_work`]) a render that shows the canvas gives what runs ahead of a stroke
 /// (a dual brush's tip, one laid in place: see [`Canvas::set_dual_tip`], [`Canvas::set_in_place_tip`])
 /// at first, and the least and most it gives it. Where the GPU hadn't done the render before by the
@@ -296,6 +368,10 @@ const PACED_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(5);
 /// but never less than the least (a budget that small isn't a device's).
 const MAX_UNDO: usize = 100;
 const MAX_UNDO_BYTES: u64 = 768 << 20;
+/// The mask of an adjustment painted on is kept, to undo a stroke painting it, where the stroke
+/// reaches as it goes: in a rectangle grown to a grid of this many pixels, so a stroke going on
+/// keeps a strip of it now and then rather than every time it is drawn.
+const MASK_GRID: i32 = 64;
 /// The least time between two lines telling undo steps let go for memory.
 const HISTORY_TRIM_TOLD_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 const LEAST_UNDO_BYTES: u64 = 256 << 20;
@@ -2913,6 +2989,9 @@ enum Op {
     Fill(LayerId, [u8; 3]),
     /// The document changed structurally; `before` is how it was.
     Record(Box<Document>),
+    /// The document changed only in which layers are chosen; `before` is how it was (see
+    /// [`Canvas::record_chosen`]).
+    RecordChosen(Box<Document>),
     /// Layers were added as copies: (from, to) pairs.
     Duplicate {
         pairs: Vec<(LayerId, LayerId)>,
@@ -3038,6 +3117,11 @@ enum Op {
     LiquifyBegin,
     /// The adjustment's painted-on mask made, empty.
     PencilBegin,
+    /// The painted-on mask's last stroke undone, or the last undone painted again.
+    PencilUndo,
+    PencilRedo,
+    /// The open stroke painting the adjustment on taken back off the mask (it is cancelled).
+    PencilTakeBack,
     /// A step of the liquify brush: its stamps added up, the field carried along by them.
     LiquifyStamps(Vec<LiquifyStamp>),
     /// The liquify field scaled by this much.
@@ -3093,8 +3177,10 @@ pub enum Filter {
     /// Each pixel pushed away from its neighbours by `amount`.
     Sharpen { amount: f32 },
     /// Fractal noise of `kind` (0 clouds, 1 billows, 2 ridges): `amount`, `frequency` (per canvas
-    /// pixel), `octaves` (1..5) and `turbulence` (how much each finer octave keeps); each channel
-    /// its own when `multi`; added to the colour, or else mixed in.
+    /// pixel), `octaves` (1..5, each twice as fine and half as strong as the one before) and
+    /// `turbulence` (how far a noise twice as fine swirls where each pixel's noise is read from, in
+    /// the coarsest octave's lumps); each channel its own when `multi`; added to the colour, or else
+    /// mixed in.
     Noise { amount: f32, frequency: f32, octaves: u32, turbulence: f32, kind: u32, multi: bool, added: bool },
     /// Each pixel the mean along `along` (canvas pixels), centred on it.
     Motion { along: [f32; 2] },
@@ -3193,12 +3279,44 @@ struct LiquifyUniform {
 }
 
 /// An adjustment painted on: how much of each pixel the brush has covered (the stroke format, its
-/// red channel read).
+/// red channel read). One for all the strokes painting it on, so the adjustment's values reach
+/// every one of them as they change; each stroke undone and redone on its own.
 struct PencilMask {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     /// Where it has been painted (canvas pixels): all the adjustment can have changed.
     bounds: IRect,
+    /// The open stroke's step: the mask as it was before it, kept where the stroke reaches before
+    /// its stamps are laid there.
+    open: MaskStep,
+    /// The strokes painted, each with the mask as it was before it, to undo; those undone, each
+    /// with the mask as it left it, to redo.
+    undo: Vec<MaskStep>,
+    redo: Vec<MaskStep>,
+    /// Strokes let go from `undo` to keep it within the history's room: what they painted stays.
+    let_go: bool,
+}
+
+/// A stroke painting an adjustment on, to undo or redo: the mask on the step's other side where the
+/// stroke reached, in pieces (see [`MASK_GRID`]); where the mask was painted there; and the step's
+/// name.
+struct MaskStep {
+    /// Where the pieces reach together, a rectangle (the open stroke's, grown as it goes).
+    reached: IRect,
+    pieces: Vec<(IRect, wgpu::Texture)>,
+    bounds: IRect,
+    name: Option<String>,
+}
+
+impl MaskStep {
+    fn new() -> MaskStep {
+        MaskStep { reached: IRect::EMPTY, pieces: Vec::new(), bounds: IRect::EMPTY, name: None }
+    }
+
+    /// What its pieces hold on the GPU, with `per_pixel` bytes a pixel.
+    fn bytes(&self, per_pixel: u64) -> u64 {
+        self.pieces.iter().map(|(r, _)| u64::from(r.width()) * u64::from(r.height()) * per_pixel).sum()
+    }
 }
 
 /// The liquify field: offsets (canvas pixels) a pixel shows the copy from, kept at half the
@@ -3260,24 +3378,26 @@ struct LayerGpu {
 
 /// Whether `op` makes an undo step once it is laid.
 fn makes_step(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Commit(_)
-            | Op::Clear(..)
-            | Op::Invert(..)
-            | Op::Fill(..)
-            | Op::Record(_)
-            | Op::OutsideChange(_)
-            | Op::Duplicate { .. }
-            | Op::MergeDown { .. }
-            | Op::MergeMany { .. }
-            | Op::ApplyMask { .. }
-            | Op::Flatten { .. }
-            | Op::TransformEnd { commit: true, .. }
-            | Op::Write { .. }
-            | Op::Flip { .. }
-            | Op::Release { keep: true, .. }
-    )
+    // (a stroke painting an adjustment on is a step of its mask's)
+    matches!(op, Op::Commit(stroke) if !stroke.pencil)
+        || matches!(
+            op,
+            Op::Clear(..)
+                | Op::Invert(..)
+                | Op::Fill(..)
+                | Op::Record(_)
+                | Op::RecordChosen(_)
+                | Op::OutsideChange(_)
+                | Op::Duplicate { .. }
+                | Op::MergeDown { .. }
+                | Op::MergeMany { .. }
+                | Op::ApplyMask { .. }
+                | Op::Flatten { .. }
+                | Op::TransformEnd { commit: true, .. }
+                | Op::Write { .. }
+                | Op::Flip { .. }
+                | Op::Release { keep: true, .. }
+        )
 }
 
 /// The history as it will be once the queued work is laid (see [`Canvas::history_ahead`]).
@@ -3692,6 +3812,9 @@ pub struct Canvas {
     tip_work: u64,
     tip_ceiling: u64,
     tip_sent: Option<crate::Sent>,
+    /// The frame this render draws had to wait for the GPU to get through the one before (see
+    /// [`Canvas::frame_waited_for_gpu`]).
+    waited_for_gpu: bool,
     tip_stamps: (u64, u64),
     /// Where stamps laid by their stroke's rule go before their part of the stroke takes them
     /// (see [`Canvas::lay_by_rule`]), made when first wanted.
@@ -3924,6 +4047,8 @@ pub struct Canvas {
     catching_up: bool,
     in_place_sent: Option<(crate::Sent, std::time::Instant, u64)>,
     in_place_rate: Option<f64>,
+    /// The last renders of such work seen done (see [`Seen::rate_beside`]), as the stroke went.
+    in_place_seen: Seen,
     in_place_paced: bool,
     in_place_rate_set: Option<f64>,
     in_place_held: u64,
@@ -3931,6 +4056,7 @@ pub struct Canvas {
     /// such work a render that shows the canvas has laid: for tests.
     dry_sent: Option<(crate::Sent, std::time::Instant, u64)>,
     dry_rate: Option<f64>,
+    dry_seen: Seen,
     dry_rate_set: Option<f64>,
     dry_paced: bool,
     dry_held: u64,
@@ -4344,6 +4470,7 @@ impl Canvas {
             tip_work: TIP_WORK_FIRST,
             tip_ceiling: TIP_WORK_MOST,
             tip_sent: None,
+            waited_for_gpu: false,
             tip_stamps: (0, 0),
             rule_out: None,
             carried: Default::default(),
@@ -4447,11 +4574,13 @@ impl Canvas {
             catching_up: false,
             in_place_sent: None,
             in_place_rate: None,
+            in_place_seen: Seen::default(),
             in_place_paced: true,
             in_place_rate_set: None,
             in_place_held: 0,
             dry_sent: None,
             dry_rate: None,
+            dry_seen: Seen::default(),
             dry_rate_set: None,
             dry_paced: true,
             dry_held: 0,
@@ -4599,6 +4728,12 @@ impl Canvas {
                 self.sources_due.push((false, layer, source.pixels.clone()));
             }
             style.grain = Some(layer);
+            // a grain one value all over (the blank one, white) read as it is: read sharp, a
+            // stand-in's texels are stirred for the fine detail of the stock image it stands in for,
+            // which would give a plain one detail it hasn't (white stirred so takes some paint)
+            if style.grain_sharp && source.pixels.first().is_some_and(|&v| source.pixels.iter().all(|&p| p == v)) {
+                style.grain_sharp = false;
+            }
         }
     }
 
@@ -5034,6 +5169,8 @@ impl Canvas {
                         undo.push((named, false));
                     }
                 }
+                // its name is its mask's step's
+                Op::Commit(stroke) if stroke.pencil => name = None,
                 op if makes_step(op) => {
                     undo.push((name.take(), matches!(op, Op::Commit(_))));
                     redo.clear();
@@ -5151,6 +5288,9 @@ impl Canvas {
     pub fn begin_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
         self.end_stroke();
         self.drawn_replaced = false;
+        // (another brush's renders tell nothing of how this one's work goes beside a render's own)
+        self.in_place_seen = Seen::default();
+        self.dry_seen = Seen::default();
         self.may_lay_again = true;
         self.second_may_lay_again = true;
         // (another brush may take more or less: its tips find how much the GPU keeps up with anew)
@@ -6277,11 +6417,18 @@ impl Canvas {
     /// that doesn't show the canvas. The last render that laid such work is looked at here (see
     /// [`look_at_rate`]).
     fn in_place_most(&mut self, gpu: &Gpu, shown: bool, queued: u64) -> u64 {
+        let looked = self.in_place_sent.as_ref().map(|(_, at, work)| (*at, *work));
         look_at_rate(gpu, &mut self.in_place_sent, &mut self.in_place_rate, self.as_on_gl);
+        if self.in_place_sent.is_none()
+            && let Some((at, work)) = looked
+        {
+            self.in_place_seen.add(work, at.elapsed().as_secs_f64() * 1000.0);
+        }
         match self.in_place_rate_set.or(self.in_place_rate) {
             Some(rate) if shown && self.in_place_paced => {
                 let set = self.in_place_rate_set.is_some();
-                paced_most(rate, queued, self.in_place_held, self.least_share(IN_PLACE_LEAST, Some(rate), set))
+                let beside = if set { rate } else { self.in_place_seen.rate_beside(rate) };
+                paced_most(rate, queued, self.in_place_held, self.least_share(IN_PLACE_LEAST, Some(beside), set))
             }
             _ => u64::MAX,
         }
@@ -6290,11 +6437,18 @@ impl Canvas {
     /// The most work of stamps in a stroke's textures a render lays, as [`Canvas::in_place_most`]
     /// does for paint laid in place, [`DRY_LEAST`] at least.
     fn dry_most(&mut self, gpu: &Gpu, shown: bool, queued: u64) -> u64 {
+        let looked = self.dry_sent.as_ref().map(|(_, at, work)| (*at, *work));
         look_at_rate(gpu, &mut self.dry_sent, &mut self.dry_rate, self.as_on_gl);
+        if self.dry_sent.is_none()
+            && let Some((at, work)) = looked
+        {
+            self.dry_seen.add(work, at.elapsed().as_secs_f64() * 1000.0);
+        }
         match self.dry_rate_set.or(self.dry_rate) {
             Some(rate) if shown && self.dry_paced => {
                 let set = self.dry_rate_set.is_some();
-                paced_most(rate, queued, self.dry_held, self.least_share(DRY_LEAST, Some(rate), set))
+                let beside = if set { rate } else { self.dry_seen.rate_beside(rate) };
+                paced_most(rate, queued, self.dry_held, self.least_share(DRY_LEAST, Some(beside), set))
             }
             _ => u64::MAX,
         }
@@ -6721,6 +6875,10 @@ impl Canvas {
             drop_superseded_part(&mut self.ops, active.layer, false);
             drop_superseded_part(&mut self.ops, active.layer, true);
             self.dirty = self.dirty.union(active.bounds);
+            // painting an adjustment on, what it painted comes off the mask
+            if active.pencil {
+                self.ops.push(Op::PencilTakeBack);
+            }
             self.ops.push(Op::Cancel);
         }
     }
@@ -7004,6 +7162,24 @@ impl Canvas {
         self.invalidate();
     }
 
+    /// The document changed only in which layers are chosen (the current one, those picked) since
+    /// `before`: an undo step, as [`Canvas::record_document`] makes, but the caches are kept, made
+    /// again only as far as the layers worked on moved (another item's layer chosen, higher up the
+    /// stack: what is below gains the items between). Let go each time, the caches were made again
+    /// from every layer as another was chosen, and an artwork of 60 layers on a 3 GB phone's
+    /// PowerVR stalled for 2 to 11 s, bringing the layers back from off the GPU (#484). (The others
+    /// dimmed by a plugin dim by which is current: let go as before.)
+    pub fn record_chosen(&mut self, before: Document) {
+        self.dragged = None;
+        self.end_stroke();
+        self.ops.push(Op::RecordChosen(Box::new(before)));
+        if self.dim_others > 0.0 {
+            self.invalidate();
+        } else {
+            self.dirty = self.full();
+        }
+    }
+
     /// `to` (already in the document) was made as a copy of `from`; `before` is the document
     /// without it.
     pub fn duplicate_layer(&mut self, from: LayerId, to: LayerId, before: Document) {
@@ -7166,6 +7342,26 @@ impl Canvas {
     /// it takes couldn't be made on the GPU: past its memory), once.
     pub fn take_smudge_refused(&mut self) -> bool {
         std::mem::take(&mut self.smudge_untold)
+    }
+
+    /// The frame about to be drawn had to wait for the GPU to get through the one before (`waited`):
+    /// its GPU fell behind the screen, as one not done with the last render by the time the next
+    /// began did, and the stroke's tips are given less (see [`TIP_WORK_FIRST`]). Frames that wait
+    /// for the GPU always find the render before done: taken as keeping up, a slow GPU's tips grew
+    /// every frame (to 81M work a render on a modelled Mali-G52) and took ever more of its time.
+    pub fn frame_waited_for_gpu(&mut self, waited: bool) {
+        self.waited_for_gpu = waited;
+    }
+
+    /// Whether strokes' stamps are queued for the next render to lay (input taken since the last).
+    pub fn stroke_stamps_queued(&self) -> bool {
+        self.ops.iter().any(|op| matches!(op, Op::Stamps { .. }))
+    }
+
+    /// Whether layer `id` has its texture on the GPU now (not parked): for tests.
+    #[doc(hidden)]
+    pub fn layer_on_gpu(&self, id: LayerId) -> bool {
+        self.layers.contains_key(&id)
     }
 
     /// What the layers' textures and the history may take, in bytes: past it, the layers needed
@@ -7847,12 +8043,80 @@ impl Canvas {
     }
 
     /// A stroke that paints the adjustment on (see [`Self::begin_pencil`]); stamps are added as for
-    /// any stroke and [`Self::end_stroke`] ends it.
+    /// any stroke and [`Self::end_stroke`] ends it, a step of the mask's (see
+    /// [`Self::pencil_undo`]), not the canvas's, which the edit's end makes.
     pub fn begin_pencil_stroke(&mut self, layer: LayerId, style: StrokeStyle) {
         self.end_stroke();
         self.prediction.clear();
         (self.laid_count, self.laid_second_count) = (0, 0);
         self.active = Some(ActiveStroke::new(layer, style, true, None));
+    }
+
+    /// The last stroke painting the adjustment on taken back off its mask, the mask as it was
+    /// before it; set the filter again to show it. Nothing without one.
+    pub fn pencil_undo(&mut self) {
+        self.end_stroke();
+        self.ops.push(Op::PencilUndo);
+    }
+
+    /// The last stroke taken back off the mask painted again.
+    pub fn pencil_redo(&mut self) {
+        self.end_stroke();
+        self.ops.push(Op::PencilRedo);
+    }
+
+    /// The strokes painting the adjustment on that undo can take back and redo paint again,
+    /// counting queued work.
+    pub fn pencil_steps(&self) -> (usize, usize) {
+        let (undo, redo, _) = self.pencil_ahead();
+        (undo, redo)
+    }
+
+    /// Whether the adjustment is painted on nowhere, counting queued work: no stroke to undo, and
+    /// none whose step the history let go.
+    pub fn pencil_bare(&self) -> bool {
+        let (undo, _, let_go) = self.pencil_ahead();
+        undo == 0 && !let_go
+    }
+
+    /// The name of the stroke painting the adjustment on that undo (`undo`), or redo, takes next,
+    /// as the work run so far left the mask.
+    pub fn pencil_step_name(&self, undo: bool) -> Option<String> {
+        let mask = self.pencil.as_ref()?;
+        let steps = if undo { &mask.undo } else { &mask.redo };
+        steps.last().and_then(|s| s.name.clone())
+    }
+
+    /// What the steps of the strokes painting the adjustment on hold on the GPU, bytes.
+    pub fn pencil_history_bytes(&self) -> u64 {
+        self.pencil.as_ref().map_or(0, |mask| {
+            let per_pixel = u64::from(mask.texture.format().block_copy_size(None).unwrap_or(8));
+            mask.undo.iter().chain(&mask.redo).chain([&mask.open]).map(|s| s.bytes(per_pixel)).sum()
+        })
+    }
+
+    /// The mask's steps as they will be once the queued work is laid: to undo, to redo, and whether
+    /// any were let go (only those past the most steps the history holds are seen ahead).
+    fn pencil_ahead(&self) -> (usize, usize, bool) {
+        let (mut undo, mut redo, mut let_go) =
+            self.pencil.as_ref().map_or((0, 0, false), |m| (m.undo.len(), m.redo.len(), m.let_go));
+        for op in &self.ops {
+            match op {
+                Op::PencilBegin | Op::TransformEnd { .. } => (undo, redo, let_go) = (0, 0, false),
+                Op::Commit(stroke) if stroke.pencil && !stroke.bounds.is_empty() => {
+                    redo = 0;
+                    if undo < self.steps_most {
+                        undo += 1;
+                    } else {
+                        let_go = true;
+                    }
+                }
+                Op::PencilUndo if undo > 0 => (undo, redo) = (undo - 1, redo + 1),
+                Op::PencilRedo if redo > 0 => (undo, redo) = (undo + 1, redo - 1),
+                _ => {}
+            }
+        }
+        (undo, redo, let_go)
     }
 
     /// A step of the liquify brush: `stamps` added up, then the field carried along by them.
@@ -8052,6 +8316,7 @@ impl Canvas {
         for op in &self.ops {
             match op {
                 Op::Record(d)
+                | Op::RecordChosen(d)
                 | Op::Duplicate { before: d, .. }
                 | Op::MergeDown { before: d, .. }
                 | Op::MergeMany { before: d, .. }
@@ -8135,6 +8400,7 @@ impl Canvas {
         }
         for op in &self.ops {
             if let Op::Record(d)
+            | Op::RecordChosen(d)
             | Op::Duplicate { before: d, .. }
             | Op::MergeDown { before: d, .. }
             | Op::MergeMany { before: d, .. }
@@ -8446,6 +8712,16 @@ impl Canvas {
         let in_place_rate =
             self.in_place_rate_set.or(self.in_place_rate).filter(|_| target_shown && self.in_place_paced);
         let dry_rate = self.dry_rate_set.or(self.dry_rate).filter(|_| target_shown && self.dry_paced);
+        // (the least shares by the work's own pace beside a render's own while, as the share is: see
+        // `Seen::rate_beside`)
+        let in_place_beside = match (in_place_rate, self.in_place_rate_set) {
+            (Some(rate), None) => Some(self.in_place_seen.rate_beside(rate)),
+            (rate, _) => rate,
+        };
+        let dry_beside = match (dry_rate, self.dry_rate_set) {
+            (Some(rate), None) => Some(self.dry_seen.rate_beside(rate)),
+            (rate, _) => rate,
+        };
         let mut spent_ms = 0.0f64;
         // whether a stroke's stamps (not a tip's) have been recorded yet (see `RECORD_MOST`)
         let mut recorded_stamps = false;
@@ -8489,7 +8765,7 @@ impl Canvas {
                 // (a least share held to the GPU's rate still lets this kind's first lot through,
                 // whatever the other kind took: held back, a dual brush's second never began again
                 // while its paint laid in place took the render)
-                let least = self.least_share(IN_PLACE_LEAST, in_place_rate, self.in_place_rate_set.is_some());
+                let least = self.least_share(IN_PLACE_LEAST, in_place_beside, self.in_place_rate_set.is_some());
                 let past_both = spent_ms > 0.0
                     && spent_ms + ms > PACED_MOST_MS
                     && in_place_laid.saturating_add(work) > least
@@ -8509,7 +8785,7 @@ impl Canvas {
                 let work = stamps_work(instances, full, false);
                 let ms = dry_rate.map_or(0.0, |rate| work as f64 / rate);
                 let past_own = dry_laid > 0 && dry_laid.saturating_add(work) > dry_most;
-                let least = self.least_share(DRY_LEAST, dry_rate, self.dry_rate_set.is_some());
+                let least = self.least_share(DRY_LEAST, dry_beside, self.dry_rate_set.is_some());
                 let past_both = spent_ms > 0.0
                     && spent_ms + ms > PACED_MOST_MS
                     && dry_laid.saturating_add(work) > least
@@ -8732,6 +9008,10 @@ impl Canvas {
                             })
                         });
                     }
+                    // painting an adjustment on, the mask under them kept first, to undo the stroke
+                    if pencil && !second {
+                        self.keep_mask_under(gpu, &mut encoder, reach);
+                    }
                     let (texture, target) = match (&self.pencil, pencil) {
                         _ if second => self.second_stroke.get(gpu),
                         (Some(mask), true) => (&mask.texture, &mask.view),
@@ -8884,12 +9164,11 @@ impl Canvas {
                     self.finish_smudge(gpu, &mut encoder, rect, false);
                     history_changed = true;
                 }
-                // painting an adjustment on leaves the layer to the adjustment
+                // painting an adjustment on leaves the layer to the adjustment: a step of its mask's
                 Op::Commit(stroke) if stroke.pencil => {
                     self.within = None;
-                    if let Some(mask) = self.pencil.as_mut() {
-                        mask.bounds = mask.bounds.union(stroke.bounds);
-                    }
+                    let name = self.next_name.take();
+                    self.close_mask_step(stroke.bounds, name);
                 }
                 Op::Commit(stroke) => {
                     self.commit(gpu, &mut encoder, &mut uniforms, *stroke);
@@ -9435,7 +9714,15 @@ impl Canvas {
                         &view,
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     ));
-                    self.pencil = Some(PencilMask { texture: mask, view, bounds: IRect::EMPTY });
+                    self.pencil = Some(PencilMask {
+                        texture: mask,
+                        view,
+                        bounds: IRect::EMPTY,
+                        open: MaskStep::new(),
+                        undo: Vec::new(),
+                        redo: Vec::new(),
+                        let_go: false,
+                    });
                     // the edit's source now takes the mask where it took the selection
                     let source = self
                         .transforming
@@ -9449,6 +9736,9 @@ impl Canvas {
                         }
                     }
                 }
+                Op::PencilUndo => self.mask_history(gpu, &mut encoder, true),
+                Op::PencilRedo => self.mask_history(gpu, &mut encoder, false),
+                Op::PencilTakeBack => self.take_back_mask(gpu, &mut encoder),
                 Op::LiquifyStamps(stamps) => self.liquify_step(gpu, &mut encoder, &mut uniforms, &stamps, 1.0),
                 Op::LiquifyScale(amount) => self.liquify_step(gpu, &mut encoder, &mut uniforms, &[], amount),
                 Op::LiquifyClear => {
@@ -9561,7 +9851,7 @@ impl Canvas {
                     }
                     self.dirty = self.full();
                 }
-                Op::Record(before) => {
+                Op::Record(before) | Op::RecordChosen(before) => {
                     self.push_step(Step {
                         made: 0,
                         name: None,
@@ -9795,6 +10085,7 @@ impl Canvas {
         }
         self.write_uniforms(gpu, &uniforms);
         let at = std::time::Instant::now();
+        crate::slow_model::laid(&gpu.device, in_place_laid, dry_laid, target_shown);
         let sent = gpu.queue.submit([encoder.finish()]);
         self.strokes_in_a_piece = self.strokes_in_a_piece.max(ended);
         for buffer in uploaded {
@@ -11378,6 +11669,90 @@ impl Canvas {
         self.dirty = self.full();
     }
 
+    /// Before the open stroke painting an adjustment on lays stamps reaching `reach`, the mask there
+    /// is kept for its step where the stroke hasn't reached yet: the rectangle kept so far grown to
+    /// take them in (on [`MASK_GRID`]), the strips it grew by copied.
+    fn keep_mask_under(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, reach: IRect) {
+        let full = self.full();
+        let Some(mask) = self.pencil.as_mut() else { return };
+        let kept = mask.open.reached;
+        let grown = mask_grown(kept, reach.intersect(full)).intersect(full);
+        if grown == kept {
+            return;
+        }
+        for piece in strips(grown, kept) {
+            mask.open.pieces.push((piece, piece_copy(gpu, encoder, &mask.texture, piece)));
+        }
+        mask.open.reached = grown;
+    }
+
+    /// The open stroke painting an adjustment on, which reached `bounds`, ended: its step kept to
+    /// undo (one that laid nothing makes none) as `name`, nothing left to redo. The oldest let go
+    /// past the most steps the history holds, or past half its room.
+    fn close_mask_step(&mut self, bounds: IRect, name: Option<String>) {
+        let (most_steps, most) = (self.steps_most, self.history_most() / 2);
+        let Some(mask) = self.pencil.as_mut() else { return };
+        let mut step = std::mem::replace(&mut mask.open, MaskStep::new());
+        if bounds.is_empty() {
+            return;
+        }
+        step.bounds = mask.bounds;
+        step.name = name;
+        mask.bounds = mask.bounds.union(bounds);
+        mask.redo.clear();
+        mask.undo.push(step);
+        let per_pixel = u64::from(mask.texture.format().block_copy_size(None).unwrap_or(8));
+        let mut bytes: u64 = mask.undo.iter().map(|s| s.bytes(per_pixel)).sum();
+        while mask.undo.len() > most_steps || (bytes > most && mask.undo.len() > 1) {
+            let dropped = mask.undo.remove(0);
+            bytes = bytes.saturating_sub(dropped.bytes(per_pixel));
+            mask.let_go = true;
+        }
+    }
+
+    /// The mask's last stroke undone (`undo`), or the last undone painted again: where it reached,
+    /// the mask swapped with how it was on the step's other side.
+    fn mask_history(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, undo: bool) {
+        let Some(mask) = self.pencil.as_mut() else { return };
+        let step = if undo { mask.undo.pop() } else { mask.redo.pop() };
+        let Some(MaskStep { reached, pieces, bounds, name }) = step else { return };
+        let pieces = pieces
+            .into_iter()
+            .map(|(rect, other)| {
+                let now = piece_copy(gpu, encoder, &mask.texture, rect);
+                gpu.copy_texture_to_texture(
+                    encoder,
+                    other.as_image_copy(),
+                    copy_at(&mask.texture, rect.x0, rect.y0),
+                    extent(rect.width(), rect.height()),
+                );
+                (rect, now)
+            })
+            .collect();
+        let bounds = std::mem::replace(&mut mask.bounds, bounds);
+        let swapped = MaskStep { reached, pieces, bounds, name };
+        if undo {
+            mask.redo.push(swapped);
+        } else {
+            mask.undo.push(swapped);
+        }
+        self.dirty = self.full();
+    }
+
+    /// The open stroke painting an adjustment on taken back: the mask as it was before it.
+    fn take_back_mask(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) {
+        let Some(mask) = self.pencil.as_mut() else { return };
+        for (rect, before) in std::mem::replace(&mut mask.open, MaskStep::new()).pieces {
+            gpu.copy_texture_to_texture(
+                encoder,
+                before.as_image_copy(),
+                copy_at(&mask.texture, rect.x0, rect.y0),
+                extent(rect.width(), rect.height()),
+            );
+        }
+        self.dirty = self.full();
+    }
+
     /// Closes the liquify field's open step (see [`Canvas::liquify_mark`]).
     fn mark_field(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) {
         let most = self.history_most() / 2;
@@ -12069,16 +12444,24 @@ impl Canvas {
         let full = self.full();
         let remake_below = caches.below_items != below_items || caches.below_key != below_key;
         let remake_above = caches.above_items != above_items || caches.above_key != above_key;
+        // moved up the stack: what the picture below was made of is still below, unchanged, and only
+        // the items between are composited onto it (the result as the whole remade, bit for bit)
+        let below_from = (remake_below
+            && !caches.below_items.is_empty()
+            && below_items.starts_with(&caches.below_items)
+            && items_key(doc, &caches.below_items, true) == caches.below_key)
+            .then_some(caches.below_items.len());
+        let below_new = below_items.get(below_from.unwrap_or(0)..).unwrap_or_default().to_vec();
         // what is composited needs its layers: the items worked on (and what the first is clipped
-        // to), and what is cached when it is made again
+        // to), and what is cached when it is made again (those that show)
         let mut needed: Vec<LayerId> =
-            tops.get(live.clone()).unwrap_or_default().iter().flat_map(|t| item_layers(doc, *t)).collect();
+            tops.get(live.clone()).unwrap_or_default().iter().flat_map(|t| shown_item_layers(doc, *t)).collect();
         needed.extend(tops.get(live.start).into_iter().flat_map(|first| clip_base_and_mask(doc, *first)));
         if remake_below {
-            needed.extend(below_items.iter().flat_map(|t| item_layers(doc, *t)));
+            needed.extend(below_new.iter().flat_map(|t| shown_item_layers(doc, *t)));
         }
         if remake_above {
-            needed.extend(above_items.iter().flat_map(|t| item_layers(doc, *t)));
+            needed.extend(above_items.iter().flat_map(|t| shown_item_layers(doc, *t)));
         }
         let most = self.most_resident();
         // (a group has no texture of its own to bring back: only its layers do)
@@ -12094,7 +12477,7 @@ impl Canvas {
             // more than fit: remade a part at a time, a little each render, each part's layers let
             // go before the next comes back; the composite waits for it
             let mut keep: HashSet<LayerId> =
-                tops.get(live.clone()).unwrap_or_default().iter().flat_map(|t| item_layers(doc, *t)).collect();
+                tops.get(live.clone()).unwrap_or_default().iter().flat_map(|t| shown_item_layers(doc, *t)).collect();
             keep.extend(tops.get(live.start).into_iter().flat_map(|first| clip_base_and_mask(doc, *first)));
             keep.extend(self.active.map(|a| a.layer));
             keep.extend(self.held.as_ref().map(|h| h.layer));
@@ -12103,7 +12486,7 @@ impl Canvas {
             self.send_now(gpu, encoder, uniforms);
             let mut start = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("remake") });
             let mut start_uniforms = UniformData::default();
-            if remake_below {
+            if remake_below && below_from.is_none() {
                 let offset = start_uniforms.push(&self.background_uniform(doc));
                 let mut pass =
                     render_pass(&mut start, "below", &caches.below.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
@@ -12126,7 +12509,7 @@ impl Canvas {
             caches.live_layers = caches.live.iter().flat_map(|t| item_layers(doc, *t)).collect();
             self.remake = Some(Remake {
                 caches,
-                below: remake_below.then_some((0, 0)),
+                below: remake_below.then_some((below_from.unwrap_or(0), 0)),
                 above: remake_above.then_some((0, 0)),
                 below_items,
                 below_key,
@@ -12144,8 +12527,8 @@ impl Canvas {
         }
         self.restore_all(gpu, needed, false);
         if remake_below {
-            let offset = uniforms.push(&self.background_uniform(doc));
-            {
+            if below_from.is_none() {
+                let offset = uniforms.push(&self.background_uniform(doc));
                 let mut pass =
                     render_pass(encoder, "below", &caches.below.view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
                 pass.set_pipeline(&self.pipelines.solid);
@@ -12155,7 +12538,7 @@ impl Canvas {
             }
             let stack = caches.below.stack(&self.composite_second, gpu);
             let mut current = 0;
-            self.composite_items(gpu, doc, encoder, uniforms, full, &below_items, true, &stack, &mut current);
+            self.composite_items(gpu, doc, encoder, uniforms, full, &below_new, true, &stack, &mut current);
             stack.settle(gpu, encoder, full, current);
             caches.below_items = below_items;
             caches.below_key = below_key;
@@ -12651,8 +13034,12 @@ impl Canvas {
             while let Some(&item) = items.get(at) {
                 let n = 1 + clipped_run(doc, items.get(at + 1..).unwrap_or_default(), item).len();
                 let unit = at..at + n;
-                let mut more: Vec<LayerId> =
-                    items.get(unit.clone()).unwrap_or_default().iter().flat_map(|t| item_layers(doc, *t)).collect();
+                let mut more: Vec<LayerId> = items
+                    .get(unit.clone())
+                    .unwrap_or_default()
+                    .iter()
+                    .flat_map(|t| shown_item_layers(doc, *t))
+                    .collect();
                 more.extend(clip_base_and_mask(doc, item));
                 // the time counts bringing layers back, not the compositing after: the count
                 // keeps a part whose layers come back quickly from compositing too long
@@ -12815,7 +13202,11 @@ impl Canvas {
     }
 
     /// Whether work keeps the caches: it changes only the pixels of layers worked on (painting,
-    /// transforms and adjustments, held edits, clearing, and undoing or redoing those).
+    /// a dual brush's second and a fill stroke's region among it, transforms and adjustments, held
+    /// edits, clearing, and undoing or redoing those). (A dual brush's stroke, beginning with its
+    /// second cleared, let the caches go: on an artwork of more layers than fit on the GPU each such
+    /// stroke remade them a part at a time, bringing back the layers kept compressed off it, a
+    /// tablet's frames stalling for a second after every stroke.)
     fn keeps_caches(&self, op: &Op, live: &HashSet<LayerId>) -> bool {
         let only_live = |step: Option<&Step>| {
             step.is_some_and(|s| {
@@ -12827,6 +13218,12 @@ impl Canvas {
             Op::Stamps { layer, .. } => live.contains(layer),
             Op::Commit(stroke) => live.contains(&stroke.layer),
             Op::Cancel
+            | Op::RecordChosen(_)
+            | Op::ClearSecond(_)
+            | Op::DropSecond
+            | Op::Region { .. }
+            | Op::RegionParts { .. }
+            | Op::HoldQuietly
             | Op::SaveTip(_)
             | Op::Untip(_)
             | Op::SaveSecondTip(_)
@@ -12854,13 +13251,19 @@ impl Canvas {
             | Op::Clear(id, _)
             | Op::Invert(id, _)
             | Op::Fill(id, _)
-            | Op::Wipe(id) => live.contains(id),
+            | Op::Wipe(id)
+            | Op::RedrawFrom { layer: id, .. } => live.contains(id),
+            // (an undo step of its own, kept or not as its undoing is)
+            Op::Over { layer, .. } => live.contains(layer),
             Op::TransformSet { .. }
             | Op::TransformMesh { .. }
             | Op::FilterSet(_)
             | Op::PluginFilter(_)
             | Op::LiquifyBegin
             | Op::PencilBegin
+            | Op::PencilUndo
+            | Op::PencilRedo
+            | Op::PencilTakeBack
             | Op::LiquifyStamps(_)
             | Op::LiquifyScale(_)
             | Op::LiquifyClear
@@ -15546,6 +15949,57 @@ impl Pipelines {
     }
 }
 
+/// `rect` of `source` copied into a texture of its own, in its format: only to be copied from and
+/// back.
+fn piece_copy(gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture, rect: IRect) -> wgpu::Texture {
+    let texture = gpu.texture(&wgpu::TextureDescriptor {
+        label: Some("mask undo"),
+        size: extent(rect.width(), rect.height()),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: source.format(),
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.copy_texture_to_texture(
+        encoder,
+        copy_at(source, rect.x0, rect.y0),
+        copy_at(&texture, 0, 0),
+        extent(rect.width(), rect.height()),
+    );
+    texture
+}
+
+/// The rectangle `kept` grown to take in `reach` too, out to [`MASK_GRID`]'s lines (`kept` as it is
+/// if it takes it in already, or `reach` is nothing).
+fn mask_grown(kept: IRect, reach: IRect) -> IRect {
+    let both = kept.union(reach);
+    if reach.is_empty() || both == kept {
+        return kept;
+    }
+    let down = |v: i32| v.div_euclid(MASK_GRID).saturating_mul(MASK_GRID);
+    let up = |v: i32| v.saturating_add(MASK_GRID - 1).div_euclid(MASK_GRID).saturating_mul(MASK_GRID);
+    IRect::new(down(both.x0), down(both.y0), up(both.x1), up(both.y1))
+}
+
+/// `outer` less `inner` (which it holds, or nothing): the strips above and below `inner` across
+/// all of `outer`, and those left and right of it, none of no area.
+fn strips(outer: IRect, inner: IRect) -> Vec<IRect> {
+    if inner.is_empty() {
+        return if outer.is_empty() { Vec::new() } else { vec![outer] };
+    }
+    [
+        IRect::new(outer.x0, outer.y0, outer.x1, inner.y0),
+        IRect::new(outer.x0, inner.y1, outer.x1, outer.y1),
+        IRect::new(outer.x0, inner.y0, inner.x0, inner.y1),
+        IRect::new(inner.x1, inner.y0, outer.x1, inner.y1),
+    ]
+    .into_iter()
+    .filter(|r| !r.is_empty())
+    .collect()
+}
+
 /// The adjustment passes, by their fragment entry in `filter.wgsl`.
 /// A copy of `rect` of the layer-format texture `source`, for an undo step.
 fn region_copy(gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture, rect: IRect) -> wgpu::Texture {
@@ -15753,7 +16207,10 @@ impl Canvas {
     fn keep_tips_to_the_gpu(&mut self, gpu: &Gpu) {
         let Some(sent) = self.tip_sent.take() else { return };
         let ever = self.tip_work_most(gpu);
-        if gpu.finished(&sent) {
+        // (a frame that waited for the GPU to get through the one before finds it done, however
+        // long it took: it fell behind all the same)
+        let waited = std::mem::take(&mut self.waited_for_gpu);
+        if gpu.finished(&sent) && !waited {
             self.tip_ceiling = self.tip_ceiling.saturating_add(self.tip_ceiling / 500).min(ever);
             let most = (self.tip_ceiling / 4 * 3).max(TIP_WORK_LEAST);
             self.tip_work = self.tip_work.saturating_add(self.tip_work / 16).min(most).max(TIP_WORK_LEAST);
@@ -16658,6 +17115,27 @@ fn plain(doc: &Document, id: LayerId) -> bool {
         Some(l) if l.passes_through() => doc.members(Some(id)).iter().all(|m| plain(doc, *m)),
         _ => true,
     }
+}
+
+/// The layers of `item` the composite draws: those that show (a group's hidden ones, and those of a
+/// hidden group, never composite, so a remake needn't bring them back onto the GPU), and the groups
+/// among them (which have no texture). (A remake brought back every layer of each group, an artwork
+/// mostly hidden among them too: 78% of a remake's time on a phone's PowerVR, #484.)
+fn shown_item_layers(doc: &Document, item: LayerId) -> Vec<LayerId> {
+    let all = item_layers(doc, item);
+    let mut layers: Vec<LayerId> = all
+        .iter()
+        .copied()
+        .filter(|&id| doc.layer(id).is_some_and(|l| l.kind == LayerKind::Group) || doc.shows(id))
+        .collect();
+    // (what a layer that shows is clipped to goes through its alpha, shown or not)
+    let bases: Vec<LayerId> = layers.iter().filter_map(|&id| doc.clip_base(id)).collect();
+    for base in bases {
+        if !layers.contains(&base) {
+            layers.push(base);
+        }
+    }
+    layers
 }
 
 /// What a top-level item composites from: itself and its mask, or a group and all it holds.
@@ -17670,6 +18148,59 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
 
 #[cfg(test)]
 mod tests {
+    /// A stroke painting an adjustment on keeps the mask under it in a rectangle grown on the
+    /// grid as it goes: each growth keeps only the strips it grew by, which with what was kept
+    /// before cover the new rectangle once each, no pixel twice and none left out.
+    #[test]
+    fn the_mask_under_a_stroke_is_kept_once_in_strips_as_it_grows() {
+        use super::{IRect, MASK_GRID, mask_grown, strips};
+        let on_grid = |r: IRect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.rem_euclid(MASK_GRID) == 0);
+        let mut kept = IRect::EMPTY;
+        let mut count = vec![0u8; 400 * 300];
+        let mut pieces = 0;
+        // a stroke wandering about, out past the left and top, then back inside what is kept
+        let reaches = [
+            IRect::new(150, 100, 170, 120),
+            IRect::new(165, 110, 190, 130),
+            IRect::new(250, 120, 270, 140),
+            IRect::new(250, 200, 270, 260),
+            IRect::new(-10, 190, 20, 230),
+            IRect::new(30, -5, 60, 20),
+            IRect::new(100, 100, 120, 120),
+        ];
+        for reach in reaches {
+            let grown = mask_grown(kept, reach);
+            assert!(on_grid(grown) || grown == kept, "{grown:?}");
+            assert_eq!(grown.union(reach), grown, "{reach:?} not taken in");
+            assert_eq!(grown.union(kept), grown);
+            for piece in strips(grown, kept) {
+                pieces += 1;
+                for y in piece.y0.max(-64)..piece.y1 {
+                    for x in piece.x0.max(-64)..piece.x1 {
+                        if (0..400).contains(&x) && (0..300).contains(&y) {
+                            count[(y * 400 + x) as usize] += 1;
+                        }
+                    }
+                }
+            }
+            kept = grown;
+        }
+        assert_eq!(kept, IRect::new(-64, -64, 320, 320));
+        for y in 0..300 {
+            for x in 0..400 {
+                let inside = x < 320;
+                assert_eq!(count[(y * 400 + x) as usize], u8::from(inside), "({x}, {y})");
+            }
+        }
+        // a piece the first time, then a strip each time it grew (not the last: it was inside)
+        assert_eq!(pieces, 6);
+        // nothing reached, or inside: as it was
+        assert_eq!(mask_grown(kept, IRect::EMPTY), kept);
+        assert_eq!(mask_grown(kept, IRect::new(0, 0, 10, 10)), kept);
+        assert!(strips(kept, kept).is_empty());
+        assert_eq!(strips(IRect::new(0, 0, 64, 64), IRect::EMPTY), vec![IRect::new(0, 0, 64, 64)]);
+    }
+
     /// The tips' work is held to the device: a storage binding's worth (a Mali-G57's 256 MB), a
     /// quarter of the memory its canvases are given, and on OpenGL (ES), whose word on when a render
     /// is done can't be taken for the GPU's pace, 128 MB of work; never less than the least. A
@@ -17685,6 +18216,84 @@ mod tests {
         assert_eq!(tip_work_most(true, u64::MAX, 0), TIP_WORK_GL_MOST);
         assert_eq!(tip_work_most(true, 64 * MB, 0), 64 * MB);
         assert_eq!(tip_work_most(false, 0, 1), TIP_WORK_LEAST);
+    }
+
+    /// A stroke paced on OpenGL (ES), its least share held to the GPU's rate (see `least_within`),
+    /// on a model of the canvas's renders: each render takes the GPU `fixed` ms of its own
+    /// (compositing, the screen, the CPU's recording) and its stamps' work at `gpu` a ms (a tenth
+    /// more or less, render to render), the pen's work coming at `pen` a ms for three seconds; the
+    /// rate a render is held to that of the render before over all its while (as it was), or the
+    /// work's own pace beside a render's own while (`Seen::rate_beside`). Where a render's own while
+    /// is most of it (a tablet's Mali-G68: some 250 ms a frame however little a big brush built up
+    /// by its rule laid), each render laid less than the last by the rate alone, down to a few
+    /// stamps a frame, and the stroke drew further and further behind the pen: now it keeps two or
+    /// three frames behind. Where the stamps themselves are slow (a small brush in Uniform Blending, some
+    /// 25 ms a stamp), a render still gives them about its share of the GPU (`PACED_MOST_MS`).
+    #[test]
+    fn a_render_s_own_while_doesn_t_starve_the_stroke_on_opengl() {
+        use super::{DRY_LEAST, PACED_MOST_MS, Seen, least_within, paced_most, seen_rate};
+        // (the worst the stroke trailed the pen, ms of its work; ms from the pen's end to all laid;
+        // the longest a render gave its stamps, ms of the GPU)
+        let model = |beside: bool, fixed: f64, gpu: f64, pen: f64| -> (f64, f64, f64) {
+            let drawn_ms = 3000.0;
+            let (mut t, mut last, mut waiting, mut held) = (0.0f64, 0.0f64, 0.0f64, 0u64);
+            let (mut rate, mut seen) = (None::<f64>, Seen::default());
+            let (mut worst, mut end, mut longest) = (0.0f64, f64::INFINITY, 0.0f64);
+            for k in 0..100_000u32 {
+                waiting += pen * (t.min(drawn_ms) - last.min(drawn_ms)).max(0.0);
+                last = t;
+                let queued = waiting as u64;
+                let most = match rate {
+                    None => u64::MAX,
+                    Some(r) => {
+                        let capped = if beside { seen.rate_beside(r) } else { r };
+                        paced_most(r, queued, held, least_within(DRY_LEAST, Some(capped)))
+                    }
+                };
+                let laid = queued.min(most);
+                waiting -= laid as f64;
+                held = queued - laid;
+                // (a tenth faster or slower, render to render)
+                let wobble = 1.0 + 0.1 * f64::from(k % 5) / 4.0 - 0.05;
+                let work_ms = laid as f64 / gpu * wobble;
+                let took = (fixed + work_ms).max(1000.0 / 60.0);
+                longest = longest.max(work_ms);
+                worst = worst.max(waiting / pen);
+                if laid > 0 {
+                    rate = Some(seen_rate(laid, took));
+                    seen.add(laid, took);
+                }
+                t += took;
+                if t >= drawn_ms && waiting < 1.0 {
+                    end = t - drawn_ms;
+                    break;
+                }
+            }
+            (worst, end, longest)
+        };
+        // a big brush built up by its rule on a Mali-G68's OpenGL ES: 250 ms a render of its own, its
+        // stamps at 50k work a ms, the pen's at 1k a ms (some 60 stamps a second of 16k work each)
+        let (old_worst, old_end, _) = model(false, 250.0, 50_000.0, 1_000.0);
+        let (worst, end, longest) = model(true, 250.0, 50_000.0, 1_000.0);
+        println!(
+            "a render's own while most of it: the stroke trailed the pen by {old_worst:.0} ms at worst before \
+             ({old_end:.0} ms to lay after it), {worst:.0} ms now ({end:.0} ms); the longest render's stamps \
+             {longest:.0} ms of the GPU"
+        );
+        assert!(old_worst > 2000.0, "the rate alone kept up? {old_worst:.0} ms");
+        assert!(worst <= 3.0 * (250.0 + PACED_MOST_MS), "trailed by {worst:.0} ms");
+        assert!(end <= 3.0 * (250.0 + PACED_MOST_MS), "{end:.0} ms to lay after the pen");
+        assert!(longest <= 2.0 * PACED_MOST_MS, "a render's stamps took {longest:.0} ms of the GPU");
+        // stamps slow themselves (25 ms a stamp of 50k work), the pen's far past what the GPU gets
+        // through: the stroke falls behind, but no render gives its stamps much more than its share
+        // (one may lay twice what the one before laid, where the renders before laid alike, to tell
+        // the work's pace: 352 ms of the GPU at most, 195 ms without)
+        for beside in [false, true] {
+            let (worst, _, longest) = model(beside, 20.0, 2_000.0, 20_000.0);
+            println!("stamps slow themselves ({beside}): trailed {worst:.0} ms, the longest {longest:.0} ms");
+            assert!(longest <= 2.5 * PACED_MOST_MS, "a render's stamps took {longest:.0} ms of the GPU");
+            assert!(worst > 1000.0, "kept up with stamps too slow?");
+        }
     }
 
     /// A stroke's stamps paced as renders lay them (see `paced_most` and `seen_rate`) on a model of

@@ -1045,8 +1045,10 @@ impl CanvasSession {
         };
         let per_lot = (read_after_lock() / bytes.max(1)).max(1);
         for lot in ids.chunks(per_lot) {
-            // the buffers the lot is copied into made before its hold
+            // the buffers the lot is copied into made before its hold, and the GPU's work for the
+            // frames got through first, the canvas let go (the lot's copies would wait behind it)
             gpu.keep_readbacks(bytes as u64, lot.len());
+            self.shared.await_gpu(crate::FRAMES_LAY_MOST);
             let reads = {
                 let st = self.shared.lock();
                 let Some(canvas) = st.canvas.as_ref() else { return Ok(()) };

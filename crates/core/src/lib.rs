@@ -153,6 +153,8 @@ mod sharp;
 mod side_bar;
 mod side_slider;
 #[cfg(test)]
+mod slow_gpu_hold_tests;
+#[cfg(test)]
 mod slow_gpu_tests;
 mod sound_file;
 #[cfg(test)]
@@ -1077,6 +1079,32 @@ impl State {
         !self.hidden && self.frame_drawn_at.is_some_and(|at| at.elapsed() < FRAMES_HELD_UP)
     }
 
+    /// Lets go of the GPU memory kept only to make later work quicker (see
+    /// [`CanvasSession::trim_memory`]).
+    pub(crate) fn trim_memory_now(&mut self) {
+        if let Some(canvas) = self.canvas.as_mut() {
+            canvas.let_go_of_spares();
+        }
+        self.preview = None;
+        if let Some(gpu) = self.gpu.as_ref() {
+            gpu.let_go_of_kept_buffers();
+        }
+    }
+
+    /// Whether frames are being drawn and the GPU is still at work sent so far (looked at, never
+    /// waited on): a read or a save beside them waits for it with the canvas let go.
+    pub(crate) fn gpu_behind_frames(&self) -> bool {
+        self.frames_drawn() && self.gpu.as_ref().is_some_and(|g| !g.idle())
+    }
+
+    /// Whether frames are being drawn and a stroke's stamps are queued for the next of them: a read
+    /// or a save beside them (a render that shows nothing) would lay them all at once, unpaced,
+    /// while the frame waits for the GPU (see `frame_loop::COALESCE_MOST`). A thumbnail's read did,
+    /// the canvas held half a second on a slow GPU, the touches waiting.
+    pub(crate) fn stamps_for_frames(&self) -> bool {
+        self.frames_drawn() && self.canvas.as_deref().is_some_and(procraft_gpu::Canvas::stroke_stamps_queued)
+    }
+
     /// Whether the frames, being drawn, have work to lay a share at a time (see
     /// [`procraft_gpu::Canvas::lays_over_frames`]), an open shape's stroke they are still laying among
     /// it (laid again as it is let go, which a read beside the frames laid at once: a heavy brush's,
@@ -1924,6 +1952,9 @@ pub(crate) struct Shared {
     /// [`CanvasSession::stroke_add`]).
     queued: parking_lot::Mutex<QueuedInput>,
     input_queued: std::sync::atomic::AtomicBool,
+    /// The memory kept only to make later work quicker is to be let go by the next frame: asked for
+    /// while something held the canvas (see [`CanvasSession::trim_memory`]).
+    pub(crate) trim_wanted: std::sync::atomic::AtomicBool,
     /// The touches' input kept while something held the canvas a while, to be taken in order once
     /// it is free, and whether input is so kept at all (on the tablets, whose app's thread must
     /// never wait long: see `touch/mail.rs`).
@@ -2034,6 +2065,12 @@ impl Shared {
     /// out: see `touch/mail.rs`). Taken and let go at once.
     pub(crate) fn free_soon(&self, wait: std::time::Duration) -> bool {
         !self.state.is_locked() || self.lock_soon(wait).is_some()
+    }
+
+    /// Whether something holds the lock now: for tests.
+    #[cfg(test)]
+    pub(crate) fn state_locked(&self) -> bool {
+        self.state.is_locked()
     }
 
     /// The lock, if it is free or comes free within `wait` (see [`Shared::free_soon`]).
@@ -2259,7 +2296,11 @@ impl Shared {
     /// lays all of it at once, and a heavy brush's stroke on a phone's GPU took seconds so: a
     /// thumbnail's read after a stroke held the canvas 13 s, and the app's thread waiting on it was
     /// ended as not responding), and gives the picture as it last showed ([`State::composite_shown`])
-    /// or none: never a layer half laid again, nor a composite never made.
+    /// or none: never a layer half laid again, nor a composite never made. Taken too once the
+    /// GPU has got through what the frames sent it (or the wait runs out): the read's own work
+    /// would wait its turn behind theirs, and its copy back, started under the lock, queued behind
+    /// them (on a slow GPU's OpenGL ES the driver can hold the call that sends it until there is
+    /// room).
     #[track_caller]
     pub(crate) fn lock_beside_frames(&self) -> (parking_lot::MutexGuard<'_, State>, bool) {
         let at = std::panic::Location::caller();
@@ -2271,11 +2312,12 @@ impl Shared {
             self.holder.took(at);
             // (on the thread that draws the frames, as the desktop's reads are, none come
             // meanwhile: it lays what is left itself, as ever)
-            if !guard.paced_work_waiting() || guard.frame_thread == Some(here) {
+            if guard.frame_thread == Some(here) {
                 return (guard, true);
             }
-            if std::time::Instant::now() >= until {
-                return (guard, false);
+            let laid = !guard.paced_work_waiting() && !guard.stamps_for_frames();
+            if (laid && !guard.gpu_behind_frames()) || std::time::Instant::now() >= until {
+                return (guard, laid);
             }
             drop(guard);
             std::thread::sleep(std::time::Duration::from_millis(4));
@@ -2290,13 +2332,28 @@ impl Shared {
         self.read_wait_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Waits, the canvas let go, while frames are being drawn and the GPU is still at their work
+    /// (see [`State::gpu_behind_frames`]), for at most `most`: for a thread of the session's own
+    /// about to send the GPU work of its own (a save's copies back), never the app's.
+    pub(crate) fn await_gpu(&self, most: std::time::Duration) {
+        let until = std::time::Instant::now() + most;
+        while std::time::Instant::now() < until && self.lock().gpu_behind_frames() {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+
     /// Whether nothing is under way that a save would cut short ([`State::idle`]) and the frames,
     /// while they are drawn, have nothing to lay a share at a time (which a render that shows
     /// nothing, as a save's does, would lay at once, the frames and touches waiting on it). A
     /// short hold.
     pub(crate) fn quiet(&self) -> bool {
         let st = self.lock();
-        st.idle() && !(st.frames_drawn() && st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames))
+        // (nor while the GPU is still at what the frames sent it: the save's reads would wait their
+        // turn behind it, the first of them under the lock)
+        st.idle()
+            && !(st.frames_drawn() && st.canvas.as_deref().is_some_and(procraft_gpu::Canvas::lays_over_frames))
+            && !st.gpu_behind_frames()
+            && !st.stamps_for_frames()
     }
 
     /// The lock, taken once the canvas has finished remaking its caches (made a render at a
@@ -2836,6 +2893,7 @@ impl CanvasSession {
                 nudge: Arc::new(activity::Nudge::default()),
                 queued: parking_lot::Mutex::new(QueuedInput::default()),
                 input_queued: std::sync::atomic::AtomicBool::new(false),
+                trim_wanted: std::sync::atomic::AtomicBool::new(false),
                 touch_mail: parking_lot::Mutex::new(touch::mail::Mail::default()),
                 touch_mail_on: std::sync::atomic::AtomicBool::new(cfg!(all(
                     any(target_os = "android", target_os = "ios"),

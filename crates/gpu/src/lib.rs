@@ -17,6 +17,7 @@ mod lighting;
 mod placed;
 mod scene;
 mod sent;
+mod slow_model;
 mod sphere;
 // (naga's SPIR-V writer comes with the Vulkan backend, which Apple's systems go without)
 #[cfg(test)]
@@ -24,6 +25,8 @@ mod sphere;
 mod spirv_shapes;
 mod stale;
 
+#[doc(hidden)]
+pub use slow_model::{SlowModel, model_slow};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -126,6 +129,9 @@ fn caught<T>(call: impl FnOnce() -> T) -> std::thread::Result<T> {
 pub fn poll(device: &wgpu::Device, how: wgpu::PollType) -> Result<wgpu::PollStatus, GpuError> {
     let waits = matches!(how, wgpu::PollType::Wait { .. });
     let began = std::time::Instant::now();
+    if waits {
+        slow_model::wait(device, &how);
+    }
     let polled = poll_as(device, how);
     if waits {
         WAITED_HERE.with(|waited| waited.set(waited.get().saturating_add(began.elapsed())));
@@ -503,9 +509,10 @@ pub struct Gpu {
 }
 
 /// Work sent to the GPU, looked at for whether it is done without waiting on it (see
-/// [`Gpu::sent`], [`Gpu::finished`]).
+/// [`Gpu::sent`], [`Gpu::finished`]); and, a slow GPU being modelled (see `slow_model.rs`), when
+/// that one is done with it.
 #[derive(Clone, Debug)]
-pub struct Sent(Arc<AtomicBool>);
+pub struct Sent(Arc<AtomicBool>, Option<std::time::Instant>);
 
 /// Elsewhere there's no Direct3D 12 to choose a shader compiler for.
 #[cfg(not(windows))]
@@ -933,7 +940,7 @@ impl Gpu {
         let done = Arc::new(AtomicBool::new(false));
         let told = Arc::clone(&done);
         self.queue.on_submitted_work_done(move || told.store(true, Ordering::Release));
-        Sent(done)
+        Sent(done, slow_model::due(&self.device))
     }
 
     /// Whether the work `sent` is done, looked at by a poll that waits for nothing: wgpu's wait of
@@ -944,6 +951,9 @@ impl Gpu {
     /// the GPU got through each render's stamps; the window's frames did, and the renderer stopped
     /// (#412).
     pub fn finished(&self, sent: &Sent) -> bool {
+        if sent.1.is_some_and(|at| at > std::time::Instant::now()) {
+            return false;
+        }
         if !sent.0.load(Ordering::Acquire) {
             let _ = poll(&self.device, wgpu::PollType::Poll);
         }
@@ -955,7 +965,9 @@ impl Gpu {
     /// the work sent, as another thread sends more, can find the newest not yet tracked, and wgpu
     /// then panics in its poll (on the render thread, which stopped the renderer).
     pub fn idle(&self) -> bool {
-        self.is_lost() || matches!(poll(&self.device, wgpu::PollType::Poll), Ok(wgpu::PollStatus::QueueEmpty))
+        self.is_lost()
+            || (!slow_model::busy(&self.device)
+                && matches!(poll(&self.device, wgpu::PollType::Poll), Ok(wgpu::PollStatus::QueueEmpty)))
     }
 
     /// When the device was lost, if it has been (as its driver told it, which can be before the

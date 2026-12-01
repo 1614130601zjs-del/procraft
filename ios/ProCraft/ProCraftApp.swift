@@ -145,7 +145,8 @@ final class OpenCanvas {
                         "activity",
                         "\(front ? "away" : "in front") \(seconds) s: \(after.frames &- b.frames) frames drawn, "
                             + "\(after.wakeups &- b.wakeups) render wakeups, \(after.retries &- b.retries) retries, "
-                            + "\(after.autosaveLooks &- b.autosaveLooks) autosave looks"
+                            + "\(after.autosaveLooks &- b.autosaveLooks) autosave looks, "
+                            + "\(after.coalesced &- b.coalesced) frames waited for the GPU"
                     )
                 }
                 if let opened, OpenCanvas.shared.model === opened {

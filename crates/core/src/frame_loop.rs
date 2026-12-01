@@ -42,7 +42,24 @@ pub(crate) trait Screen {
     fn gpu_idle(&mut self) -> bool {
         true
     }
+
+    /// Whether the GPU is still at the work sent up to the last frame shown (looked at, never
+    /// waited on): the next frame waits for it, the canvas let go meanwhile (see [`COALESCE_MOST`]).
+    fn behind(&mut self) -> bool {
+        false
+    }
 }
+
+/// The longest a frame waits for the GPU to get through the frame before it (and all sent with it):
+/// while it waits, the canvas is free (touches, the interface, a save go on), and whatever comes is
+/// taken by the frame once the GPU is done, one frame however much came. Drawn at once instead, on
+/// a GPU seconds behind, each frame's work queued behind the last, and the canvas was held while a
+/// frame's own work waited its turn (2 to 5 s on a tablet's Mali on OpenGL ES). Past this the frame
+/// is drawn all the same (a GPU that never finishes is lost, and said so elsewhere).
+const COALESCE_MOST: Duration = Duration::from_secs(3);
+
+/// How often a frame waiting for the GPU looks at it again (a frame asked for wakes it sooner).
+const BEHIND_LOOK_EVERY: Duration = Duration::from_millis(1);
 
 /// Frames resting this long (none wanted) are timed to the refreshes again after missing too many
 /// latches (see [`Pacer::strained`]).
@@ -131,7 +148,11 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
     let mut suboptimal_at: Option<(u32, u32)> = None;
     // frames timed to the screen's refreshes where they are told
     let mut pacer = Pacer::default();
+    // since when the frame to draw has waited for the GPU to get through the one before
+    let mut coalescing: Option<Instant> = None;
     loop {
+        // whether this frame waited for the GPU to get through the one before
+        let waited_for_gpu: bool;
         // the frame planned to the refreshes, if they are told
         let mut planned: Option<(Timeline, Plan)> = None;
         let (size, reconfigure, wants_wide) = {
@@ -223,7 +244,22 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 };
                 match next {
                     Some(at) if !st.stop && Instant::now() < at => _ = shared.wake.wait_until(&mut st, at),
-                    _ => break,
+                    // the GPU still at the frame before: this one waits, the canvas let go, and
+                    // takes all that came meanwhile (see `COALESCE_MOST`)
+                    _ if !st.stop
+                        && screen.behind()
+                        && coalescing.get_or_insert_with(Instant::now).elapsed() < COALESCE_MOST =>
+                    {
+                        _ = shared.wake.wait_for(&mut st, BEHIND_LOOK_EVERY);
+                    }
+                    _ => {
+                        let waited = coalescing.take().is_some();
+                        if waited {
+                            Counts::add(&shared.counts.coalesced);
+                        }
+                        waited_for_gpu = waited;
+                        break;
+                    }
                 }
             }
             last_frame = Some(Instant::now());
@@ -298,13 +334,27 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 continue;
             }
             // the pen input that came while the canvas was held goes in this frame, as do the
-            // frosted panels told meanwhile
+            // frosted panels told meanwhile, and the memory asked to be let go
+            if shared.trim_wanted.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                st.trim_memory_now();
+            }
+            #[cfg(test)]
+            let input_began = Instant::now();
             shared.take_queued_input(st);
+            #[cfg(test)]
+            let input_took = input_began.elapsed();
             shared.take_glass(st);
+            if let Some(canvas) = st.canvas.as_mut() {
+                canvas.frame_waited_for_gpu(waited_for_gpu);
+            }
             // the input this frame shows, timed to its being shown (see `log_notes::Pace`)
             inked = crate::log_notes::ink_taken();
             let waited = procraft_gpu::gpu_waited_here();
+            #[cfg(test)]
+            let draw_began = Instant::now();
             st.draw_frame(&view, format, size, profile, started);
+            #[cfg(test)]
+            let draw_took = draw_began.elapsed();
             let waited = procraft_gpu::gpu_waited_here().saturating_sub(waited);
             shared.lands_on.note(st);
             shared.frame_notes.note(st);
@@ -315,6 +365,13 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             last_present = Some(now);
             // everything else waits on the lock meanwhile (said with what the frame drew with)
             let took = held.elapsed();
+            #[cfg(test)]
+            holds::note(
+                took,
+                waited,
+                (input_took, draw_took),
+                st.canvas.as_deref().map(procraft_gpu::Canvas::last_render),
+            );
             if took > SLOW_FRAME {
                 let note = shared.frame_notes.said(Instant::now());
                 log::warn!("{}{note}", slow_frame_line(took, waited));
@@ -373,6 +430,52 @@ fn retry(shared: &Shared, failures: &mut u32) {
 
 /// Asks in a row that gave nothing after which the log says so (once each run of them).
 const RETRIES_LOGGED: u32 = 50;
+
+/// The frames' holds of the canvas, for the tests: the longest, how much of it went on waiting for
+/// the GPU, and all of them together.
+#[cfg(test)]
+pub(crate) mod holds {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// The longest hold, its wait for the GPU, all the holds together, how many, and the strokes'
+    /// work their renders laid (see `procraft_gpu::RenderNote`).
+    pub(crate) type Holds = (Duration, Duration, Duration, u64, (u64, u64));
+
+    static HOLDS: Mutex<Holds> = Mutex::new((Duration::ZERO, Duration::ZERO, Duration::ZERO, 0, (0, 0)));
+
+    /// What the longest hold spent its while on and laid (see [`note`]).
+    static LONGEST: Mutex<String> = Mutex::new(String::new());
+
+    /// A frame's hold: how long it `took`, of which it `waited` for the GPU, and (`parts`) took the
+    /// input that came and drew; what its render laid.
+    pub(crate) fn note(
+        took: Duration,
+        waited: Duration,
+        parts: (Duration, Duration),
+        laid: Option<procraft_gpu::RenderNote>,
+    ) {
+        let mut h = HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if took > h.0 {
+            (h.0, h.1) = (took, waited);
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            let laid = laid.as_ref().map_or_else(String::new, |n| format!("; {n}"));
+            *LONGEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                format!("{:.0} ms taking the input, {:.0} ms drawing{laid}", ms(parts.0), ms(parts.1));
+        }
+        h.2 += took;
+        h.3 += 1;
+        let (in_place, dry) = laid.map_or((0, 0), |n| (n.in_place, n.dry));
+        h.4 = (h.4.0.saturating_add(in_place), h.4.1.saturating_add(dry));
+    }
+
+    /// What the frames held and laid since last asked (see [`Holds`]), and what the longest spent
+    /// its hold on.
+    pub(crate) fn take() -> (Holds, String) {
+        let longest = std::mem::take(&mut *LONGEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        (std::mem::take(&mut *HOLDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)), longest)
+    }
+}
 
 #[cfg(test)]
 mod tests {

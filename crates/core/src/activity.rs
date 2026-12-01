@@ -17,6 +17,8 @@ pub struct Activity {
     pub retries: u64,
     /// Times the autosave looked for changes to save.
     pub autosave_looks: u64,
+    /// Frames that waited for the GPU to get through the frame before (see `frame_loop.rs`).
+    pub coalesced: u64,
 }
 
 impl Activity {
@@ -27,6 +29,7 @@ impl Activity {
             wakeups: self.wakeups.saturating_sub(before.wakeups),
             retries: self.retries.saturating_sub(before.retries),
             autosave_looks: self.autosave_looks.saturating_sub(before.autosave_looks),
+            coalesced: self.coalesced.saturating_sub(before.coalesced),
         }
     }
 }
@@ -38,6 +41,7 @@ pub(crate) struct Counts {
     pub(crate) wakeups: AtomicU64,
     pub(crate) retries: AtomicU64,
     pub(crate) autosave_looks: AtomicU64,
+    pub(crate) coalesced: AtomicU64,
 }
 
 impl Counts {
@@ -51,6 +55,7 @@ impl Counts {
             wakeups: self.wakeups.load(Ordering::Relaxed),
             retries: self.retries.load(Ordering::Relaxed),
             autosave_looks: self.autosave_looks.load(Ordering::Relaxed),
+            coalesced: self.coalesced.load(Ordering::Relaxed),
         }
     }
 }
