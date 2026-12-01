@@ -1904,6 +1904,22 @@ private struct DiscPicker: View {
                 }
                 .onEnded { _ in onRing = nil }
         )
+        // a double-tap on the disc snaps the colour to the nearest of nine places: the middle and
+        // eight round the edge, 45° apart
+        .simultaneousGesture(
+            SpatialTapGesture(count: 2)
+                .onEnded { tap in
+                    let centre = CGPoint(x: left + across / 2, y: top + across / 2)
+                    let d = CGPoint(x: tap.location.x - centre.x, y: tap.location.y - centre.y)
+                    guard hypot(d.x, d.y) <= (radius + inner) / 2 else { return }
+                    let snapped = colourModelDiscSnap(
+                        model: .hsb, h: c.hue, s: c.saturation, t: c.brightness, u: Float(d.x / radius), v: Float(d.y / radius)
+                    )
+                    if snapped.count >= 3 {
+                        c.setHsv(c.hue, snapped[1], snapped[2])
+                    }
+                }
+        )
         .task(id: hue) {
             // the saturation/brightness disc for the hue, with a soft edge, as the core draws it
             if disc?.hue == hue {
@@ -2040,6 +2056,20 @@ private struct ModelDiscPicker: View {
                         }
                     }
                     .onEnded { _ in onRing = nil }
+            )
+            // a double-tap on the disc snaps the colour to the nearest of nine places: the middle
+            // and eight round the edge, 45° apart
+            .simultaneousGesture(
+                SpatialTapGesture(count: 2)
+                    .onEnded { tap in
+                        let centre = CGPoint(x: left + across / 2, y: top + across / 2)
+                        let d = CGPoint(x: tap.location.x - centre.x, y: tap.location.y - centre.y)
+                        guard hypot(d.x, d.y) <= (radius + inner) / 2 else { return }
+                        let was = m.coords()
+                        m.set(colourModelDiscSnap(
+                            model: model, h: was[0], s: was[1], t: was[2], u: Float(d.x / radius), v: Float(d.y / radius)
+                        ))
+                    }
             )
             if luma {
                 LumaSliders(m: m, coords: coords)

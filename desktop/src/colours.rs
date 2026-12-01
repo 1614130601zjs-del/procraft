@@ -1129,6 +1129,15 @@ impl Pickers {
                 *hsv = self.model.disc_pick(*hsv, [d.x / disc_radius, d.y / disc_radius]);
             }
         }
+        // a double-click (or double-tap) on the disc snaps the colour to the nearest of nine
+        // places: the middle and eight round the edge, 45° apart
+        if response.double_clicked()
+            && let Some(p) = response.interact_pointer_pos()
+            && (p - centre).length() <= (disc_radius + ring_inner) / 2.0
+        {
+            let d = p - centre;
+            *hsv = self.model.disc_snap(*hsv, [d.x / disc_radius, d.y / disc_radius]);
+        }
         if !response.is_pointer_button_down_on() {
             self.on_ring = None;
         }

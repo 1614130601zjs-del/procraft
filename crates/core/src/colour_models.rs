@@ -261,6 +261,23 @@ impl ColourModel {
         [coords[0], (x + 1.0) / 2.0, (1.0 - y) / 2.0]
     }
 
+    /// The colour a double-tap on the disc picker at `uv` picks (as [`Self::disc_pick`]), snapped:
+    /// its saturation and its third (brightness) each to the nearest half, so the nine places it
+    /// can land are the disc's middle and eight round its edge, a turn of 45° apart (white, the
+    /// full colour, black, and the halves between). HSY′'s wheel snaps likewise round its middle:
+    /// its turn to 45° and its distance out to a half.
+    pub fn disc_snap(self, coords: [f32; 3], [u, v]: [f32; 2]) -> [f32; 3] {
+        let half = |x: f32| (x * 2.0).round() / 2.0;
+        if self == ColourModel::Hsy {
+            let step = std::f32::consts::FRAC_PI_4;
+            let turn = (v.atan2(u) / step).round() * step;
+            let out = half(u.hypot(v).min(1.0));
+            return self.disc_pick(coords, [turn.cos() * out, turn.sin() * out]);
+        }
+        let [h, s, t] = self.disc_pick(coords, [u, v]);
+        [h, half(s).clamp(0.0, 1.0), half(t).clamp(0.0, 1.0)]
+    }
+
     /// What the disc's picture shows of the colour at `coords`, to tell when it is to be drawn
     /// again: its hue, or for HSY′'s wheel its linear luma.
     pub fn disc_key(self, coords: [f32; 3]) -> u32 {
@@ -596,6 +613,12 @@ pub fn colour_model_disc_pick(model: ColourModel, h: f32, s: f32, t: f32, u: f32
     model.disc_pick([h, s, t], [u, v]).to_vec()
 }
 
+/// [`ColourModel::disc_snap`] as three values.
+#[uniffi::export]
+pub fn colour_model_disc_snap(model: ColourModel, h: f32, s: f32, t: f32, u: f32, v: f32) -> Vec<f32> {
+    model.disc_snap([h, s, t], [u, v]).to_vec()
+}
+
 /// [`ColourModel::disc_key`].
 #[uniffi::export]
 pub fn colour_model_disc_key(model: ColourModel, h: f32, s: f32, t: f32) -> u32 {
@@ -852,6 +875,56 @@ fn srgb_to_okhsl(rgb: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
+    /// The tester's video of the reference's disc: double-taps land on nine places, the middle and
+    /// eight round the edge 45° apart, whichever is nearest where it was tapped: white top left,
+    /// the full colour top right, black at the bottom, and the halves between.
+    #[test]
+    fn a_double_tap_on_the_disc_snaps_to_nine_places_45_degrees_apart() {
+        use super::ColourModel;
+        let model = ColourModel::Hsb;
+        let hue = 0.08;
+        let mut landed = Vec::new();
+        for k in 0..64 {
+            // taps all over the disc, from its middle out past its edge
+            let (turn, out) = (k as f32 * 0.37, (k % 9) as f32 / 8.0 * 1.1);
+            let tap = [turn.cos() * out, turn.sin() * out];
+            let [h, s, b] = model.disc_snap([hue, 0.3, 0.6], tap);
+            assert_eq!(h, hue);
+            assert!([0.0, 0.5, 1.0].contains(&s) && [0.0, 0.5, 1.0].contains(&b), "{tap:?}: {s} {b}");
+            let [u, v] = model.disc_point([h, s, b]);
+            let place = if u.hypot(v) < 1e-3 { None } else { Some((v.atan2(u).to_degrees() / 45.0).round() as i32) };
+            if let Some(step) = place {
+                assert!((u.hypot(v) - 1.0).abs() < 1e-3, "on the edge: {u} {v}");
+                assert!((v.atan2(u).to_degrees() - 45.0 * step as f32).abs() < 0.01, "{u} {v}");
+            }
+            if !landed.contains(&place) {
+                landed.push(place);
+            }
+            // and it is the nearest of the nine to the tap
+            let tapped = model.disc_pick([hue, 0.3, 0.6], tap);
+            let nine: Vec<[f32; 2]> = [0.0, 0.5, 1.0].iter().flat_map(|&s| [0.0, 0.5, 1.0].map(|b| [s, b])).collect();
+            let nearest = nine
+                .iter()
+                .min_by(|a, c| {
+                    let d = |p: &[f32; 2]| (p[0] - tapped[1]).hypot(p[1] - tapped[2]);
+                    d(a).total_cmp(&d(c))
+                })
+                .copied();
+            let d = |p: [f32; 2]| (p[0] - tapped[1]).hypot(p[1] - tapped[2]);
+            assert!(nearest.is_some_and(|n| d(n) <= d([s, b]) + 1e-6), "{tap:?}");
+        }
+        assert_eq!(landed.len(), 9, "{landed:?}");
+        // white top left, the full colour top right, black at the bottom
+        let at = |deg: f32| {
+            let r = deg.to_radians();
+            model.disc_snap([hue, 0.3, 0.6], [0.95 * r.cos(), -0.95 * r.sin()])
+        };
+        assert_eq!(at(135.0), [hue, 0.0, 1.0]);
+        assert_eq!(at(45.0), [hue, 1.0, 1.0]);
+        assert_eq!(at(270.0), [hue, 0.5, 0.0]);
+        assert_eq!(model.disc_snap([hue, 0.3, 0.6], [0.05, -0.04]), [hue, 0.5, 0.5]);
+    }
+
     use super::*;
 
     fn near(a: [f32; 3], b: [f32; 3], by: f32) -> bool {
