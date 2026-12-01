@@ -170,3 +170,131 @@ fn dry_brush_streaks_as_its_thumbnail_does() {
     assert!((painted.len() as f32 / 69_559.0 - 1.0).abs() < 0.15, "{}", painted.len());
     assert!(strongest >= 240 && (mean / 124.4 - 1.0).abs() < 0.25, "{strongest} {mean}");
 }
+
+/// The pixels of `a` (`side` square) with any paint (3 of 255 or more) in pieces of their own (each
+/// touching the next, corners too): how many pieces, and how many of them are specks (three pixels
+/// or fewer).
+fn pieces(a: &[u8], side: usize) -> (usize, usize) {
+    let mut seen = vec![false; a.len()];
+    let (mut all, mut specks) = (0, 0);
+    for start in 0..a.len() {
+        if seen[start] || a[start] < 3 {
+            continue;
+        }
+        let (mut stack, mut size) = (vec![start], 0);
+        seen[start] = true;
+        while let Some(i) = stack.pop() {
+            size += 1;
+            let (x, y) = ((i % side) as i64, (i / side) as i64);
+            for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= side as i64 || ny >= side as i64 {
+                    continue;
+                }
+                let j = (ny * side as i64 + nx) as usize;
+                if !seen[j] && a[j] >= 3 {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            }
+        }
+        all += 1;
+        if size <= 3 {
+            specks += 1;
+        }
+    }
+    (all, specks)
+}
+
+/// A brush of thin strands squashed far by its roundness (a tester's fur, its shape's strands
+/// squashed to a twentieth of their width, read with improved or classic filtering), from the
+/// brush file `PROCRAFT_FUR_BRUSH` names (skipped without one, or without a GPU): a stamp of it
+/// lies in no more pieces, and shows no more specks, than the stamp worked out exactly (each
+/// pixel's share of the image, at 16 × 16 points a pixel), at a few sizes and turns. Read
+/// unfiltered its strands break into dots, as they should. Printed: pieces of paint and specks
+/// among them, laid and exact. (Read at the level its width needs, the stamps lay in 6, 9, 56 and
+/// 38 pieces, 51 and 31 specks turned; exactly, one piece each and no specks.)
+#[test]
+fn a_squashed_fur_shape_shows_no_more_specks_than_it_has() {
+    use procraft_engine::brushfile::{self, Texture};
+    use procraft_engine::document::Document;
+    use procraft_engine::geom::Vec2;
+    use procraft_engine::stroke::Stamp;
+    use procraft_gpu::{Canvas, Gpu, StrokeStyle, StrokeTool};
+    const QUAD_REACH: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let Some(path) = std::env::var_os("PROCRAFT_FUR_BRUSH") else { return };
+    let Ok(bytes) = std::fs::read(path) else { return };
+    let Ok(gpu) = Gpu::headless() else { return };
+    let file = brushfile::read(&bytes).expect("a brush file");
+    let Texture::Image { bytes: picture, inverted } = &file.shape else { panic!("no picture for its shape") };
+    let (w, h, channels, buf) = crate::brush_files::decode_picture(picture).expect("its shape");
+    let n = crate::brush_files::image_side(w.max(h));
+    let image = crate::brush_files::gray_square((w, h, channels), &buf, *inverted, n);
+    let roundness = file.settings.iter().find(|(k, _)| k == "roundness").map_or(1.0, |&(_, v)| v);
+    println!("its shape {w} x {h} read at {n}, roundness {roundness}");
+    let side = 900usize;
+    let mut wrong = Vec::new();
+    for (radius, angle) in [(150.0, 0.0), (400.0, 0.0), (300.0, 0.6), (250.0, 1.4)] {
+        let stamp =
+            Stamp { angle, roundness, ..Stamp::round(Vec2::new(side as f32 * 0.5, side as f32 * 0.5), radius, 1.0) };
+        let half = Vec2::new(radius + QUAD_REACH, radius * roundness + QUAD_REACH);
+        let (c, s) = (angle.cos(), angle.sin());
+        // the stamp worked out exactly: each pixel's share of the image under it
+        let texel = |p: Vec2| -> Option<f32> {
+            let d = p - stamp.center;
+            let local = Vec2::new(d.x * c + d.y * s, -d.x * s + d.y * c);
+            let (u, v) = (local.x / (2.0 * half.x) + 0.5, local.y / (2.0 * half.y) + 0.5);
+            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                return None;
+            }
+            let (x, y) = ((u * n as f32) as usize, (v * n as f32) as usize);
+            Some(f32::from(image[y.min(n - 1) * n + x.min(n - 1)]))
+        };
+        let exact: Vec<u8> = (0..side * side)
+            .map(|i| {
+                let corner = Vec2::new((i % side) as f32, (i / side) as f32);
+                // (pixels well clear of the quad have none)
+                let d = corner + Vec2::new(0.5, 0.5) - stamp.center;
+                let local = Vec2::new(d.x * c + d.y * s, -d.x * s + d.y * c);
+                if local.x.abs() > half.x + 1.0 || local.y.abs() > half.y + 1.0 {
+                    return 0;
+                }
+                let sum: f32 = (0..256)
+                    .filter_map(|k| {
+                        let at = Vec2::new(((k % 16) as f32 + 0.5) / 16.0, ((k / 16) as f32 + 0.5) / 16.0);
+                        texel(corner + at)
+                    })
+                    .sum();
+                (sum / 256.0).round() as u8
+            })
+            .collect();
+        let (exact_pieces, exact_specks) = pieces(&exact, side);
+        for (filtering, sharp, cap) in [("improved", false, 5.0), ("classic", false, 4.0), ("none", true, 5.0)] {
+            let mut doc = Document::new(side as u32, side as u32);
+            let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+            let mut style = StrokeStyle {
+                shape_sharp: sharp,
+                shape_lod_cap: cap,
+                ..StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0)
+            };
+            canvas.use_full_shape(&gpu, &mut style, 11, n as u32, &image);
+            canvas.begin_stroke(doc.current(), style);
+            canvas.add_stamps(&[stamp]);
+            canvas.end_stroke();
+            canvas.render(&gpu, &mut doc, None);
+            let laid: Vec<u8> =
+                canvas.read_layer(&gpu, doc.current()).unwrap().as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+            let (all, specks) = pieces(&laid, side);
+            println!(
+                "radius {radius:5.0} turned {angle:.1} {filtering:>8}: {all:6} pieces, {specks:6} specks; exactly {exact_pieces:6} and {exact_specks:6}"
+            );
+            if !sharp && (specks > exact_specks + (exact_specks / 10).max(10) || all > exact_pieces + 3) {
+                wrong.push(format!(
+                    "radius {radius} turned {angle} {filtering}: {all} pieces and {specks} specks, exactly {exact_pieces} and {exact_specks}"
+                ));
+            }
+        }
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

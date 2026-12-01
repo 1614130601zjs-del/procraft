@@ -79,9 +79,11 @@ fn fs_height(i: HeightOut) -> @location(0) vec4<f32> {
         let at = clamp(vec2<i32>(floor(uv * vec2<f32>(size))), vec2<i32>(0), size - 1);
         texel = textureLoad(shapes, at, layer, 0);
     } else {
+        // at the level the quad's narrower way needs, as a brush stamp's (see stamp.wgsl's
+        // `narrow_reach`)
         // (a brush file's own image is bigger than the brush images, by as many levels)
         let side = f32(textureDimensions(shapes).x);
-        let lod = clamp(log2(0.5 * side / (radius + QUAD_REACH)), 0.0, i.d.z + log2(side / 256.0));
+        let lod = clamp(log2(0.5 * side / (min(half.x, half.y) + QUAD_REACH)), 0.0, i.d.z + log2(side / 256.0));
         texel = textureSampleLevel(shapes, shape_smp, uv, layer, lod);
     }
     // a picture-like tip covers as far as it is opaque, its grey its own (premultiplied); a mask's

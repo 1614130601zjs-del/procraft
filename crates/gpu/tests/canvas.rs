@@ -1955,6 +1955,88 @@ fn every_adjustment_draws_and_changes_the_layer() {
     }
 }
 
+/// Noise's sliders as the adjustment gives them to the canvas (see the core's `adjust::noise`):
+/// `amount`, `scale`, `octaves` and `turbulence` 0..1, added to the layer.
+fn noise_filter(kind: u32, amount: f32, scale: f32, octaves: f32, turbulence: f32) -> procraft_gpu::Filter {
+    procraft_gpu::Filter::Noise {
+        amount: amount * 3.0 * 0.6,
+        frequency: 0.0000517 + 0.4564 * (scale - 1.0).powi(4),
+        octaves: (octaves * 4.0) as u32 + 1,
+        turbulence: turbulence * 0.32,
+        kind,
+        multi: false,
+        added: true,
+    }
+}
+
+/// A grey layer `side` square through `filter`: its red channel.
+fn noise_picture(gpu: &Gpu, side: u32, filter: procraft_gpu::Filter) -> Vec<f32> {
+    let mut doc = Document::new(side, side);
+    let mut canvas = Canvas::new(gpu, &doc).unwrap();
+    let layer = doc.current();
+    canvas.fill_layer(layer, [128, 128, 128]);
+    canvas.render(gpu, &mut doc, None);
+    canvas.begin_transform(layer);
+    canvas.set_filter(filter);
+    canvas.render(gpu, &mut doc, None);
+    let px = canvas.read_layer(gpu, layer).unwrap();
+    canvas.end_transform(false);
+    px.as_chunks::<4>().0.iter().map(|p| f32::from(p[0])).collect()
+}
+
+/// Noise's turbulence swirls the noise, in every kind and at one octave as at many: where each
+/// pixel's noise is read from moves, by about as much at the slider's least step as a pixel's worth
+/// of the noise's change, by more at its full; how strong the noise is and the layer's grey stay as
+/// they were. Nothing changes with no noise to swirl. Printed: the mean change of a pixel (0..255)
+/// from none to this turbulence, and the noise's spread with none and with it.
+#[test]
+fn noise_turbulence_swirls_every_kind_without_changing_how_strong_it_is() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let spread = |v: &[f32]| {
+        let m = mean(v);
+        (v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / v.len() as f32).sqrt()
+    };
+    let apart = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32;
+    let mut wrong = Vec::new();
+    println!("kind  scale  octaves  turbulence  mean |change|  spread (none -> this)");
+    // scale 40%, about 17 pixels a lump, the noise's statistics over many lumps; and the tester's
+    // 71%, about 300 pixels a lump, over a few
+    for (side, scale, many) in [(256, 0.4, true), (512, 0.71, false)] {
+        for kind in 0..3 {
+            for octaves in [0.0, 0.85] {
+                let still = noise_picture(&gpu, side, noise_filter(kind, 0.5, scale, octaves, 0.0));
+                for turbulence in [0.2, 1.0] {
+                    let swirled = noise_picture(&gpu, side, noise_filter(kind, 0.5, scale, octaves, turbulence));
+                    let change = apart(&still, &swirled);
+                    let (was, now) = (spread(&still), spread(&swirled));
+                    println!("{kind} {scale:6.2} {octaves:8.2} {turbulence:11.1} {change:14.2} {was:10.2} -> {now:.2}");
+                    let least = if turbulence < 0.5 { 1.0 } else { 4.0 };
+                    if change <= least {
+                        wrong.push(format!(
+                            "kind {kind} scale {scale} octaves {octaves} turbulence {turbulence}: {change}"
+                        ));
+                    }
+                    if many && (now / was - 1.0).abs() >= 0.25 {
+                        wrong.push(format!(
+                            "kind {kind} octaves {octaves} turbulence {turbulence}: spread {was} -> {now}"
+                        ));
+                    }
+                    if many && (mean(&swirled) - mean(&still)).abs() >= 0.25 * was {
+                        wrong.push(format!("kind {kind} octaves {octaves} turbulence {turbulence}: grey moved"));
+                    }
+                }
+            }
+            let none = noise_picture(&gpu, side, noise_filter(kind, 0.0, scale, 0.85, 0.0));
+            let swirled = noise_picture(&gpu, side, noise_filter(kind, 0.0, scale, 0.85, 1.0));
+            assert_eq!(none, swirled);
+            assert!(none.iter().all(|&g| g == 128.0));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_zoom_blur_with_an_arrow_streaks_only_what_lies_ahead_of_its_centre() {
     use procraft_gpu::Filter;
@@ -5083,6 +5165,188 @@ fn a_shape_at_its_own_size_stays_sharp_where_the_brush_images_would_be_magnified
         let (sharp, magnified) = (row(wet_pull, true), row(wet_pull, false));
         assert!(magnified > 300 && sharp * 3 < magnified, "{wet_pull:?}: {sharp} {magnified}");
     }
+}
+
+/// Strands of fur over an image `SIDE` square: lines `STRAND_WIDTH` texels wide, `STRAND_GAP` apart
+/// across, leaning `STRAND_LEAN` across for each texel down (a little off upright).
+const SIDE: usize = 1024;
+const STRAND_WIDTH: f32 = 3.0;
+const STRAND_GAP: f32 = 64.0;
+const STRAND_LEAN: f32 = 0.36;
+
+fn fur_strands() -> Vec<u8> {
+    (0..SIDE * SIDE)
+        .map(|i| {
+            let (x, y) = ((i % SIDE) as f32 + 0.5, (i / SIDE) as f32 + 0.5);
+            if (x - y * STRAND_LEAN).rem_euclid(STRAND_GAP) < STRAND_WIDTH { 255 } else { 0 }
+        })
+        .collect()
+}
+
+/// One stamp of [`fur_strands`] at `center`, `radius` across and squashed to `roundness`, turned
+/// `angle`, laid by the stamp pipeline or as wet paint: the layer's coverage, 0..255.
+fn fur_stamp(gpu: &Gpu, side: u32, stamp: Stamp, wet: bool, filtering: u32) -> Vec<u8> {
+    let mut doc = Document::new(side, side);
+    let mut canvas = Canvas::new(gpu, &doc).unwrap();
+    let (stamp_sharp, cap) = match filtering {
+        0 => (true, 5.0),
+        1 => (false, 4.0),
+        _ => (false, 5.0),
+    };
+    let mut style = StrokeStyle {
+        shape_sharp: stamp_sharp,
+        shape_lod_cap: cap,
+        wet_pull: wet.then_some(0.5),
+        dilution: 0.0,
+        load: 1.0,
+        ..style(StrokeTool::Paint, 1.0)
+    };
+    canvas.use_full_shape(gpu, &mut style, 7, SIDE as u32, &fur_strands());
+    canvas.begin_stroke(doc.current(), style);
+    canvas.add_stamps(&[stamp]);
+    canvas.end_stroke();
+    canvas.render(gpu, &mut doc, None);
+    canvas.read_layer(gpu, doc.current()).unwrap().as_chunks::<4>().0.iter().map(|p| p[3]).collect()
+}
+
+/// What a strand of a [`fur_stamp`] shows along it, at the pixels it passes through (half a pixel's
+/// steps, the stamp's edges left out): how many dashes it breaks into (runs of pixels with more than
+/// a quarter of the strand's mean paint), how blotchy it is (the paint's spread over its mean) and
+/// its mean paint (0..255).
+#[derive(Clone, Copy, Default)]
+struct Along {
+    dashes: f32,
+    blotchy: f32,
+    paint: f32,
+}
+
+/// [`Along`] for the GPU's `coverage` of a [`fur_stamp`] (canvas `side` square), and for the stamp
+/// worked out exactly (each pixel's share of strands, 16 × 16 points a pixel), each the strands'
+/// mean; and how many strands, those wholly inside the stamp.
+fn strands_along(coverage: &[u8], side: u32, stamp: &Stamp) -> (Along, Along, usize) {
+    const QUAD_REACH: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let half = Vec2::new(stamp.radius + QUAD_REACH, stamp.radius * stamp.roundness + QUAD_REACH);
+    let (c, s) = (stamp.angle.cos(), stamp.angle.sin());
+    let n = SIDE as f32;
+    // a texel place (across, down) of the image to the canvas point it is drawn at, and back
+    let to_canvas = |u: f32, v: f32| {
+        let local = Vec2::new((u / n - 0.5) * 2.0 * half.x, (v / n - 0.5) * 2.0 * half.y);
+        stamp.center + Vec2::new(local.x * c - local.y * s, local.x * s + local.y * c)
+    };
+    let to_image = |p: Vec2| {
+        let d = p - stamp.center;
+        let local = Vec2::new(d.x * c + d.y * s, -d.x * s + d.y * c);
+        ((local.x / (2.0 * half.x) + 0.5) * n, (local.y / (2.0 * half.y) + 0.5) * n)
+    };
+    let exact = |x: i64, y: i64| -> f32 {
+        let mut on = 0;
+        for k in 0..256 {
+            let p = Vec2::new(
+                x as f32 + (k % 16) as f32 / 16.0 + 1.0 / 32.0,
+                y as f32 + (k / 16) as f32 / 16.0 + 1.0 / 32.0,
+            );
+            let (u, v) = to_image(p);
+            if (0.0..n).contains(&u)
+                && (0.0..n).contains(&v)
+                && (u - v * STRAND_LEAN).rem_euclid(STRAND_GAP) < STRAND_WIDTH
+            {
+                on += 1;
+            }
+        }
+        on as f32 / 256.0 * 255.0
+    };
+    let along = |values: &[f32]| {
+        let mean = values.iter().sum::<f32>() / values.len().max(1) as f32;
+        let spread = (values.iter().map(|a| (a - mean) * (a - mean)).sum::<f32>() / values.len().max(1) as f32).sqrt();
+        let (mut runs, mut on) = (0, false);
+        for &a in values {
+            if a > 0.25 * mean && !on {
+                runs += 1;
+            }
+            on = a > 0.25 * mean;
+        }
+        Along { dashes: runs as f32, blotchy: spread / mean.max(1e-3), paint: mean }
+    };
+    // the image's steps down a strand that move half a pixel along it on the canvas
+    let step = 0.5 / (STRAND_LEAN * 2.0 * half.x / n).hypot(2.0 * half.y / n);
+    let (mut gpu, mut truth, mut strands) = (Along::default(), Along::default(), 0usize);
+    let mut first = STRAND_WIDTH * 0.5;
+    while first < n {
+        // (wholly inside the image from its top to its bottom)
+        if first + n * STRAND_LEAN < n {
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            let mut v = 0.05 * n;
+            while v < 0.95 * n {
+                let p = to_canvas(first + v * STRAND_LEAN, v);
+                let (x, y) = (p.x.floor() as i64, p.y.floor() as i64);
+                if (0..i64::from(side)).contains(&x) && (0..i64::from(side)).contains(&y) {
+                    got.push(f32::from(coverage[(y * i64::from(side) + x) as usize]));
+                    want.push(exact(x, y));
+                }
+                v += step;
+            }
+            for (sum, one) in [(&mut gpu, along(&got)), (&mut truth, along(&want))] {
+                sum.dashes += one.dashes;
+                sum.blotchy += one.blotchy;
+                sum.paint += one.paint;
+            }
+            strands += 1;
+        }
+        first += STRAND_GAP;
+    }
+    let mean = |a: Along| {
+        let k = strands.max(1) as f32;
+        Along { dashes: a.dashes / k, blotchy: a.blotchy / k, paint: a.paint / k }
+    };
+    (mean(gpu), mean(truth), strands)
+}
+
+/// A brush's shape squashed by its roundness is read from the mip level its squeezed height needs,
+/// not the one its width needs: its thin strands stay whole lines (fainter, as thin as they are)
+/// rather than breaking into dashes and dots, dry or wet, however the stamp is turned, and no
+/// blotchier along them than the stamp worked out exactly. Read unfiltered they break up, as they
+/// should. The strands keep their paint: as much ink as the image's share of strands over the
+/// stamp's square. (Read at its width's level, a stamp squashed to a twentieth, as a fur brush's,
+/// broke each strand into 28 dashes, blotchy 1.45 against exactly 0.24; to an eighth, into 20; to
+/// a fifth, into 11.)
+#[test]
+fn a_squashed_shape_s_thin_strands_stay_whole_lines() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let side = 320u32;
+    let mut wrong = Vec::new();
+    println!("roundness angle   wet filtering | dashes blotchy paint | exact: dashes blotchy paint | ink / image's");
+    for (roundness, angle) in [(0.05, 0.2), (0.12, 0.0), (0.2, 0.6), (0.35, -1.2), (1.0, 0.3)] {
+        let stamp =
+            Stamp { angle, roundness, ..Stamp::round(Vec2::new(side as f32 * 0.5, side as f32 * 0.5), 120.0, 1.0) };
+        for wet in [false, true] {
+            for filtering in [2, 1, 0] {
+                let coverage = fur_stamp(&gpu, side, stamp, wet, filtering);
+                let (got, exact, strands) = strands_along(&coverage, side, &stamp);
+                let ink: f64 = coverage.iter().map(|&a| f64::from(a) / 255.0).sum();
+                let reach = std::f64::consts::FRAC_1_SQRT_2;
+                let quad = 4.0 * (120.0 + reach) * (120.0 * f64::from(roundness) + reach);
+                let share = ink / (quad * f64::from(STRAND_WIDTH / STRAND_GAP));
+                println!(
+                    "{roundness:9.2} {angle:5.1} {wet:5} {filtering:9} | {:6.2} {:7.2} {:5.1} | {:13.2} {:7.2} {:5.1} | {share:5.2}",
+                    got.dashes, got.blotchy, got.paint, exact.dashes, exact.blotchy, exact.paint
+                );
+                assert!(strands >= 8, "{strands} strands followed");
+                if filtering > 0 && (got.dashes > 1.2 || got.blotchy > exact.blotchy * 1.25) {
+                    wrong.push(format!(
+                        "roundness {roundness} angle {angle} wet {wet} filtering {filtering}: {} dashes a strand, blotchy {} (exactly {})",
+                        got.dashes, got.blotchy, exact.blotchy
+                    ));
+                }
+                // (wet paint lays less than all of its load)
+                let least = if wet { 0.5 } else { 0.85 };
+                if filtering > 0 && !(least..1.15).contains(&share) {
+                    wrong.push(format!("roundness {roundness} angle {angle} wet {wet}: ink {share}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Work a render holds back (no more of a stroke's stamps than it takes at once) is laid by renders

@@ -192,32 +192,41 @@ fn shaped_noise(p: vec2<f32>, seed: f32) -> f32 {
     return n;
 }
 
-// fractal noise at p for channel seed s: a.y frequency per pixel, a.z octaves, a.w turbulence
+// fractal noise at p (in units of its coarsest lumps) for channel seed s: a.z octaves, each twice
+// as fine as the one before and half as strong
 fn fractal(p: vec2<f32>, s: f32) -> f32 {
     var total = 0.0;
     var weight = 1.0;
     var sum = 0.0;
-    var freq = fu.a.y;
+    var at = p;
     let octaves = i32(fu.a.z);
     for (var o = 0; o < octaves; o++) {
-        total += shaped_noise(p * freq, f32(o) + s) * weight;
+        total += shaped_noise(at, f32(o) + s) * weight;
         sum += weight;
-        weight *= 0.5 + fu.a.w;
-        freq *= 2.0;
+        weight *= 0.5;
+        at *= 2.0;
     }
     return total / max(sum, 1e-4);
 }
 
-// fractal noise over the colour: a.x amount; b.x the kind, b.y 1 for each channel its own, b.z 1
-// to add it (else mixed in)
+// fractal noise over the colour: a.x amount, a.y frequency per pixel, a.w turbulence (how far a
+// noise of its own, twice as fine, moves where each pixel's noise is read from, in lumps); b.x
+// the kind, b.y 1 for each channel its own, b.z 1 to add it (else mixed in)
 @fragment
 fn fs_noise(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let i = vec2<i32>(pos.xy);
     let c = textureLoad(src, i, 0);
-    let one = fractal(pos.xy, 0.0);
+    var p = pos.xy * fu.a.y;
+    if (fu.a.w > 0.0) {
+        // turbulence: where each pixel's noise is read from moved by a noise of its own, twice as
+        // fine, as far as a.w says (that noise, about 0.7 at most either way, made about 1)
+        let swirl = vec2<f32>(lattice_noise(p * 2.0, 101.0), lattice_noise(p * 2.0, 211.0));
+        p += swirl * 1.4 * fu.a.w;
+    }
+    let one = fractal(p, 0.0);
     var n = vec3<f32>(one);
     if (fu.b.y > 0.5) {
-        n = vec3<f32>(one, fractal(pos.xy, 17.0), fractal(pos.xy, 31.0));
+        n = vec3<f32>(one, fractal(p, 17.0), fractal(p, 31.0));
     }
     // billows and ridges are 0..1: centred, so adding them both lightens and darkens
     if (fu.b.x > 0.5) {

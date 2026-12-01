@@ -627,9 +627,11 @@ fn mask(d: Dab, t: vec2<f32>) -> f32 {
         let texel = textureLoad(shapes, at, d.shape, 0);
         return select(texel.r, texel.a, st.tip_kind > 0u);
     }
+    // at the level the quad's narrower way needs, as a brush stamp's (see stamp.wgsl's
+    // `narrow_reach`)
     // (a brush file's own image is bigger than the brush images, by as many levels)
     let side = f32(textureDimensions(shapes).x);
-    let lod = clamp(log2(0.5 * side / (d.radius + QUAD_REACH)), 0.0, st.shape_lod_cap + log2(side / 256.0));
+    let lod = clamp(log2(0.5 * side / (min(half.x, half.y) + QUAD_REACH)), 0.0, st.shape_lod_cap + log2(side / 256.0));
     let texel = textureSampleLevel(shapes, shape_smp, uv, d.shape, lod);
     return select(texel.r, texel.a, st.tip_kind > 0u);
 }

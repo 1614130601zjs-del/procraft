@@ -71,6 +71,18 @@ fn vs_overlay(@builtin(vertex_index) vi: u32, inst: StampIn) -> Out {
     return o;
 }
 
+// How far a shape's quad reaches from its middle along its narrower way (canvas pixels), from its
+// radius `r` (half its width; the quad reaches QUAD_REACH past it) and how much of the quad the
+// stamp is across each way (`fill`, see `vs_overlay`): a stamp squashed by its roundness reads its
+// shape from the mip level its height needs, as stamp.wgsl's `narrow_reach` says.
+fn narrow_reach(r: f32, fill: vec2<f32>) -> f32 {
+    let wide = r + QUAD_REACH;
+    if (abs(fill.y) >= abs(fill.x)) {
+        return wide;
+    }
+    return min(wide, QUAD_REACH / max(1.0 - abs(fill.y), 1e-6));
+}
+
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let lo = c / 12.92;
     let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
@@ -93,7 +105,7 @@ fn fs_overlay(i: Out) -> @location(0) vec4<f32> {
         // as a stamp's: filling its quad, at the same mip level
         let uv = i.q * i.fill * 0.5 + 0.5;
         let side = f32(textureDimensions(shapes).x);
-        let lod = clamp(log2(0.5 * side / (r / zoom + QUAD_REACH)), 0.0, ou.shape_lod_cap + log2(side / 256.0));
+        let lod = clamp(log2(0.5 * side / narrow_reach(r / zoom, i.fill)), 0.0, ou.shape_lod_cap + log2(side / 256.0));
         let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
         a = select(0.0, textureSampleLevel(shapes, shape_smp, uv, ou.shape, lod).r, inside);
     }

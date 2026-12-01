@@ -74,7 +74,8 @@ pub(crate) fn perspective(centre: [f32; 2], kind: PerspectiveKind, amount: f32, 
 }
 
 /// Noise from its sliders (0..1): the amount reads three times as strong; the scale makes it
-/// coarser, the octaves add finer layers (one to five), the turbulence keeps more of each.
+/// coarser, the octaves add finer layers (one to five), the turbulence swirls it (up to a third of
+/// its lumps either way).
 fn noise(amount: f32, kind: NoiseKind, scale: f32, octaves: f32, turbulence: f32, multi: bool, added: bool) -> Filter {
     Filter::Noise {
         amount: amount * 3.0 * 0.6,

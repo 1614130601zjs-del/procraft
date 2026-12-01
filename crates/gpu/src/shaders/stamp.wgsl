@@ -220,6 +220,19 @@ fn tinted(c: vec3<f32>, t: vec4<f32>, brightness_add: f32) -> vec3<f32> {
     return from_hsb(vec3<f32>(fract(hsb.x + t.x), s, b));
 }
 
+// How far a shape's quad reaches from its middle along its narrower way (pixels), from its radius
+// `r` (half its width; the quad reaches QUAD_REACH past it) and how much of the quad the stamp is
+// across each way (`fill`, see `vs_stamp`): a stamp squashed by its roundness reads its shape from
+// the mip level its height needs, the level a GPU picks by the way its texels go by fastest. (Read
+// from the level its width needs, a squashed shape's thin strands broke into dashes and dots.)
+fn narrow_reach(r: f32, fill: vec2<f32>) -> f32 {
+    let wide = r + QUAD_REACH;
+    if (abs(fill.y) >= abs(fill.x)) {
+        return wide;
+    }
+    return min(wide, QUAD_REACH / max(1.0 - abs(fill.y), 1e-6));
+}
+
 // the shape image's texel under `uv`, unfiltered
 fn shape_texel(uv: vec2<f32>, layer: i32) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(shapes));
@@ -246,10 +259,10 @@ fn stamp_paint(i: StampOut) -> vec4<f32> {
     } else {
         // the shape fills the quad it is drawn on, which shows on a stamp a few pixels across
         let uv = i.q * i.fill * 0.5 + 0.5;
-        // the mip level that matches the quad's size on the canvas
+        // the mip level that matches the quad's size on the canvas, along its narrower way
         // (a brush file's own image is bigger than the brush images, by as many levels)
         let side = f32(textureDimensions(shapes).x);
-        let lod = clamp(log2(0.5 * side / (r + QUAD_REACH)), 0.0, su.shape_lod_cap + log2(side / 256.0));
+        let lod = clamp(log2(0.5 * side / narrow_reach(r, i.fill)), 0.0, su.shape_lod_cap + log2(side / 256.0));
         let inside = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
         var t = textureSampleLevel(shapes, shape_smp, uv, i.layer, lod);
         if (su.shape_sharp == 1u) {
