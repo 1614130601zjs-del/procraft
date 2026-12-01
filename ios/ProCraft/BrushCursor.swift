@@ -221,3 +221,55 @@ final class BrushCursorView: UIView {
         over.path = path
     }
 }
+
+/// The selection tool's mark where the Pencil (or the pointer) hovers while the tool is open, in
+/// place of the brush's outline: four short bars round a gap, as the core lays them out
+/// (`selectMarkSegments`), a thin dark line over a light edge so it shows on any colour.
+final class SelectMarkView: UIView {
+    private let under = CAShapeLayer()
+    private let over = CAShapeLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isOpaque = false
+        backgroundColor = .clear
+        isHidden = true
+        let path = CGMutablePath()
+        let bars = selectMarkSegments()
+        for i in stride(from: 0, to: bars.count - 3, by: 4) {
+            path.move(to: CGPoint(x: CGFloat(bars[i]), y: CGFloat(bars[i + 1])))
+            path.addLine(to: CGPoint(x: CGFloat(bars[i + 2]), y: CGFloat(bars[i + 3])))
+        }
+        under.strokeColor = UIColor(white: 1, alpha: 0.55).cgColor
+        under.lineWidth = 2.5
+        over.strokeColor = UIColor(white: 0, alpha: 0.55).cgColor
+        over.lineWidth = 1
+        for line in [under, over] {
+            line.path = path
+            line.fillColor = nil
+            layer.addSublayer(line)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("the mark is made in code")
+    }
+
+    /// Shows the mark pointing at `point` (points in this view), drawn at `pixels` a point.
+    func show(at point: CGPoint, pixels: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for line in [under, over] {
+            line.contentsScale = pixels
+            line.position = point
+        }
+        CATransaction.commit()
+        isHidden = false
+    }
+
+    func hide() {
+        isHidden = true
+    }
+}

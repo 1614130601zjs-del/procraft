@@ -194,6 +194,16 @@ impl CanvasSession {
             _ => t.pen.settled = 0.0,
         }
         t.pen.hover = hover;
+        // the selection tool open: an open freehand path's rope follows the pen
+        if t.selecting.is_some() {
+            let at = hover.map(|h| h.at());
+            if at != t.select_hover {
+                t.select_hover = at;
+                if !t.freehand.is_empty() {
+                    out.push(TouchCommand::FreehandChanged);
+                }
+            }
+        }
         self.squeeze_follows(&mut t, hover, &mut out);
         out
     }

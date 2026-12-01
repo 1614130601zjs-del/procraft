@@ -72,7 +72,8 @@ private struct ActionButtons: View {
         ActionButton(icon: PcIcons.adjustments, selected: model.panel == .adjustments || model.adjusting || model.recoloring, upright: upright) {
             model.toggle(.adjustments)
         }
-        ActionButton(icon: PcIcons.selection, selected: model.selecting, glyph: 33, upright: upright) {
+        // held, it selects again the selection last made
+        ActionButton(icon: PcIcons.selection, selected: model.selecting, glyph: 33, upright: upright, onHold: { model.reloadSelection() }) {
             model.toggleSelecting()
         }
         ActionButton(icon: PcIcons.transform, selected: model.transforming, glyph: 44, upright: upright) {
@@ -176,10 +177,11 @@ private struct ActionButton: View {
     let selected: Bool
     var glyph: CGFloat = 36
     var upright = false
+    var onHold: (() -> Void)?
     let action: () -> Void
 
     var body: some View {
-        ZStack {
+        let button = ZStack {
             Circle()
                 .fill(selected ? Pc.barGlyphSelected : Pc.actionDisc)
                 .frame(width: Pc.actionDiscSize, height: Pc.actionDiscSize)
@@ -190,6 +192,11 @@ private struct ActionButton: View {
         .frame(width: upright ? Pc.barButtonHeight : Pc.barButtonWidth, height: upright ? Pc.barButtonWidth : Pc.barButtonHeight)
         .contentShape(Rectangle())
         .onTapGesture(perform: action)
+        if let onHold {
+            button.onLongPressGesture(perform: onHold)
+        } else {
+            button
+        }
     }
 }
 

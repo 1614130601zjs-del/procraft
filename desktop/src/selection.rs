@@ -75,16 +75,6 @@ impl Selection {
     pub fn color_fill(&self) -> bool {
         self.color_fill
     }
-
-    /// The icon of how it selects now, for the pointer over the canvas.
-    pub fn kind_icon(&self) -> &'static icons::Icon {
-        match self.kind {
-            SelectKind::Automatic => &icons::AUTOMATIC,
-            SelectKind::Freehand => &icons::FREEHAND,
-            SelectKind::Rectangle => &icons::RECTANGLE_SHAPE,
-            SelectKind::Ellipse => &icons::ELLIPSE_SHAPE,
-        }
-    }
 }
 
 impl Default for Selection {
@@ -368,7 +358,13 @@ impl Selection {
                 }
                 return;
             }
-            // the selections kept: a new one, and each to put back
+            // the selections kept: a new one, and each to put back (an undo or redo may have
+            // brought a deleted one back, or deleted it again)
+            if session.saved_selection_count() != self.saved {
+                self.saved_open = None;
+                self.saved_drag = None;
+                self.open_popup_refresh(ctx, session);
+            }
             let ink = argb(MENU_TEXT);
             text(
                 ui.painter(),

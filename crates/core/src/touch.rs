@@ -707,6 +707,14 @@ pub(crate) struct Touches {
     freehand_steps: Vec<(usize, bool)>,
     freehand_undone: Vec<(Vec<(f32, f32)>, bool)>,
     freehand_stepped: bool,
+    /// The freehand path last closed into a selection, with the undo step that closed it: undone
+    /// with the tool open, the path opens again as it was, to take back a step at a time. Once
+    /// opened again so, kept in `freehand_reopened` until redo closes it again.
+    freehand_closed: Option<ClosedFreehand>,
+    freehand_reopened: Option<ClosedFreehand>,
+    /// Where the pen (or a pointer) hovers over the canvas while the selection tool is open (window
+    /// pixels): an open freehand path's last point shows a line to it.
+    select_hover: Option<(f32, f32)>,
     /// A transform is open; what its touch took, and whether it has started dragging it.
     transforming: Option<TransformTouch>,
     transform_handle: crate::TransformHandle,
@@ -852,6 +860,9 @@ impl Default for Touches {
             freehand_steps: Vec::new(),
             freehand_undone: Vec::new(),
             freehand_stepped: false,
+            freehand_closed: None,
+            freehand_reopened: None,
+            select_hover: None,
             transforming: None,
             transform_handle: crate::TransformHandle::Move,
             transform_grabbed: false,
@@ -952,7 +963,7 @@ impl Touches {
     }
 
     /// The freehand path let go of (closed into a selection, or the tool closed), its steps with
-    /// it; the path it was.
+    /// it; the path it was. (What closed it may still open it again: see `freehand_closed`.)
     fn take_freehand(&mut self) -> Vec<(f32, f32)> {
         self.freehand_steps.clear();
         self.freehand_undone.clear();
@@ -1090,6 +1101,50 @@ impl CanvasSession {
             tapped
         };
         Some(if tapped { "draw polygon" } else { "draw selection" }.to_owned())
+    }
+
+    /// Undo with the selection tool open and no freehand path open, the step that closed the last
+    /// one into a selection next: that step is undone, and the path opens again as it was, its
+    /// steps to take back one at a time. The step's name; none otherwise.
+    pub(crate) fn reopen_freehand(&self) -> Option<String> {
+        {
+            let t = self.touches();
+            t.selecting?;
+            if !t.freehand.is_empty() {
+                return None;
+            }
+            let step = self.shared.lock().canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step);
+            if step.is_none() || t.freehand_closed.as_ref().map(|c| c.step) != step {
+                return None;
+            }
+        }
+        let name = self.undo_step();
+        let mut t = self.touches();
+        let closed = t.freehand_closed.take()?;
+        t.freehand.clone_from(&closed.path);
+        t.freehand_steps.clone_from(&closed.steps);
+        t.freehand_undone.clear();
+        t.freehand_reopened = Some(closed);
+        name
+    }
+
+    /// Redo with a freehand path opened again by undo, and as it was then, its closing step next:
+    /// the path closes into its selection again. The step's name; none otherwise.
+    pub(crate) fn reclose_freehand(&self) -> Option<String> {
+        {
+            let t = self.touches();
+            t.selecting?;
+            let reopened = t.freehand_reopened.as_ref()?;
+            let step = self.shared.lock().canvas.as_deref().and_then(procraft_gpu::Canvas::redo_step);
+            if step != Some(reopened.step) || t.freehand != reopened.path || !t.freehand_undone.is_empty() {
+                return None;
+            }
+        }
+        let name = self.redo_step();
+        let mut t = self.touches();
+        t.take_freehand();
+        t.freehand_closed = t.freehand_reopened.take();
+        name
     }
 
     /// Whether undo, and redo, have a step of the open freehand path to take back or put back.
@@ -1291,6 +1346,19 @@ impl CanvasSession {
     }
 }
 
+/// The selection tool's mark where a pointer hovers: four short bars round a gap, each from
+/// [`SELECT_MARK_GAP`] to [`SELECT_MARK_REACH`] points from where it points.
+const SELECT_MARK_GAP: f32 = 4.5;
+const SELECT_MARK_REACH: f32 = 10.0;
+
+/// The selection tool's hover mark as line segments about where it points (x0, y0, x1, y1 each,
+/// in points): the apps draw them thin and dark over a light edge, so it shows on any colour.
+#[uniffi::export]
+pub fn select_mark_segments() -> Vec<f32> {
+    let (a, b) = (SELECT_MARK_GAP, SELECT_MARK_REACH);
+    vec![-b, 0.0, -a, 0.0, a, 0.0, b, 0.0, 0.0, -b, 0.0, -a, 0.0, a, 0.0, b]
+}
+
 #[uniffi::export]
 impl CanvasSession {
     /// The gesture settings the touches follow from now on.
@@ -1350,18 +1418,45 @@ impl CanvasSession {
         self.select_colour_at((x, y), threshold, join, true);
     }
 
-    /// The freehand selection's path drawn so far, in window pixels (x, y pairs).
+    /// The freehand selection's path drawn so far, in window pixels (x, y pairs). While it is open
+    /// and nothing touches, with the pen (or a pointer) hovering, it runs on from its last point to
+    /// where that hovers, as a rope the next tap pulls tight.
     pub fn freehand_path(&self) -> Vec<f32> {
-        let points = self.touches().freehand.clone();
+        let (points, rope) = {
+            let t = self.touches();
+            let rope = t.select_hover.filter(|_| !t.freehand.is_empty() && t.mode != Mode::Select);
+            (t.freehand.clone(), rope)
+        };
         let st = self.shared.lock();
         let Some(view) = st.view else { return Vec::new() };
-        points
+        let mut path: Vec<f32> = points
             .iter()
             .flat_map(|&(x, y)| {
                 let p = view.to_screen().apply(procraft_engine::geom::Vec2::new(x, y));
                 [p.x, p.y]
             })
-            .collect()
+            .collect();
+        if let Some((x, y)) = rope {
+            path.extend([x, y]);
+        }
+        path
+    }
+
+    /// Where a pointer hovers over the canvas (window pixels), or that it hovers no more (`on`
+    /// false): with the selection tool open, an open freehand path's rope follows it. True if the
+    /// path as shown changed (the app reads it again).
+    pub fn set_select_hover(&self, x: f32, y: f32, on: bool) -> bool {
+        let mut t = self.touches();
+        let at = (on && x.is_finite() && y.is_finite() && t.selecting.is_some()).then_some((x, y));
+        let changed = at != t.select_hover && !t.freehand.is_empty();
+        t.select_hover = at;
+        changed
+    }
+
+    /// Whether the selection tool shows its own mark where a pointer hovers (its fine cross with a
+    /// gap in the middle), in place of the brush's outline: while it is open.
+    pub fn select_hover_mark(&self) -> bool {
+        self.touches().selecting.is_some()
     }
 
     /// Whether the brush's outline shows where a stroke paints now ([`TouchCommand::Cursor`], with
@@ -1401,9 +1496,10 @@ impl CanvasSession {
 
     /// Closes the freehand path into a selection (fewer than three points are dropped).
     pub fn close_freehand(&self) {
-        let (path, join) = {
+        let (steps, path, join) = {
             let mut t = self.touches();
-            (t.take_freehand(), t.selecting.map_or(crate::SelectionJoin::Add, |s| s.join))
+            let steps = t.freehand_steps.clone();
+            (steps, t.take_freehand(), t.selecting.map_or(crate::SelectionJoin::Add, |s| s.join))
         };
         if path.len() < 3 {
             return;
@@ -1418,7 +1514,14 @@ impl CanvasSession {
                 })
                 .collect()
         };
-        self.select_polygon(window, join);
+        let made = || self.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+        let before = made();
+        self.close_polygon(window, join);
+        // the step that closed it, to open it again by undo while the tool is open
+        let step = self.shared.lock().canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step);
+        let mut t = self.touches();
+        t.freehand_reopened = None;
+        t.freehand_closed = step.filter(|_| made() > before).map(|step| ClosedFreehand { step, path, steps });
     }
 
     /// A transform open (each touch works its box) or not.
@@ -1699,6 +1802,7 @@ impl CanvasSession {
         t.selecting = how;
         if how.is_none() {
             t.take_freehand();
+            t.select_hover = None;
         }
         drop(t);
         // the tool closed: the shapes' paths go (a selection it opens with has none)
@@ -1787,6 +1891,8 @@ impl CanvasSession {
         }
         if is_pen(kind) {
             Self::pen_input(&mut t, &mut samples);
+            // on the glass it hovers no more: the lasso's line to it goes until it hovers again
+            t.select_hover = None;
             t.pen_unpressed = None;
             t.pen_waiting.clear();
             t.pen_wait_due = None;

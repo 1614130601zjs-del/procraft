@@ -574,6 +574,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
                 penHovering = false
                 vm.showCursor(null)
                 vm.showLiquifyRing(null)
+                selectHovers(null)
             }
         }
         return true
@@ -589,7 +590,20 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         val gone = e.actionMasked == MotionEvent.ACTION_HOVER_EXIT || vm.overInterface(at)
         if (gone || !painting()) vm.showCursor(null) else vm.showCursor(at, hovering = true)
         if (vm.adjustment == Adjustment.LIQUIFY) vm.showLiquifyRing(at.takeUnless { gone })
+        selectHovers(at.takeUnless { gone })
         return true
+    }
+
+    /**
+     * The pen or a pointer hovering at [at] (none: gone, or over the bars): with the selection tool
+     * open, its mark shows there in place of the brush's outline, and an open lasso's next side is
+     * pulled to it.
+     */
+    private fun selectHovers(at: Offset?) {
+        val s = session ?: return
+        val shown = at.takeIf { vm.selecting && s.selectHoverMark() }
+        vm.selectMarkAt = shown
+        if (s.setSelectHover(shown?.x ?: 0f, shown?.y ?: 0f, shown != null)) vm.freehandChanged()
     }
 
     /**
@@ -604,6 +618,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         // here and the buttons don't: it came and went as the pen crossed them, drawn under them
         val over = vm.overInterface(at)
         if (over) vm.showCursor(null) else if (painting()) vm.showCursor(at, hovering = true, pen = hoverPen, height = height)
+        selectHovers(at.takeUnless { over })
         // and Liquify's ring where the pen hovers
         if (vm.adjustment == Adjustment.LIQUIFY) vm.showLiquifyRing(at.takeUnless { over })
     }

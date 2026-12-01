@@ -55,6 +55,8 @@ final class CanvasView: UIView {
     /// The brush's outline where the Pencil or the pointer hovers (shown while hovering only, as
     /// Brush cursor starts).
     private let cursor = BrushCursorView()
+    /// The selection tool's mark where the Pencil or the pointer hovers, while the tool is open.
+    private let mark = SelectMarkView()
     /// The Pencil's touch and its samples on their way to the core, each held until its true force
     /// is known.
     private var penId: UInt64?
@@ -89,6 +91,9 @@ final class CanvasView: UIView {
         cursor.frame = bounds
         cursor.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(cursor)
+        mark.frame = bounds
+        mark.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(mark)
         // the Pencil held over the glass, and a trackpad's or mouse's pointer, each on its own
         let pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(pencilHovered(_:)))
         pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
@@ -220,8 +225,10 @@ final class CanvasView: UIView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         // (none while Edit Layout moves the bars: nothing picked, nothing painted)
         guard takesTouches() else { return }
-        // painting, the hovering outline goes (Brush cursor may show one as it paints)
+        // painting, the hovering outline goes (Brush cursor may show one as it paints), as does the
+        // selection tool's mark
         cursor.hide()
+        mark.hide()
         // a stroke may begin: the strokes' sound wakes if it rests
         StrokeSound.shared.wake()
         if ids.isEmpty {
@@ -384,13 +391,25 @@ final class CanvasView: UIView {
             // the outline turned as a stamp laid there: the way the Pencil goes, as it is held
             hoverTurn = CGFloat(session.cursorHovers(x: Float(at.x * scale), y: Float(at.y * scale), pen: heldPencil(hover)))
             showHoverCursor()
+            showSelectMark(at)
             ringAt(at)
         default:
             obey(session.touchPenHover(hover: nil))
             session.cursorHoverGone()
             cursor.hide()
+            mark.hide()
             ringAt(nil)
         }
+    }
+
+    /// The selection tool's mark under the hovering Pencil or pointer at `at` (points) while the
+    /// tool is open (the brush's outline gives way to it then); none otherwise.
+    private func showSelectMark(_ at: CGPoint) {
+        guard session.selectHoverMark() else {
+            mark.hide()
+            return
+        }
+        mark.show(at: at, pixels: screenScale)
     }
 
     /// A trackpad's or mouse's pointer over the canvas: the brush's outline follows it (it isn't
@@ -401,12 +420,27 @@ final class CanvasView: UIView {
             // a pointer has no height over the glass: one that has is the Pencil, followed above
             guard hover.zOffset == 0 else { return }
             let at = hover.location(in: self)
+            // the selection tool open: its mark, and an open lasso's next side pulled to the pointer
+            if session.selectHoverMark() {
+                cursor.hide()
+                showSelectMark(at)
+                if session.setSelectHover(x: Float(at.x * scale), y: Float(at.y * scale), on: true) {
+                    obey([.freehandChanged])
+                }
+                ringAt(at)
+                return
+            }
+            mark.hide()
             let turn = CGFloat(session.cursorHovers(x: Float(at.x * scale), y: Float(at.y * scale), pen: nil))
             showCursor(at: at, hovering: true, turn: turn)
             ringAt(at)
         default:
             session.cursorHoverGone()
             cursor.hide()
+            mark.hide()
+            if session.setSelectHover(x: 0, y: 0, on: false) {
+                obey([.freehandChanged])
+            }
             ringAt(nil)
         }
     }

@@ -387,6 +387,7 @@ pub use timelapse::{
 pub use touch::{
     COMPANION_ZOOM_DISTANCE, CompanionMode, Fill, GestureAction, HoverCursor, LOUPE_LIFT, PenHover, PenPreferred,
     SelectKind, SelectTouch, SqueezePhase, TouchCommand, TouchMove, TouchSettings, TransformTouch,
+    select_mark_segments,
 };
 pub use transform::{
     GuideSettings, Interpolation, ScreenBox, TransformAction, TransformBox, TransformHandle, TransformKind, handle_at,
@@ -1005,6 +1006,10 @@ pub(crate) struct State {
     /// What is selected, if anything, and selections kept to load again.
     selection: Option<procraft_engine::selection::Mask>,
     saved_selections: Vec<procraft_engine::selection::Mask>,
+    /// Kept selections deleted, each with the undo step that deleted it, to come back on undo.
+    saved_selection_steps: Vec<selection::SavedSelectionStep>,
+    /// The selection last made, which a long press on the selection tool's button selects again.
+    last_selection: Option<procraft_engine::selection::Mask>,
     pub(crate) selection_display: selection::SelectionDisplay,
     /// The table showing a canvas with a profile of its own on the screen, and what it was made for.
     pub(crate) display_lut: Option<((usize, procraft_engine::profile::Profile), procraft_gpu::DisplayLut)>,
@@ -2816,6 +2821,8 @@ impl CanvasSession {
             snap_pending: None,
             selection: None,
             saved_selections: Vec::new(),
+            saved_selection_steps: Vec::new(),
+            last_selection: None,
             selection_display: selection::SelectionDisplay::Stripes,
             display_lut: None,
             selection_before: None,
@@ -4006,6 +4013,10 @@ impl CanvasSession {
         if let Some(name) = self.step_freehand(true) {
             return Some(name);
         }
+        // the path last closed into a selection opens again as it was, the tool still open
+        if let Some(name) = self.reopen_freehand() {
+            return Some(name);
+        }
         // a plugin's own artwork goes back through what it kept; the canvas's own steps (an action's,
         // say) once it has none
         if self.plugin_undo(true) == Some(true) {
@@ -4077,6 +4088,10 @@ impl CanvasSession {
         }
         // a freehand selection being drawn: what of it was taken back comes back first
         if let Some(name) = self.step_freehand(false) {
+            return Some(name);
+        }
+        // one opened again so, all of it back, closes again
+        if let Some(name) = self.reclose_freehand() {
             return Some(name);
         }
         if self.plugin_undo(false) == Some(true) {
@@ -4286,6 +4301,7 @@ impl CanvasSession {
                 st.follow_tile_step(before);
                 st.follow_look_step(before);
                 st.follow_layer_step(before);
+                st.follow_saved_selection_step(before);
             }
             st.sync_selection();
             st.revision += 1;

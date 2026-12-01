@@ -136,8 +136,17 @@ private fun ActionButtons(vm: CanvasViewModel, fit: Pc.BarFit, upright: Boolean)
     }
     ActionButton(PcIcons.Actions, "Actions", fit.button, selected = vm.panel == Panel.ACTIONS, upright = upright) { vm.toggle(Panel.ACTIONS) }
     ActionButton(PcIcons.Adjustments, "Adjustments", fit.button, selected = vm.panel == Panel.ADJUSTMENTS || vm.adjustment != null || vm.opacityLayer != null || vm.recoloring, upright = upright) { vm.adjustmentsPressed() }
-    // lit while the selection tool is open, or while something is selected
-    ActionButton(PcIcons.Selection, "Selection", fit.button, selected = vm.selecting || vm.hasSelection, glyph = 33.dp, upright = upright) { vm.toggleSelecting() }
+    // lit while the selection tool is open, or while something is selected; held, it selects
+    // again the selection last made
+    ActionButton(
+        PcIcons.Selection,
+        "Selection",
+        fit.button,
+        selected = vm.selecting || vm.hasSelection,
+        glyph = 33.dp,
+        upright = upright,
+        onHold = { vm.reloadSelection() },
+    ) { vm.toggleSelecting() }
     ActionButton(PcIcons.Transform, "Transform", fit.button, selected = vm.transforming, glyph = 44.dp, upright = upright) { vm.toggleTransform() }
 }
 
@@ -252,10 +261,20 @@ fun TopBarHalf(vm: CanvasViewModel, left: Boolean, upright: Boolean, barWidth: D
 
 /** An action button: its glyph on a dark disc, which turns blue while its panel is open. */
 @Composable
-private fun ActionButton(icon: ImageVector, label: String, width: Dp, selected: Boolean = false, glyph: Dp = 36.dp, upright: Boolean = false, onClick: () -> Unit = {}) {
+private fun ActionButton(
+    icon: ImageVector,
+    label: String,
+    width: Dp,
+    selected: Boolean = false,
+    glyph: Dp = 36.dp,
+    upright: Boolean = false,
+    onHold: (() -> Unit)? = null,
+    onClick: () -> Unit = {},
+) {
     val lit = animateHighlight(selected)
     val k = Pc.barGlyphScale(width)
-    Box(Modifier.buttonSize(width, upright).tap(onClick = onClick), contentAlignment = Alignment.Center) {
+    val touch = if (onHold != null) Modifier.tapOrHold(onClick, onHold) else Modifier.tap(onClick = onClick)
+    Box(Modifier.buttonSize(width, upright).then(touch), contentAlignment = Alignment.Center) {
         Box(Modifier.size(Pc.ActionDiscSize * k).clip(CircleShape).background(lerp(Pc.ActionDisc, Pc.BarGlyphSelected, lit)))
         // the glyphs are drawn in a 44 frame, shown [glyph] across (most 36)
         Icon(icon, contentDescription = label, tint = lerp(Pc.ActionGlyph, Color.White, lit), modifier = Modifier.requiredSize(glyph * k))

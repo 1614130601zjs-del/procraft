@@ -272,10 +272,24 @@ final class SelectionTool {
         changed()
     }
 
-    /// A kept selection deleted (its row slid left, Delete).
+    /// A kept selection deleted (its row slid left, Delete): an undo step brings it back.
     func deleteSaved(_ i: Int) {
         model.session.deleteSavedSelection(index: UInt32(i))
         saved = Int(model.session.savedSelectionCount())
+        loadThumbnails()
+    }
+
+    /// The selection last made was selected again (the Selection button held).
+    func reloaded() {
+        changed()
+    }
+
+    /// Undo or redo may have brought a deleted kept selection back, or deleted it again: the list
+    /// reads again.
+    func followSaved() {
+        let now = Int(model.session.savedSelectionCount())
+        guard now != saved else { return }
+        saved = now
         loadThumbnails()
     }
 

@@ -1475,6 +1475,9 @@ final class CanvasModel {
         pickNext = false
         selection.opened()
         selecting = true
+        // the touches select from now on: the Pencil hovering shows the tool's mark, not the
+        // brush's outline, before any touch
+        session.setTouchSelecting(how: selection.touch())
         refreshView()
         selection.showLook()
     }
@@ -1483,7 +1486,20 @@ final class CanvasModel {
         guard selecting else { return }
         selection.closed()
         selecting = false
+        session.setTouchSelecting(how: nil)
         selection.showLook()
+    }
+
+    /// The Selection button held: the selection last made is selected again (the tool opening if
+    /// it isn't open), and a notice says so.
+    func reloadSelection() {
+        if !selecting {
+            toggleSelecting()
+        }
+        guard session.reloadSelection() else { return }
+        feedback()
+        selection.reloaded()
+        showDone("Selection reloaded")
     }
 
     /// Window pixels to canvas pixels through the view, or none when it cannot be inverted.
@@ -1815,9 +1831,11 @@ final class CanvasModel {
                 showNotice(said)
             }
         }
-        // a freehand selection being drawn: the core took its last stretch or point back
+        // a freehand selection being drawn: the core took its last stretch or point back; a kept
+        // selection deleted comes back
         if selecting {
             selection.freehandChanged()
+            selection.followSaved()
         }
         // a model's tile chosen before comes back, with its channel's colour
         scene.followStep()
@@ -1856,6 +1874,7 @@ final class CanvasModel {
         }
         if selecting {
             selection.freehandChanged()
+            selection.followSaved()
         }
         scene.followStep()
         if adjustment != nil {

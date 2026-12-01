@@ -13155,14 +13155,133 @@ fn undo_takes_back_an_open_lasso_a_stretch_or_point_at_a_time() {
     assert!(ink(&s) && !s.has_selection());
     s.undo();
     assert!(!ink(&s), "the stroke before the selection is undone once the path is");
-    // a path closed into a selection keeps no steps of its own
+    // a path closed into a selection opens again by undo, as it was (see the test after this)
     stretch(50.0, 250.0, 50.0, 6000.0);
     point(250.0, 250.0, 7000.0);
+    let closing = s.freehand_path();
     s.close_freehand();
     assert!(s.has_selection() && points(&s) == 0);
     assert!(!s.info().can_redo);
-    assert_eq!(s.undo().as_deref(), Some("draw selection"), "the selection made is undone as one step");
-    assert!(!s.has_selection() && points(&s) == 0);
+    assert_eq!(s.undo().as_deref(), Some("close selection"), "the selection made is undone as one step");
+    assert!(!s.has_selection());
+    assert_eq!(s.freehand_path(), closing);
+    s.set_touch_selecting(None);
+}
+
+/// The tester's video of the reference: with points of a lasso tapped, the hovering pen pulls a
+/// line from the last point to its tip (the next side), and the selection tool shows its own mark
+/// under the pen, not the brush's outline. A mouse or a pen without hover's events gives its place
+/// the same way. Touching, the line goes; closed, there's none.
+#[test]
+fn a_hovering_pen_pulls_a_lasso_s_next_side_and_shows_the_selection_mark() {
+    use crate::touch::PenHover;
+    let Some(s) = session(300, 300) else { return };
+    let hover = |x: f32, y: f32, ms: f64| Some(PenHover { x, y, height: 0.3, time_ms: ms });
+    // the brush's outline shows over the canvas until the tool opens
+    s.touch_pen_hover(hover(100.0, 100.0, 0.0));
+    assert!(s.pen_hover_cursor().is_some() && !s.select_hover_mark());
+    s.set_touch_selecting(Some(crate::touch::SelectTouch {
+        kind: crate::touch::SelectKind::Freehand,
+        join: crate::SelectionJoin::Add,
+        threshold: 0.5,
+    }));
+    assert!(s.pen_hover_cursor().is_none() && s.select_hover_mark());
+    // no path yet: nothing to pull
+    assert!(s.touch_pen_hover(hover(60.0, 60.0, 10.0)).is_empty());
+    assert!(s.freehand_path().is_empty());
+    for (k, (x, y)) in [(50.0f32, 50.0f32), (250.0, 60.0)].into_iter().enumerate() {
+        let ms = 100.0 + 300.0 * k as f64;
+        let _ = s.touch_down(1, PointerKind::Stylus, vec![sample(x, y, ms)]);
+        let _ = s.touch_up(1, vec![sample(x, y, ms + 40.0)]);
+    }
+    let tapped = s.freehand_path();
+    assert_eq!(tapped.len(), 4);
+    // hovering: the path runs on to the pen, and the app is told to draw it again
+    let out = s.touch_pen_hover(hover(200.0, 240.0, 800.0));
+    assert!(out.contains(&crate::TouchCommand::FreehandChanged), "{out:?}");
+    let pulled = s.freehand_path();
+    assert_eq!(pulled.len(), 6);
+    assert_eq!(&pulled[..4], &tapped[..]);
+    assert_eq!(&pulled[4..], &[200.0, 240.0]);
+    // gone from over the glass: the line goes
+    assert!(s.touch_pen_hover(None).contains(&crate::TouchCommand::FreehandChanged));
+    assert_eq!(s.freehand_path(), tapped);
+    // a pointer's place given by the app pulls it the same way
+    assert!(s.set_select_hover(120.0, 200.0, true));
+    assert_eq!(&s.freehand_path()[4..], &[120.0, 200.0]);
+    assert!(!s.set_select_hover(120.0, 200.0, true), "unchanged");
+    // touching, the path is what is drawn
+    let _ = s.touch_down(1, PointerKind::Stylus, vec![sample(150.0, 250.0, 1200.0)]);
+    assert_eq!(s.freehand_path(), tapped);
+    let _ = s.touch_up(1, vec![sample(150.0, 250.0, 1240.0)]);
+    // closed by its first point: no line
+    let _ = s.touch_down(1, PointerKind::Stylus, vec![sample(50.0, 50.0, 1600.0)]);
+    let _ = s.touch_up(1, vec![sample(50.0, 50.0, 1640.0)]);
+    assert!(s.has_selection());
+    assert!(s.freehand_path().is_empty());
+    // the tool closed: the mark goes, the outline is back
+    s.set_touch_selecting(None);
+    assert!(!s.select_hover_mark());
+    assert!(!s.set_select_hover(10.0, 10.0, true));
+}
+
+/// The tester's video of the reference: a star's points tapped one by one and the path closed by
+/// tapping its first point, then two-finger taps: the first takes the selection back and the path
+/// is open again with every point; each after takes back a point. Redo puts the points back and,
+/// with all of them back, closes it into the selection again. Before, the first undo took the
+/// whole selection back and the path was gone.
+#[test]
+fn undo_opens_a_closed_lasso_again_and_takes_its_points_back_one_at_a_time() {
+    let Some(s) = session(300, 300) else { return };
+    s.set_touch_selecting(Some(crate::touch::SelectTouch {
+        kind: crate::touch::SelectKind::Freehand,
+        join: crate::SelectionJoin::Add,
+        threshold: 0.5,
+    }));
+    let star: Vec<(f32, f32)> = (0..10)
+        .map(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 10.0 - std::f32::consts::FRAC_PI_2;
+            let r = if i % 2 == 0 { 120.0 } else { 50.0 };
+            (150.0 + r * a.cos(), 150.0 + r * a.sin())
+        })
+        .collect();
+    let mut ms = 0.0;
+    let mut tap = |x: f32, y: f32| {
+        ms += 300.0;
+        let _ = s.touch_down(1, PointerKind::Stylus, vec![sample(x, y, ms)]);
+        let _ = s.touch_up(1, vec![sample(x, y, ms + 40.0)]);
+    };
+    for &(x, y) in &star {
+        tap(x, y);
+    }
+    let points = |s: &CanvasSession| s.freehand_path().len() / 2;
+    assert_eq!(points(&s), 10);
+    let open = s.freehand_path();
+    // its first point tapped: closed
+    tap(star[0].0, star[0].1);
+    assert!(s.has_selection() && points(&s) == 0);
+    let selected = s.shared.lock().selection.clone();
+    // undone ("close selection"): no selection, the path open again as it was
+    assert_eq!(s.undo().as_deref(), Some("close selection"));
+    assert!(!s.has_selection());
+    assert_eq!(s.freehand_path(), open);
+    // then a point at a time
+    for left in (7..10).rev() {
+        assert_eq!(s.undo().as_deref(), Some("draw polygon"));
+        assert_eq!(points(&s), left);
+    }
+    // redone: the points back, then closed again into the same selection
+    for back in 8..=10 {
+        assert_eq!(s.redo().as_deref(), Some("draw polygon"));
+        assert_eq!(points(&s), back);
+    }
+    assert_eq!(s.redo().as_deref(), Some("close selection"));
+    assert!(s.has_selection() && points(&s) == 0);
+    assert_eq!(s.shared.lock().selection.clone(), selected);
+    assert!(!s.info().can_redo);
+    // and open again by another undo
+    s.undo();
+    assert_eq!(s.freehand_path(), open);
     s.set_touch_selecting(None);
 }
 
@@ -23805,6 +23924,87 @@ fn kept_selections_delete_by_place_and_the_rest_close_up() {
     s.delete_saved_selection(1);
     s.delete_saved_selection(0);
     assert_eq!(s.saved_selection_count(), 0);
+}
+
+/// The tester's steps: three kept selections, a selection taken away from (one undo step), then
+/// the newest kept one deleted. Undo brings the deleted one back where it was ("delete selection"),
+/// not the step before it, which stays; redo deletes it again; the undo after that is the one
+/// before.
+#[test]
+fn undo_brings_back_a_deleted_kept_selection_not_the_step_before() {
+    use crate::SelectionJoin;
+    let Some(s) = session(100, 100) else { return };
+    let mask = |s: &CanvasSession| s.shared.lock().selection.clone().map(|m| m.data);
+    let kept_now = |s: &CanvasSession| -> Vec<Option<Vec<u8>>> {
+        s.shared.lock().saved_selections.iter().map(|m| Some(m.data.clone())).collect()
+    };
+    let mut kept = Vec::new();
+    for (x0, x1) in [(0.0, 20.0), (30.0, 50.0), (60.0, 90.0)] {
+        s.select_none();
+        s.select_shape(false, x0, 0.0, x1, 100.0, SelectionJoin::Add);
+        kept.push(mask(&s));
+        s.save_selection();
+    }
+    s.select_shape(false, 70.0, 40.0, 80.0, 60.0, SelectionJoin::Remove);
+    let subtracted = mask(&s);
+    assert_ne!(subtracted, kept[2]);
+    // the newest (the top row) deleted
+    s.delete_saved_selection(2);
+    assert_eq!(s.saved_selection_count(), 2);
+    assert_eq!(s.undo().as_deref(), Some("delete selection"));
+    assert_eq!(kept_now(&s), kept, "back where it was");
+    assert_eq!(mask(&s), subtracted, "the selection taken away from stays");
+    // redone, deleted again; undone, back
+    s.redo();
+    assert_eq!(kept_now(&s), kept[..2].to_vec());
+    s.undo();
+    assert_eq!(kept_now(&s), kept);
+    // the middle one deleted and brought back keeps its place
+    s.delete_saved_selection(1);
+    assert_eq!(kept_now(&s), vec![kept[0].clone(), kept[2].clone()]);
+    s.undo();
+    assert_eq!(kept_now(&s), kept);
+    // the undo after those is the selection taken away from
+    s.undo();
+    assert_eq!(mask(&s), kept[2]);
+    assert_eq!(kept_now(&s), kept);
+}
+
+/// A long press on the selection tool's button selects again the selection last made: after it
+/// was deselected, after Color Fill filled it as the tool closed, as one undo step ("reload
+/// selection") that undo takes back; with none made yet, nothing (the app says nothing either).
+#[test]
+fn a_long_press_reloads_the_selection_last_made() {
+    use crate::SelectionJoin;
+    use crate::selection::SelectionDisplay;
+    let Some(s) = session(100, 100) else { return };
+    let mask = |s: &CanvasSession| s.shared.lock().selection.clone().map(|m| m.data);
+    assert!(!s.reload_selection());
+    assert_eq!(mask(&s), None);
+    s.select_shape(false, 10.0, 10.0, 50.0, 60.0, SelectionJoin::Add);
+    s.select_shape(false, 40.0, 40.0, 90.0, 90.0, SelectionJoin::Add);
+    let made = mask(&s);
+    s.select_none();
+    assert_eq!(mask(&s), None);
+    assert!(s.reload_selection());
+    assert_eq!(mask(&s), made);
+    assert_eq!(s.undo().as_deref(), Some("reload selection"));
+    assert_eq!(mask(&s), None);
+    s.redo();
+    assert_eq!(mask(&s), made);
+    // still selected: it stays, and no step is made
+    let steps = s.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::steps_made);
+    assert!(s.reload_selection());
+    assert_eq!(s.shared.lock().canvas.as_deref().map(procraft_gpu::Canvas::steps_made), steps);
+    // filled by Color Fill as the tool closes, which ends it: reloaded, it comes back
+    s.select_none();
+    s.select_shape(true, 20.0, 20.0, 80.0, 70.0, SelectionJoin::Add);
+    let round = mask(&s);
+    s.set_selection_display(SelectionDisplay::ColourFill);
+    assert!(s.close_selection_tool(true));
+    assert_eq!(mask(&s), None);
+    assert!(s.reload_selection());
+    assert_eq!(mask(&s), round);
 }
 
 /// The library's first brush (set, place) `wanted` says yes to.

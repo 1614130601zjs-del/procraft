@@ -39,6 +39,16 @@ pub enum SelectionDisplay {
 /// Points around an ellipse drawn as a polygon.
 const ELLIPSE_POINTS: usize = 128;
 
+/// A kept selection deleted: the undo step that deleted it, where it was in the list, and it.
+pub(crate) struct SavedSelectionStep {
+    step: u64,
+    index: usize,
+    mask: Mask,
+}
+
+/// How many deleted kept selections can come back by undo (the oldest go first).
+const MOST_SAVED_SELECTION_STEPS: usize = 64;
+
 /// While a colour selection's threshold is dragged: the layer it goes by (the current one, or
 /// the reference layer when another is it), read once as the drag began at the artwork's
 /// `revision` then, and measured from where it began.
@@ -50,6 +60,21 @@ pub(crate) struct ColourSource {
 }
 
 impl State {
+    /// Undo or redo moved the canvas from `before` (the steps undo and redo would take then): a
+    /// kept selection that step deleted comes back where it was, or goes again.
+    pub(crate) fn follow_saved_selection_step(&mut self, before: (Option<u64>, Option<u64>)) {
+        let Some((step, undone)) = self.canvas.as_ref().and_then(|c| crate::scene3d::stepped(before, c)) else {
+            return;
+        };
+        let Some(found) = self.saved_selection_steps.iter().find(|s| s.step == step) else { return };
+        if undone {
+            let at = found.index.min(self.saved_selections.len());
+            self.saved_selections.insert(at, found.mask.clone());
+        } else if found.index < self.saved_selections.len() {
+            self.saved_selections.remove(found.index);
+        }
+    }
+
     /// Shows the selection on the canvas (or none when nothing is selected).
     pub(crate) fn show_selection(&mut self) {
         let mask = self.selection.as_ref().filter(|m| !m.is_empty());
@@ -74,6 +99,9 @@ impl State {
         }
         if self.selection == before {
             return;
+        }
+        if self.selection.is_some() {
+            self.last_selection.clone_from(&self.selection);
         }
         if self.selection.is_none() {
             crate::trail::note(crate::trail::Act::SelectionCleared, [0; 3]);
@@ -191,6 +219,12 @@ impl State {
     /// Joins `shape` to the selection; `record` makes it an undo step (otherwise it is only shown,
     /// as while a colour threshold is dragged).
     pub(crate) fn join(&mut self, shape: Mask, how: SelectionJoin, record: bool) {
+        self.join_as(shape, how, record.then_some("draw selection"));
+    }
+
+    /// Joins `shape` to the selection as an undo step called `fresh` when it makes a new
+    /// selection (named for adding or subtracting otherwise); none: only shown.
+    pub(crate) fn join_as(&mut self, shape: Mask, how: SelectionJoin, fresh: Option<&str>) {
         self.feather_base = None;
         let before = self.selection.clone();
         match (self.selection.as_mut(), how) {
@@ -198,11 +232,11 @@ impl State {
             (None, SelectionJoin::Add) => self.selection = Some(shape),
             (None, SelectionJoin::Remove) => {}
         }
-        if record {
+        if let Some(fresh) = fresh {
             let name = match (how, before.is_some()) {
                 (SelectionJoin::Remove, _) => "subtract from selection",
                 (SelectionJoin::Add, true) => "add to selection",
-                (SelectionJoin::Add, false) => "draw selection",
+                (SelectionJoin::Add, false) => fresh,
             };
             self.record_selection(before, name);
         } else {
@@ -274,13 +308,20 @@ impl CanvasSession {
         } else {
             vec![a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)]
         };
-        self.select_window_polygon(&window, join);
+        self.select_window_polygon(&window, join, "draw selection");
     }
 
     /// The polygon through window points `points` (x, y pairs) joins the selection.
     pub fn select_polygon(&self, points: Vec<f32>, join: SelectionJoin) {
         let window: Vec<Vec2> = points.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
-        self.select_window_polygon(&window, join);
+        self.select_window_polygon(&window, join, "draw selection");
+    }
+
+    /// The freehand path closed through window points `points` joins the selection: as
+    /// [`Self::select_polygon`], its step called "close selection" when it makes a new one.
+    pub(crate) fn close_polygon(&self, points: Vec<f32>, join: SelectionJoin) {
+        let window: Vec<Vec2> = points.as_chunks::<2>().0.iter().map(|&[x, y]| Vec2::new(x, y)).collect();
+        self.select_window_polygon(&window, join, "close selection");
     }
 
     /// Selects by colour: the pixels of the current layer (or of the reference layer, when another
@@ -439,6 +480,25 @@ impl CanvasSession {
         st.selection_outlines.iter().map(|path| path.iter().flat_map(|p| [p.x, p.y]).collect()).collect()
     }
 
+    /// The selection last made selected again, as one undo step ("reload selection"), as a long
+    /// press on the selection tool's button does: after it was let go of (deselected, filled with
+    /// Color Fill as the tool closed) it comes back. True if there was one to reload (the app says
+    /// so); one still selected stays as it is.
+    pub fn reload_selection(&self) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(last) = st.last_selection.clone() else { return false };
+        if st.selection.as_ref() == Some(&last) {
+            return true;
+        }
+        let before = st.selection.replace(last);
+        st.feather_base = None;
+        st.selection_outlines.clear();
+        st.record_selection(before, "reload selection");
+        self.shared.frame(st);
+        true
+    }
+
     /// Keeps the selection to load again later; returns how many are kept.
     pub fn save_selection(&self) -> u32 {
         let mut st = self.shared.lock();
@@ -461,11 +521,32 @@ impl CanvasSession {
         true
     }
 
+    /// Deletes a kept selection, as an undo step ("delete selection") that brings it back.
     pub fn delete_saved_selection(&self, index: u32) {
-        let mut st = self.shared.lock();
-        if (index as usize) < st.saved_selections.len() {
-            st.saved_selections.remove(index as usize);
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let index = index as usize;
+        if index >= st.saved_selections.len() {
+            return;
         }
+        st.finish_stroke();
+        st.settle();
+        let mask = st.saved_selections.remove(index);
+        let Some(canvas) = st.canvas.as_mut() else { return };
+        canvas.record_outside_change("delete selection");
+        st.flush();
+        let step = st.canvas.as_deref().and_then(procraft_gpu::Canvas::undo_step);
+        if let Some(step) = step {
+            // (a step let go of can't come back, nor can what it deleted)
+            let canvas = st.canvas.as_deref();
+            st.saved_selection_steps.retain(|s| canvas.is_some_and(|c| c.keeps_step(s.step)));
+            if st.saved_selection_steps.len() >= MOST_SAVED_SELECTION_STEPS {
+                st.saved_selection_steps.remove(0);
+            }
+            st.saved_selection_steps.push(SavedSelectionStep { step, index, mask });
+        }
+        st.revision += 1;
+        self.shared.frame(st);
     }
 
     /// A kept selection as a small picture fitting `max_width` × `max_height`: white where it
@@ -552,7 +633,7 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
-    fn select_window_polygon(&self, window: &[Vec2], join: SelectionJoin) {
+    fn select_window_polygon(&self, window: &[Vec2], join: SelectionJoin, fresh: &str) {
         // (read before the canvas is held: the touches are held first where both are)
         let tool_open = self.selection_tool_open();
         let mut guard = self.shared.lock();
@@ -564,7 +645,7 @@ impl CanvasSession {
             let Some(points) = st.to_canvas_points(window) else { return };
             (Mask::polygon(st.doc.width(), st.doc.height(), &points), Some(points))
         };
-        st.join(shape, join, true);
+        st.join_as(shape, join, Some(fresh));
         // its path shows dashed while the tool is open
         if let Some(points) = outline.filter(|_| tool_open && st.selection.is_some()) {
             st.selection_outlines.push(points);

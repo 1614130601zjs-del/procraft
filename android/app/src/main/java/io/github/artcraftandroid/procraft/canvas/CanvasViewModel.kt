@@ -1345,7 +1345,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     val savedThumbnails = mutableStateMapOf<Int, ImageBitmap>()
     /** The freehand path being drawn, in canvas pixels (closed by tapping its first point). */
     var freehand by mutableStateOf<List<Offset>>(emptyList())
-        private set
+
+    /** Where the selection tool's mark shows under the hovering pen or pointer (window pixels), if it does. */
+    var selectMarkAt by mutableStateOf<Offset?>(null)
     /** The paths of the shapes joined to the selection while the tool has been open (canvas pixels), shown dashed. */
     var selectionOutlines by mutableStateOf<List<List<Offset>>>(emptyList())
         private set
@@ -8630,8 +8632,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val could = canUndo
         val name = session?.let { s -> if (recoloring) pourNow { s.undo() } else s.undo() }
         if (could || name != null) session?.stepNotice(true, name)?.let { showNotice(it) }
-        // a freehand selection being drawn: the core took its last stretch or point back
+        // a freehand selection being drawn: the core took its last stretch or point back; a kept
+        // selection deleted comes back
         if (selecting) freehandChanged()
+        followSavedSelections()
         followQuickShape()
         // a model's tile chosen before comes back, with its channel's colour
         if (modelOpen) {
@@ -8707,6 +8711,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val name = session?.let { s -> if (recoloring) pourNow { s.redo() } else s.redo() }
         if (could) session?.stepNotice(false, name)?.let { showNotice(it) }
         if (selecting) freehandChanged()
+        followSavedSelections()
         followQuickShape()
         if (modelOpen) followModelChannel()
         refresh()
@@ -9145,7 +9150,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         showSelectionLook()
     }
 
+    /**
+     * The Selection button held: the selection last made is selected again (the tool opening if it
+     * isn't open), and a notice says so.
+     */
+    fun reloadSelection() {
+        val s = session ?: return
+        if (!selecting) toggleSelecting()
+        if (!s.reloadSelection()) return
+        feedback()
+        selectionChanged()
+        showDone("Selection reloaded")
+    }
+
     fun closeSelecting() {
+        selectMarkAt = null
         if (!selecting) return
         // a freehand path still open closes into the selection; with Color Fill, what is selected
         // is filled and the selection ends with it (one undo step, which brings it back)
@@ -9717,6 +9736,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val s = session ?: return
         s.deleteSavedSelection(i.toUInt())
         savedSelections = s.savedSelectionCount().toInt()
+        loadSavedThumbnails()
+    }
+
+    /** Undo or redo may have brought a deleted kept selection back, or deleted it again: the list reads again. */
+    private fun followSavedSelections() {
+        val now = session?.savedSelectionCount()?.toInt() ?: return
+        if (now == savedSelections) return
+        savedSelections = now
         loadSavedThumbnails()
     }
 

@@ -53,6 +53,7 @@ import io.github.artcraftandroid.procraft.canvas.CanvasViewModel
 import io.github.artcraftandroid.procraft.canvas.SelectionKind
 import io.github.artcraftandroid.procraft.canvas.SelectionPopup
 import io.github.artcraftandroid.procraft.canvas.toScreen
+import io.github.artcraftandroid.procraft.core.selectMarkSegments
 import kotlin.math.roundToInt
 
 /** The selection toolbar's buttons with room for all of it (landscape), its widest icon, and its ways' pill. */
@@ -61,6 +62,10 @@ private val SelectionIcon = 44.dp
 private val SelectionPill = 524.dp
 private val FeatherWidth = 250.dp
 private val StartDot = Color(0xFFC7C7C7)
+
+/** The selection tool's hover mark: a thin dark line over a light edge, seen on any colour. */
+private val MarkLine = Color(0x8C000000)
+private val MarkEdge = Color(0x8CFFFFFF)
 private val SavedThumb = Color(0xFF000000)
 /** A kept selection's row slid left this far shows Delete (59 x 38, 13 in from the right) beside it. */
 private val SavedReveal = 82.dp
@@ -226,8 +231,24 @@ fun SelectionOverlay(vm: CanvasViewModel, barTop: Dp) {
     val threshold = vm.thresholdDrag
     val taken = vm.takenBox
     val outlines = vm.selectionOutlines
-    if (drag == null && path.isEmpty() && threshold == null && taken.size != 8 && outlines.isEmpty()) return
+    val mark = vm.selectMarkAt
+    if (drag == null && path.isEmpty() && threshold == null && taken.size != 8 && outlines.isEmpty() && mark == null) return
     Canvas(Modifier.fillMaxSize()) {
+        // where the pen or a pointer hovers: the tool's mark, four short bars round a gap, thin and
+        // dark over a light edge
+        mark?.let { at ->
+            val bars = selectMarkSegments()
+            for ((colour, width) in listOf(MarkEdge to 2.5.dp.toPx(), MarkLine to 1.dp.toPx())) {
+                for (i in 0 until bars.size - 3 step 4) {
+                    drawLine(
+                        colour,
+                        Offset(at.x + bars[i].dp.toPx(), at.y + bars[i + 1].dp.toPx()),
+                        Offset(at.x + bars[i + 2].dp.toPx(), at.y + bars[i + 3].dp.toPx()),
+                        width,
+                    )
+                }
+            }
+        }
         // the shapes joined to the selection while the tool is open: their paths, dashed
         for (outline in outlines) {
             if (outline.size < 2) continue
