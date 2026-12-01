@@ -1257,7 +1257,7 @@ impl State {
         {
             if let Some(edit) = &shape {
                 let (kind, nodes) = edit.geometry();
-                recording.made_shape(&edit.samples(), kind, &nodes);
+                recording.made_shape(&edit.samples(), kind, &nodes, edit.seed());
             }
             let second = self.second.take().map(|b| *b);
             self.end_recorded(recording, open, second);

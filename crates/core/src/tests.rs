@@ -8720,14 +8720,16 @@ fn a_shape_still_held_follows_the_pen_and_a_finger_snaps_it() {
     let moved = s.quickshape_info().unwrap();
     assert!((moved.handles[2] - 80.0).abs() < 1.0 && (moved.handles[3] - 160.0).abs() < 1.0, "{:?}", moved.handles);
     assert!((moved.handles[0] - 20.0).abs() < 1.0 && (moved.handles[1] - 100.0).abs() < 1.0);
-    // a finger down: the angle in 15 degree steps (45 already is one)
+    // a finger tapped: the angle in 15 degree steps (45 already is one), and still once it lifts
     assert!((angle(&s.quickshape_finger(true).unwrap()) - 45.0).abs() < 0.5);
+    assert!((angle(&s.quickshape_finger(false).unwrap()) - 45.0).abs() < 0.5);
     s.stroke_add(vec![sample(150.0, 130.0, 450.0)]);
     assert!((angle(&s.quickshape_info().unwrap()) - 15.0).abs() < 0.5);
-    // lifted: back to following the pen freely (about 13 degrees)
-    let free = s.quickshape_finger(false).unwrap();
+    // tapped again: back to following the pen freely (about 13 degrees)
+    let free = s.quickshape_finger(true).unwrap();
     assert!((free.handles[2] - 150.0).abs() < 1.0 && (free.handles[3] - 130.0).abs() < 1.0, "{:?}", free.handles);
-    // down again, and the pen lifts first: the stepped line is kept
+    s.quickshape_finger(false);
+    // tapped once more, and the pen lifts: the stepped line is kept
     let on = s.quickshape_finger(true).unwrap();
     assert!((angle(&on) - 15.0).abs() < 0.5);
     s.stroke_end(vec![]);
@@ -8737,7 +8739,7 @@ fn a_shape_still_held_follows_the_pen_and_a_finger_snaps_it() {
     assert_eq!(s.quickshape_finger(false).unwrap().handles, on.handles);
     s.quickshape_done();
     // a held ellipse near round (its long axis less than half as long again as its short) is a
-    // circle while a finger is down
+    // circle once a finger taps, an ellipse again at the next tap, as the tester's video shows
     let pts: Vec<PenSample> = (0..=60)
         .map(|i| {
             let t = i as f32 / 60.0 * std::f32::consts::TAU;
@@ -8748,8 +8750,11 @@ fn a_shape_still_held_follows_the_pen_and_a_finger_snaps_it() {
     s.stroke_add(pts[1..].to_vec());
     assert_eq!(s.quickshape_hold().unwrap().kind, QuickShapeKind::Ellipse);
     assert_eq!(s.quickshape_finger(true).unwrap().kind, QuickShapeKind::Circle);
+    assert_eq!(s.quickshape_finger(false).unwrap().kind, QuickShapeKind::Circle);
+    assert_eq!(s.quickshape_finger(true).unwrap().kind, QuickShapeKind::Ellipse);
     assert_eq!(s.quickshape_finger(false).unwrap().kind, QuickShapeKind::Ellipse);
     assert_eq!(s.quickshape_finger(true).unwrap().kind, QuickShapeKind::Circle);
+    s.quickshape_finger(false);
     s.stroke_end(vec![]);
     assert_eq!(s.quickshape_info().unwrap().kind, QuickShapeKind::Circle);
     s.quickshape_done();

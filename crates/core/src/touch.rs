@@ -2707,7 +2707,8 @@ impl CanvasSession {
         t.hold_due = None;
         t.quickshape_due = None;
         t.pan_last = None;
-        // a finger down while the stroke is held as a snapped shape snaps it, until lifted
+        // a finger down while the stroke is held as a snapped shape switches it (an ellipse a
+        // circle, and back at the next), and it stays so as the finger lifts
         let snapped = self.shared.lock().shape.is_some();
         if matches!(t.mode, Mode::Pen | Mode::Finger | Mode::ShapePin) && snapped {
             if kind == PointerKind::Finger {
@@ -2970,7 +2971,8 @@ impl CanvasSession {
                 }
                 return out;
             }
-            // the last finger other than the stroke's lifted from a held snapped shape
+            // the last finger other than the stroke's lifted from a held snapped shape (what it
+            // switched stays so)
             let stroke = t.stroke_pointer;
             if matches!(t.mode, Mode::Pen | Mode::Finger | Mode::ShapePin)
                 && id != stroke

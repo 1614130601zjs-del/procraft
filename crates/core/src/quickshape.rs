@@ -269,6 +269,13 @@ impl ShapeEdit {
         resample(&outline, &self.along)
     }
 
+    /// What its stroke's randomness is seeded with: the stroke's own, so that laid along the shape
+    /// (as it snaps, and again as it is edited) each stamp keeps what the stroke's stamp in its
+    /// place drew: its turn, size and colour, and the stroke's own turn and colour.
+    pub(crate) fn seed(&self) -> u32 {
+        self.stroke.as_ref().map_or(SHAPE_SEED, |s| s.seed)
+    }
+
     /// Its kind as a plugin is told it, and its nodes (canvas pixels).
     pub(crate) fn geometry(&self) -> (u8, Vec<Vec2>) {
         (u8::try_from(shape_number(self.shape.kind)).unwrap_or(0), self.shape.nodes.clone())
@@ -421,7 +428,8 @@ struct Held {
     /// grows about its pivot as the one goes to the other.
     from: Vec2,
     at: Vec2,
-    /// A finger is down: the kind as [`Shape::snapped`] makes it, the turn in whole steps.
+    /// A finger tapped it (an odd number of times): the kind as [`Shape::snapped`] makes it, the
+    /// turn in whole steps.
     finger: bool,
 }
 
@@ -467,9 +475,15 @@ impl LastStroke {
     }
 }
 
-/// What a shape's stroke's randomness is seeded with, and its second's (a dual brush's).
+/// What a shape's stroke's randomness is seeded with where it has no stroke of its own to take it
+/// from (see [`ShapeEdit::seed`]).
 pub(crate) const SHAPE_SEED: u32 = 0x5eed_1234;
-const SECOND_SHAPE_SEED: u32 = SHAPE_SEED ^ 0x5eed_0002;
+
+/// What a dual brush's second's randomness is seeded with, for a stroke seeded with `seed` (as a
+/// stroke drawn seeds it).
+fn second_seed(seed: u32) -> u32 {
+    seed ^ 0x5eed_0002
+}
 
 /// Whether stroke `number` (see [`Canvas::strokes_ended`]) made the last step: laid, or its end still
 /// queued for the frames to lay (an undo queued now takes it back once they have).
@@ -682,11 +696,11 @@ impl State {
             edit.replot = None;
         }
         let (Some(edit), Some(old)) = (self.shape.as_ref(), self.stroke.as_ref()) else { return None };
-        let (moves, shape) = (edit.moves, edit.shape.clone());
+        let (moves, shape, seed) = (edit.moves, edit.shape.clone(), edit.seed());
         // (the brush scaled as the stroke was, the canvas zoomed since or not)
         let scale = old.scale();
         // the outline is the path: nothing smooths it, or round its corners
-        let builder = StrokeBuilder::with_seed(old.brush().clone(), old.diameter(), old.pointer(), SHAPE_SEED)
+        let builder = StrokeBuilder::with_seed(old.brush().clone(), old.diameter(), old.pointer(), seed)
             .scaled(scale)
             .exact_path()
             .drawn_like(old);
@@ -696,14 +710,14 @@ impl State {
         let second = edit.stroke.as_ref().and_then(|s| s.second.as_ref()).map(|s| {
             let fresh = &s.fresh;
             let builder =
-                StrokeBuilder::with_seed(fresh.brush().clone(), fresh.diameter(), fresh.pointer(), SECOND_SHAPE_SEED)
+                StrokeBuilder::with_seed(fresh.brush().clone(), fresh.diameter(), fresh.pointer(), second_seed(seed))
                     .scaled(scale)
                     .exact_path()
                     .drawn_like(fresh);
             crate::pressure::pressed_like(builder, fresh)
         });
         // a brush engine's stroke drawn by it along the shape
-        let first = self.engine_again(builder, self.doc.current(), SHAPE_SEED);
+        let first = self.engine_again(builder, self.doc.current(), seed);
         Some(ShapeBuild { first, second, samples, moves, shape, scale })
     }
 
@@ -1299,7 +1313,7 @@ impl CanvasSession {
         let scale = last.line.scale();
         let stroke = last.laid_again(last.samples.clone());
         let along = StrokeAlong::of(&last.samples, last.pace);
-        let builder = StrokeBuilder::with_seed(last.brush, last.diameter, last.pointer.into(), SHAPE_SEED)
+        let builder = StrokeBuilder::with_seed(last.brush, last.diameter, last.pointer.into(), last.seed)
             .scaled(scale)
             .drawn_like(&last.line);
         st.stroke = Some(Box::new(crate::pressure::pressed_like(builder, &last.line)));
@@ -1489,15 +1503,16 @@ impl CanvasSession {
         st.shape_info()
     }
 
-    /// A finger put down (`down`) or lifted while the pen still holds the snapped shape: while
-    /// it is down the shape is shown as [`Shape::snapped`] makes it, its turn in whole steps;
-    /// lifted, as before. Whatever shows when the pen lifts is kept.
+    /// A finger put down (`down`) or lifted while the pen still holds the snapped shape: each one
+    /// put down switches the shape between as it was snapped and as [`Shape::snapped`] makes it
+    /// (an ellipse a circle, a rectangle a square, a line's turn in whole steps), and it stays so
+    /// as the finger lifts, until the next. Whatever shows when the pen lifts is kept.
     pub fn quickshape_finger(&self, down: bool) -> Option<QuickShapeInfo> {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let changed = match st.shape.as_mut()?.held.as_mut() {
-            Some(held) if held.finger != down => {
-                held.finger = down;
+            Some(held) if down => {
+                held.finger = !held.finger;
                 true
             }
             _ => false,

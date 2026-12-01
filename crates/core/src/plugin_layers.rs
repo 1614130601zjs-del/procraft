@@ -1060,14 +1060,14 @@ impl Recording {
     }
 
     /// It made a shape (QuickShape) of kind `kind` (as a plugin is told it) with `nodes`, drawn
-    /// along `samples`: kept as that, laid along them again exactly as the shape's stroke was drawn
-    /// (all at once, its seed, nothing smoothing them, a dual brush's first alone).
-    pub(crate) fn made_shape(&mut self, samples: &[Sample], kind: u8, nodes: &[Vec2]) {
+    /// along `samples` from `seed`: kept as that, laid along them again exactly as the shape's
+    /// stroke was drawn (all at once, its seed, nothing smoothing them, a dual brush's first alone).
+    pub(crate) fn made_shape(&mut self, samples: &[Sample], kind: u8, nodes: &[Vec2], seed: u32) {
         let item = &mut self.item;
         item.samples = samples.iter().filter(|s| s.is_finite()).copied().collect();
         item.batches = vec![u32::try_from(item.samples.len()).unwrap_or(0) | LIFTED];
         item.started = 0.0;
-        item.seed = crate::quickshape::SHAPE_SEED;
+        item.seed = seed;
         item.input = InputSettings::default();
         (item.rotation, item.seen_at, item.whole_pixels) = (0.0, 1.0, None);
         item.shape = Some(Arc::new((kind, nodes.to_vec())));

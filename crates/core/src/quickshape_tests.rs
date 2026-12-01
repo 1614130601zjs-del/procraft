@@ -230,23 +230,38 @@ fn a_circle_snapped_by_a_finger_keeps_the_size_it_was_dragged_to_when_dropped() 
     }
 }
 
-/// The finger that snapped a held shape lifting first shows it unsnapped again, as the pen holds
-/// it; the pen's lift then keeps that.
+/// A finger tapped while the pen holds a snapped ellipse switches it to a circle, and it stays a
+/// circle as the finger lifts (the tester's video of the reference: a quick tap turns it, and each
+/// tap after turns it back and forth); the pen's lift keeps what shows. Before, the circle showed
+/// only while the finger was down, so a quick tap seemed to do nothing.
 #[test]
-fn a_snapping_finger_lifted_first_leaves_the_shape_to_the_pen() {
+fn a_finger_tapped_on_a_held_shape_switches_it_and_it_stays_switched() {
     let Some(s) = session(1024, 1024) else { return };
     s.set_display_scale(2.0);
     s.set_brush_size(0.1);
-    let last = draw_and_hold(&s, PointerKind::Finger, &Hand::small(1.04));
+    let last = draw_and_hold(&s, PointerKind::Stylus, &Hand::small(1.04));
     let t = last.time_ms;
-    s.touch_down(2, PointerKind::Finger, touch_at(60.0, 980.0, t + 20.0));
-    assert_eq!(s.quickshape_info().unwrap().kind, QuickShapeKind::Circle);
-    let out = s.touch_up(2, touch_at(60.0, 980.0, t + 60.0));
-    assert!(out.contains(&TouchCommand::ShapeChanged), "{out:?}");
-    let ellipse = s.quickshape_info().unwrap();
-    assert_eq!(ellipse.kind, QuickShapeKind::Ellipse);
-    s.touch_up(1, touch_at(last.x, last.y, t + 100.0));
-    assert_eq!(s.quickshape_info().unwrap().handles, ellipse.handles);
+    let mut kinds = Vec::new();
+    // four quick taps (60 ms down, 250 ms apart), as in the video
+    for (k, at) in [(60.0f32, 980.0f32), (90.0, 960.0), (70.0, 990.0), (100.0, 970.0)].into_iter().enumerate() {
+        let down = t + 20.0 + 250.0 * k as f64;
+        let id = 2 + k as u64;
+        let out = s.touch_down(id, PointerKind::Finger, touch_at(at.0, at.1, down));
+        assert!(out.contains(&TouchCommand::ShapeChanged), "tap {k}: {out:?}");
+        s.touch_up(id, touch_at(at.0, at.1, down + 60.0));
+        kinds.push(s.quickshape_info().unwrap().kind);
+    }
+    use QuickShapeKind::{Circle, Ellipse};
+    assert_eq!(kinds, vec![Circle, Ellipse, Circle, Ellipse]);
+    // once more, and the pen lifts: the circle is kept
+    let down = t + 1100.0;
+    s.touch_down(9, PointerKind::Finger, touch_at(60.0, 980.0, down));
+    s.touch_up(9, touch_at(60.0, 980.0, down + 60.0));
+    let circle = s.quickshape_info().unwrap();
+    assert_eq!(circle.kind, Circle);
+    s.touch_up(1, touch_at(last.x, last.y, down + 120.0));
+    let kept = s.quickshape_info().unwrap();
+    assert_eq!((kept.kind, kept.handles), (Circle, circle.handles));
     s.quickshape_done();
 }
 
@@ -2036,4 +2051,147 @@ fn a_heavy_shape_edited_with_the_reference_window_open_is_laid_by_the_frames_alo
     }
     let over = beside.waited_most.saturating_sub(alone.waited_most);
     assert!(over < std::time::Duration::from_millis(100), "a frame waited {over:?} longer beside the window");
+}
+
+/// A stroke of `brush` drawn down an arc bulging right (window points, the pen pressing hardest in
+/// its middle) and held until it snaps: its stamps as drawn, and the shape's handles.
+fn drawn_arc(
+    s: &CanvasSession,
+    brush: procraft_engine::brush::Brush,
+) -> (Vec<procraft_engine::stroke::Stamp>, Vec<Vec2>) {
+    {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let tool = st.tool;
+        *st.brush_mut(tool).unwrap() = brush;
+    }
+    s.set_brush_size(0.3);
+    let pen: Vec<PenSample> = (0..=150)
+        .map(|i| {
+            let t = -1.0 + 2.0 * i as f32 / 150.0;
+            let a = t * 1.1;
+            PenSample {
+                x: 300.0 + 300.0 * a.cos(),
+                y: 500.0 + 300.0 * a.sin(),
+                pressure: 0.3 + 0.5 * (1.0 - t * t),
+                tilt: 0.0,
+                orientation: 0.0,
+                time_ms: f64::from(i) * 4.0,
+                roll: 0.0,
+            }
+        })
+        .collect();
+    s.stroke_begin(PointerKind::Stylus, pen[..1].to_vec());
+    s.stroke_add(pen[1..].to_vec());
+    let drawn = s.shared.lock().stroke.as_ref().unwrap().stamps();
+    let info = s.quickshape_hold().unwrap();
+    assert_eq!(info.kind, QuickShapeKind::Arc);
+    s.shared.lock().let_go_shape();
+    (drawn, info.handles.chunks(2).map(|h| Vec2::new(h[0], h[1])).collect())
+}
+
+/// The open stroke's stamps along the shape as it is now (laid here and now).
+fn shape_stamps(s: &CanvasSession) -> Vec<procraft_engine::stroke::Stamp> {
+    let mut st = s.shared.lock();
+    st.draw_shape_now();
+    st.stroke.as_ref().unwrap().stamps()
+}
+
+/// A shape's stroke draws its stamps with its stroke's own randomness: snapped, each stamp turns
+/// as the stroke's stamp in its place did (a brush scattering its stamps' turns, jittering their
+/// size, two at each place and the whole stroke turned at random), and its handles dragged it
+/// keeps them, stamp by stamp. (Drawn with a randomness of its own, a fixed one, the snapped
+/// shape's stamps all turned otherwise than the stroke's: none of the first ten kept its turn.)
+#[test]
+fn a_shape_keeps_its_strokes_random_stamps_as_it_snaps_and_is_edited() {
+    use procraft_engine::brush::{Brush, Shape};
+    let Some(s) = session(1000, 1000) else { return };
+    let jittery = Brush {
+        shape: Shape { scatter: 0.6, size_jitter: 0.5, count: 2, randomise: true, ..Shape::default() },
+        spacing: 0.9,
+        ..Brush::round_pen()
+    };
+    let (drawn, handles) = drawn_arc(&s, jittery);
+    let turned_alike = |a: &[procraft_engine::stroke::Stamp], b: &[procraft_engine::stroke::Stamp]| {
+        let n = a.len().min(b.len()).min(40);
+        let alike = a.iter().zip(b).take(n).filter(|(a, b)| {
+            let d = (a.angle - b.angle).rem_euclid(TAU);
+            d.min(TAU - d) < 1e-3
+        });
+        (alike.count(), n)
+    };
+    let snapped = shape_stamps(&s);
+    let (alike, n) = turned_alike(&drawn, &snapped);
+    println!(
+        "snapped: {alike} of the first {n} stamps turned as the stroke's ({} drawn, {} snapped)",
+        drawn.len(),
+        snapped.len()
+    );
+    assert!(n >= 30 && alike == n, "{alike} of {n}");
+    for (k, dx) in [-60.0, -160.0, 120.0].into_iter().enumerate() {
+        let middle = handles[1];
+        s.quickshape_move_handle(1, middle.x + dx, middle.y + 20.0 * k as f32);
+        let edited = shape_stamps(&s);
+        let (alike, n) = turned_alike(&snapped, &edited);
+        println!("its middle moved {dx}: {alike} of the first {n} stamps as snapped ({} stamps)", edited.len());
+        assert!(n >= 30 && alike == n, "{dx}: {alike} of {n}");
+    }
+}
+
+/// A shape's stroke is laid again along it as its handles move: its stamps stay evenly spaced (each
+/// gap the same share of its stamps' size, whatever the shape's bend), the first at its start and
+/// the last at its end, both as small as the stroke's pen made them there (its taper and the pen's
+/// pressure stay at its ends), however long the shape; laid again in well under a frame. Printed:
+/// the stamps, the spread of their gaps over their size, the ends and the time each took.
+#[test]
+fn a_shapes_stamps_stay_evenly_spaced_with_its_ends_at_its_ends_as_it_is_edited() {
+    use procraft_engine::brush::Brush;
+    let Some(s) = session(1000, 1000) else { return };
+    let (_, handles) = drawn_arc(&s, Brush { spacing: 1.2, ..Brush::round_pen() });
+    let mut wrong = Vec::new();
+    for (k, dx) in [0.0, -100.0, -250.0, -330.0, -420.0, 150.0].into_iter().enumerate() {
+        if dx != 0.0 {
+            let middle = handles[1];
+            s.quickshape_move_handle(1, middle.x + dx, middle.y + 30.0 * k as f32);
+        }
+        let started = std::time::Instant::now();
+        let stamps = shape_stamps(&s);
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let nodes = s.shared.lock().shape.as_ref().unwrap().geometry().1;
+        let (start, end) = (nodes[0], nodes[2]);
+        let (first, last) = (stamps[0], stamps[stamps.len() - 1]);
+        let biggest = stamps.iter().map(|s| s.radius).fold(0.0, f32::max);
+        // each gap over the mean of its two stamps' radii, through the middle 80% of the stroke
+        let shares: Vec<f32> = stamps
+            .windows(2)
+            .map(|w| w[0].center.distance(w[1].center) / (0.5 * (w[0].radius + w[1].radius)))
+            .collect();
+        let middle = &shares[shares.len() / 10..shares.len() - shares.len() / 10];
+        let (least, most) = middle.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+        println!(
+            "middle moved {dx:6.0}: {:3} stamps laid in {ms:5.2} ms, gap / size {least:.2}..{most:.2}, first {:.1} px from the start (r {:.1}), last {:.1} from the end (r {:.1}), biggest r {biggest:.1}",
+            stamps.len(),
+            first.center.distance(start),
+            first.radius,
+            last.center.distance(end),
+            last.radius,
+        );
+        if most > least * 1.25 {
+            wrong.push(format!("{dx}: gaps over size from {least} to {most}"));
+        }
+        if first.center.distance(start) > 1.0 || last.center.distance(end) > 4.0 * biggest {
+            wrong.push(format!(
+                "{dx}: its ends {} and {} from the shape's",
+                first.center.distance(start),
+                last.center.distance(end)
+            ));
+        }
+        if first.radius > 0.5 * biggest || last.radius > 0.75 * biggest {
+            wrong.push(format!("{dx}: its ends' stamps {} and {} of {biggest}", first.radius, last.radius));
+        }
+        if ms > 20.0 {
+            wrong.push(format!("{dx}: laid again in {ms} ms"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

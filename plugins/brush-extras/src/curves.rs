@@ -9,7 +9,9 @@
 //! A stroke that comes back round to where it began, bending in and out on its way (a cloud, a
 //! flower), snaps to a closed curve rather than the ellipse QuickShape makes of it: its last anchor
 //! is its first again, smooth there as anywhere. A loop that only bends one way is left the ellipse
-//! (or circle) it is.
+//! (or circle) it is. Only a stroke whose end meets its start closes: one left open (its end come
+//! back only near it, past a twist of its own) is an open curve, as is a spiral, which QuickShape
+//! would take for an ellipse.
 
 use crate::{CONTROLS, QUICKSHAPE_CURVES as FEATURE};
 
@@ -24,6 +26,11 @@ const TURNS_BACK: f32 = 0.1;
 /// Bends this near where a closed stroke's ends meet (a part of its size) are the join's, and
 /// never count as turning back.
 const JOIN: f32 = 0.12;
+/// A curve closes only where the stroke comes back this near its start (a part of its size): left
+/// farther apart, it stays open however near QuickShape's own measure takes it to be.
+const MEETS: f32 = 0.08;
+/// A stroke winding round more than this many times without meeting its start is a spiral.
+const SPIRAL_TURNS: f32 = 1.25;
 
 kit::quickshape_curve!(offered);
 
@@ -37,17 +44,25 @@ fn offered(points: &[P], found: Option<kit::ShapeKind>) -> Option<Vec<P>> {
 
 /// The curve offered for a stroke of `points`, QuickShape having found `found` first: one for a
 /// polyline (it bends more than once), for an arc the stroke doesn't follow (it bends one way and
-/// then the other, as no arc does), a closed one for a round loop that bends in and out, or when a
-/// curve is asked for by name (none found: closed if the stroke comes back round), else none.
+/// then the other, as no arc does), a closed one for a round loop that bends in and out and meets
+/// its start, an open one for a loop QuickShape closed that doesn't meet its start but bends in
+/// and out or winds round as a spiral, or when a curve is asked for by name (none found: closed if
+/// the stroke meets its start), else none.
 fn offer(points: &[P], found: Option<kit::ShapeKind>) -> Option<Vec<P>> {
     let valid: Vec<P> = points.iter().copied().filter(|p| p.0.is_finite() && p.1.is_finite()).collect();
     let pts = limit_samples(&valid);
+    let open = |pts: &[P]| Some(fit(pts)).filter(|nodes| nodes.len() >= 4);
     match found {
-        None if closed(&pts) => fit_closed(&pts).map(|(nodes, _)| nodes),
-        None | Some(kit::ShapeKind::Polyline) => Some(fit(&pts)).filter(|nodes| nodes.len() >= 4),
-        Some(kit::ShapeKind::Arc) if bends_both_ways(&pts) => Some(fit(&pts)).filter(|nodes| nodes.len() >= 4),
-        Some(kit::ShapeKind::Ellipse | kit::ShapeKind::Circle) if closed(&pts) => {
+        None if closed(&pts) && meets_itself(&pts) => fit_closed(&pts).map(|(nodes, _)| nodes),
+        None | Some(kit::ShapeKind::Polyline) => open(&pts),
+        Some(kit::ShapeKind::Arc) if bends_both_ways(&pts) => open(&pts),
+        Some(kit::ShapeKind::Ellipse | kit::ShapeKind::Circle) if closed(&pts) && meets_itself(&pts) => {
             fit_closed(&pts).filter(|(_, wavy)| *wavy).map(|(nodes, _)| nodes)
+        }
+        Some(kit::ShapeKind::Ellipse | kit::ShapeKind::Circle)
+            if closed(&pts) && (winds(&pts).abs() > SPIRAL_TURNS || bends_both_ways(&pts)) =>
+        {
+            open(&pts)
         }
         Some(_) => None,
     }
@@ -145,6 +160,36 @@ fn closed(pts: &[P]) -> bool {
     let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { return false };
     let way = path_length(pts);
     way > 0.0 && length(sub(last, first)) <= CLOSED * way
+}
+
+/// Whether the stroke meets its start again over the second half of its way: comes within
+/// [`MEETS`] of its size of it (running on past it, or ending at it). A stroke QuickShape takes for
+/// closed because its ends are near for one so long (a squiggle hooking back, a spiral) needn't.
+fn meets_itself(pts: &[P]) -> bool {
+    let Some(&start) = pts.first() else { return false };
+    let whole = path_length(pts);
+    let mut gone = 0.0;
+    let mut nearest = f32::MAX;
+    for w in pts.windows(2) {
+        gone += length(sub(w[1], w[0]));
+        if gone >= whole / 2.0 {
+            nearest = nearest.min(length(sub(w[1], start)));
+        }
+    }
+    nearest <= MEETS * size(pts)
+}
+
+/// How many times the stroke winds round, one way less the other (a loop once round is 1, a
+/// spiral of two and a half turns 2.5, an S 0): the turns between its stretches, taken at a
+/// hundredth of its size so a hand's tremor doesn't add up.
+fn winds(pts: &[P]) -> f32 {
+    let stretches = simplify(pts, 0.01 * size(pts));
+    let mut turned = 0.0f32;
+    for w in stretches.windows(3) {
+        let (u, v) = (sub(w[1], w[0]), sub(w[2], w[1]));
+        turned += (u.0 * v.1 - u.1 * v.0).atan2(u.0 * v.0 + u.1 * v.1);
+    }
+    turned / std::f32::consts::TAU
 }
 
 /// The closed curve round the stroke's bends, and whether it bends in and out (some bend turns
@@ -880,7 +925,7 @@ mod tests {
 
     #[test]
     fn a_loop_that_bends_in_and_out_closes_as_a_curve_not_an_ellipse() {
-        for over in [0.0, 0.1, -0.08] {
+        for over in [0.0, 0.1, -0.02] {
             let stroke = cloud(over);
             let nodes = offer(&stroke, Some(kit::ShapeKind::Ellipse)).expect("a closed curve");
             assert!(closes_smoothly(&nodes), "{over}: {nodes:?}");
@@ -906,6 +951,67 @@ mod tests {
             .flat_map(|w| (0..20).map(move |i| add(w[0], scale(sub(w[1], w[0]), i as f32 / 20.0))))
             .collect();
         assert!(offer(&stroke, Some(kit::ShapeKind::Ellipse)).is_some_and(|n| closes_smoothly(&n)));
+    }
+
+    /// Whether `nodes` are an open curve from near `stroke`'s start to near its end (a part of its
+    /// size), not closed.
+    fn open_along(nodes: &[P], stroke: &[P]) -> bool {
+        let (n, near) = (nodes.len(), 0.05 * size(stroke));
+        n >= 4
+            && nodes[0] != nodes[n - 1]
+            && length(sub(nodes[0], stroke[0])) < near
+            && length(sub(nodes[n - 1], stroke[stroke.len() - 1])) < near
+    }
+
+    /// The tester's strokes, which QuickShape takes for closed (their ends are near for strokes so
+    /// long): a squiggle whose end hooks back to a fifth of its size from its start, a cloud left an
+    /// eighth of the way short, and a spiral of two and a half turns. Each is an open curve along
+    /// the stroke, not one closed across the gap (the spiral's had a straight line across it).
+    #[test]
+    fn a_stroke_that_doesnt_meet_its_start_stays_an_open_curve() {
+        // the squiggle: a curl at the top left, round a big loop to the right and back along the
+        // middle, then zigzagging left to below its start
+        let corners = [
+            (120.0, 40.0),
+            (100.0, 28.0),
+            (128.0, 20.0),
+            (190.0, 40.0),
+            (215.0, 100.0),
+            (190.0, 150.0),
+            (150.0, 135.0),
+            (150.0, 95.0),
+            (128.0, 100.0),
+            (115.0, 75.0),
+            (97.0, 68.0),
+        ];
+        let squiggle: Vec<P> = corners
+            .windows(2)
+            .flat_map(|w| (0..16).map(move |i| add(w[0], scale(sub(w[1], w[0]), i as f32 / 16.0))))
+            .chain(std::iter::once((97.0, 68.0)))
+            .collect();
+        let gap = length(sub(squiggle[squiggle.len() - 1], squiggle[0])) / size(&squiggle);
+        assert!(closed(&squiggle) && gap > 0.15, "QuickShape takes it for closed, its gap {gap}");
+        let spiral: Vec<P> = (0..=400)
+            .map(|i| {
+                let t = i as f32 / 400.0 * 2.5 * std::f32::consts::TAU;
+                let r = 150.0 * (1.0 - 0.85 * i as f32 / 400.0);
+                (300.0 + r * t.cos(), 300.0 + r * t.sin())
+            })
+            .collect();
+        assert!(closed(&spiral), "QuickShape takes the spiral for closed");
+        assert!((winds(&spiral) - 2.5).abs() < 0.1, "{}", winds(&spiral));
+        for (name, stroke) in [("squiggle", squiggle), ("cloud", cloud(-0.125)), ("spiral", spiral)] {
+            for found in [kit::ShapeKind::Ellipse, kit::ShapeKind::Circle] {
+                let nodes = offer(&stroke, Some(found)).unwrap_or_default();
+                assert!(open_along(&nodes, &stroke), "{name} ({found:?}): {nodes:?}");
+            }
+            // asked for by name too
+            assert!(offer(&stroke, None).is_some_and(|n| open_along(&n, &stroke)), "{name} by name");
+        }
+        // a loop meeting its start still closes, and one bending one way is still the ellipse
+        assert!(offer(&cloud(0.03), Some(kit::ShapeKind::Ellipse)).is_some_and(|n| closes_smoothly(&n)));
+        let round = loop_of(|_| 150.0, 200, -0.15);
+        assert_eq!(offer(&round, Some(kit::ShapeKind::Ellipse)), None);
     }
 
     #[test]
