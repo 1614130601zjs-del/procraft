@@ -992,6 +992,84 @@ fn a_stroke_over_more_layers_than_fit_redraws_only_where_it_goes() {
     }
 }
 
+/// Discord (an imported PSD lagging again, a tablet drawing on it with a dual brush): an artwork of
+/// more layers than fit on the GPU, the layer drawn on in a group. Strokes of a dual brush, each
+/// beginning with its second cleared, one of them made into a shape (its second dropped), keep the
+/// caches the composite is made around: no remake begins, as a stroke starts or at all, and each
+/// frame redraws only where the stroke goes; the picture is the full composite's. Before, each
+/// such stroke let the caches go, and they were remade a part at a time, the layers kept
+/// compressed off the GPU brought back for it: a second of stalled frames after every stroke on
+/// the tablet's 41 layers.
+#[test]
+fn dual_strokes_over_more_layers_than_fit_keep_the_caches() {
+    let Some((gpu, _, _)) = setup() else { return };
+    let docs = [Document::new(W, W), Document::new(W, W)];
+    let canvases = [Canvas::new(&gpu, &docs[0]).unwrap(), Canvas::new(&gpu, &docs[1]).unwrap()];
+    let mut t = Twins { docs, canvases };
+    // room for three layers' textures only: the rest are parked
+    t.canvases[0].set_resident_budget(3 * u64::from(W * W * 4));
+    t.each(|doc, canvas| {
+        let base = doc.current();
+        fill(canvas, doc, base, [180, 180, 180]);
+        for i in 0..4u8 {
+            let id = doc.add_layer();
+            let at = Vec2::new(f32::from(i) * 4.0 + 2.0, 3.0);
+            paint(canvas, doc, id, [i * 50, 200 - i * 40, 90], at, 3.0, StrokeTool::Paint);
+        }
+        let a = doc.add_layer();
+        paint(canvas, doc, a, [200, 60, 60], Vec2::new(5.0, 9.0), 3.0, StrokeTool::Paint);
+        let b = doc.add_layer();
+        paint(canvas, doc, b, [60, 200, 60], Vec2::new(9.0, 9.0), 3.0, StrokeTool::Paint);
+        doc.set_current(a);
+        doc.toggle_pick(b);
+        let group = doc.group_chosen().unwrap();
+        doc.set_current(group);
+        for i in 0..2u8 {
+            let id = doc.add_layer();
+            doc.set_blend(id, BlendMode::Multiply);
+            let at = Vec2::new(f32::from(i) * 6.0 + 4.0, 13.0);
+            paint(canvas, doc, id, [230, 200 - i * 60, 40], at, 2.5, StrokeTool::Paint);
+        }
+        doc.set_current(b);
+        canvas.invalidate();
+    });
+    t.same(&gpu, 2, "made");
+    t.same(&gpu, 2, "made, parked");
+    assert!(t.canvases[0].composites_cached(), "made around caches");
+    let b = t.docs[0].current();
+    let paint_style = StrokeStyle::new(StrokeTool::Paint, [0.9, 0.1, 0.6], 1.0);
+    let second = procraft_gpu::SecondStroke { style: paint_style, mode: 0, threshold: -1.0, classic: false };
+    let remade = t.canvases[0].last_remake();
+    for stroke in 0..3u8 {
+        t.each(|_, canvas| canvas.begin_dual_stroke(b, paint_style, second));
+        for k in 0..4u8 {
+            let at = Vec2::new(3.0 + f32::from(k + stroke), 6.0 + f32::from(stroke * 2));
+            t.each(|_, canvas| {
+                canvas.add_stamps(&[Stamp::round(at, 1.5, 1.0)]);
+                canvas.add_second_stamps(&[Stamp::round(at, 2.0, 1.0)]);
+            });
+            // (the last stroke made into a shape: its second dropped)
+            if stroke == 2 && k == 2 {
+                t.each(|_, canvas| canvas.drop_second());
+            }
+            let (doc, canvas) = (&mut t.docs[0], &mut t.canvases[0]);
+            let composites = canvas.composites();
+            canvas.render(&gpu, doc, None);
+            assert_eq!(gpu.errors(), 0, "GPU validation errors");
+            assert!(!canvas.busy(), "stroke {stroke}, frame {k}: a remake began");
+            assert!(canvas.composites_cached(), "stroke {stroke}, frame {k}: the caches let go");
+            assert_eq!(canvas.composites(), composites + 1, "stroke {stroke}, frame {k}: the stroke not shown");
+            let drawn = canvas.last_composited();
+            let area = drawn.width() * drawn.height();
+            assert!(area <= W * W / 2, "stroke {stroke}, frame {k}: {drawn:?} redrawn ({area} of {} pixels)", W * W);
+        }
+        t.each(|_, canvas| canvas.end_stroke());
+        t.same(&gpu, 2, &format!("stroke {stroke} drawn"));
+        assert!(t.canvases[0].composites_cached(), "stroke {stroke}: made around caches still");
+        assert_eq!(t.canvases[0].last_remake(), remade, "stroke {stroke}: the caches were remade");
+    }
+}
+
 #[test]
 fn parked_layers_come_back_as_they_were() {
     let Some((gpu, _, _)) = setup() else { return };
