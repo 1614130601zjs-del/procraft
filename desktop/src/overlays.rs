@@ -267,6 +267,16 @@ impl Overlays {
         let mut chosen = None;
         self.spent = None;
         self.frost = None;
+        // the brush's outline (and its fill) on the canvas, under the bars and panels over it, as
+        // the canvas itself is: it ran over the top bar and the side bar near them
+        egui::Area::new(egui::Id::unique("brush cursor"))
+            .fixed_pos(window.min)
+            .order(egui::Order::Background)
+            .interactable(false)
+            .show(&ctx, |ui| {
+                ui.set_clip_rect(window);
+                self.draw_cursor(ui, current);
+            });
         let shown = egui::Area::new(egui::Id::unique("canvas overlays"))
             .fixed_pos(window.min)
             .order(egui::Order::Middle)
@@ -293,62 +303,6 @@ impl Overlays {
                     }
                 }
                 self.notice_band(ui, under_bar, window);
-                // hovering, the brush's stamp in the colour, as strongly as it paints, under its
-                // outline
-                if let (Some((at, r, _)), Some((stamp, side, strength, size))) = (self.cursor, &self.cursor_fill)
-                    && r >= 2.0
-                    && r * size >= 1.0
-                    && stamp.len() >= side * side
-                {
-                    let key = crate::chrome::stamp_key(stamp, *side);
-                    let picture = match self.cursor_fill_picture.take() {
-                        Some((k, t)) if k == key => t,
-                        _ => {
-                            let pixels = stamp.iter().map(|&a| Color32::from_white_alpha(a)).collect();
-                            let image = egui::ColorImage { size: [*side, *side], pixels, ..Default::default() };
-                            ui.ctx().load_texture("cursor fill", image, TextureOptions::LINEAR)
-                        }
-                    };
-                    let (sin, cos) = self.cursor_turn.sin_cos();
-                    let corner = |x: f32, y: f32| at + vec2(x * cos - y * sin, x * sin + y * cos) * r * *size;
-                    let colour = current.gamma_multiply(*strength);
-                    let mut mesh = egui::Mesh::with_texture(picture.id());
-                    for (x, y, u, v) in
-                        [(-1.0, -1.0, 0.0, 0.0), (1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0), (-1.0, 1.0, 0.0, 1.0)]
-                    {
-                        mesh.vertices.push(egui::epaint::Vertex { pos: corner(x, y), uv: pos2(u, v), color: colour });
-                    }
-                    mesh.add_triangle(0, 1, 2);
-                    mesh.add_triangle(0, 2, 3);
-                    ui.painter().add(egui::Shape::mesh(mesh));
-                    self.cursor_fill_picture = Some((key, picture));
-                }
-                // the brush's outline where the pen paints: a thin dark ring with a light edge, or
-                // the colour, as the brush says
-                if let Some((at, r, outline)) = self.outline() {
-                    // it stands in for the system's pointer (none drawn over it)
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                    let (under, over) = match outline {
-                        2 => (egui::Stroke::new(3.0, Color32::from_white_alpha(0x99)), egui::Stroke::new(1.5, current)),
-                        _ => (egui::Stroke::new(3.0, Color32::WHITE), egui::Stroke::new(1.0, Color32::BLACK)),
-                    };
-                    for stroke in [under, over] {
-                        if self.cursor_shape.is_empty() {
-                            ui.painter().circle_stroke(at, r, stroke);
-                        }
-                        // the brush's own shape, across its diameter, turned as the stamps are
-                        let (sin, cos) = self.cursor_turn.sin_cos();
-                        for ring in &self.cursor_shape {
-                            let points: Vec<Pos2> = ring
-                                .as_chunks::<2>()
-                                .0
-                                .iter()
-                                .map(|&[x, y]| at + egui::vec2(x * cos - y * sin, x * sin + y * cos) * (2.0 * r))
-                                .collect();
-                            ui.painter().add(egui::Shape::closed_line(points, stroke));
-                        }
-                    }
-                }
                 if self.shape_editing
                     && let Some(info) = &self.shape
                 {
@@ -370,6 +324,67 @@ impl Overlays {
             ctx.move_to_top(shown.response.layer_id);
         }
         chosen
+    }
+
+    /// The brush's outline where the pointer hovers (or the pen paints), and the stamp filling it
+    /// as the brush's Hover fill says, in the paint colour `current`.
+    fn draw_cursor(&mut self, ui: &Ui, current: Color32) {
+        // hovering, the brush's stamp in the colour, as strongly as it paints, under its
+        // outline
+        if let (Some((at, r, _)), Some((stamp, side, strength, size))) = (self.cursor, &self.cursor_fill)
+            && r >= 2.0
+            && r * size >= 1.0
+            && stamp.len() >= side * side
+        {
+            let key = crate::chrome::stamp_key(stamp, *side);
+            let picture = match self.cursor_fill_picture.take() {
+                Some((k, t)) if k == key => t,
+                _ => {
+                    let pixels = stamp.iter().map(|&a| Color32::from_white_alpha(a)).collect();
+                    let image = egui::ColorImage { size: [*side, *side], pixels, ..Default::default() };
+                    ui.ctx().load_texture("cursor fill", image, TextureOptions::LINEAR)
+                }
+            };
+            let (sin, cos) = self.cursor_turn.sin_cos();
+            let corner = |x: f32, y: f32| at + vec2(x * cos - y * sin, x * sin + y * cos) * r * *size;
+            let colour = current.gamma_multiply(*strength);
+            let mut mesh = egui::Mesh::with_texture(picture.id());
+            for (x, y, u, v) in
+                [(-1.0, -1.0, 0.0, 0.0), (1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0), (-1.0, 1.0, 0.0, 1.0)]
+            {
+                mesh.vertices.push(egui::epaint::Vertex { pos: corner(x, y), uv: pos2(u, v), color: colour });
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            ui.painter().add(egui::Shape::mesh(mesh));
+            self.cursor_fill_picture = Some((key, picture));
+        }
+        // the brush's outline where the pen paints: a thin dark ring with a light edge, or
+        // the colour, as the brush says
+        if let Some((at, r, outline)) = self.outline() {
+            // it stands in for the system's pointer (none drawn over it)
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            let (under, over) = match outline {
+                2 => (egui::Stroke::new(3.0, Color32::from_white_alpha(0x99)), egui::Stroke::new(1.5, current)),
+                _ => (egui::Stroke::new(3.0, Color32::WHITE), egui::Stroke::new(1.0, Color32::BLACK)),
+            };
+            for stroke in [under, over] {
+                if self.cursor_shape.is_empty() {
+                    ui.painter().circle_stroke(at, r, stroke);
+                }
+                // the brush's own shape, across its diameter, turned as the stamps are
+                let (sin, cos) = self.cursor_turn.sin_cos();
+                for ring in &self.cursor_shape {
+                    let points: Vec<Pos2> = ring
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[x, y]| at + egui::vec2(x * cos - y * sin, x * sin + y * cos) * (2.0 * r))
+                        .collect();
+                    ui.painter().add(egui::Shape::closed_line(points, stroke));
+                }
+            }
+        }
     }
 
     /// The notice band: it slides down from under the bar, stays a moment, and slides back.
