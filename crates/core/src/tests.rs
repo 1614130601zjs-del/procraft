@@ -3658,16 +3658,12 @@ fn an_old_gpu_paints_smudges_and_liquifies_as_others_do() {
     );
 }
 
-/// #444: on a GPU held to a PowerVR Rogue GE8320's limits (as a Galaxy A04e's log gave them:
-/// textures of 8192 pixels, buffers of 2047 MB, storage bindings of 128 MB, 8 storage buffers a
-/// stage, workgroups of 512 with 16 KB shared), its texture copies drawn as on its OpenGL ES and its
-/// 32-bit float textures reading back as nothing as they did there (see the GPU crate's
-/// `float_reads.rs`), Liquify opens on a painted layer, and a finger's stroke in each of its ways
-/// (crystals' pieces thrown off as it lifts) changes the picture, as on a full GPU (within a few
-/// steps of 8 bits where an edge is pushed); kept, it stays so. No GPU error anywhere.
-#[test]
-fn liquify_moves_paint_on_a_powervr_s_limits_where_full_floats_read_as_nothing() {
-    use crate::adjust::{LiquifyBrush, LiquifyKind};
+/// A GPU held to a PowerVR Rogue GE8320's limits (as a Galaxy A04e's log gave them: textures of
+/// 8192 pixels, buffers of 2047 MB, storage bindings of 128 MB, 8 storage buffers a stage,
+/// workgroups of 512 with 16 KB shared), its texture copies drawn as on its OpenGL ES and its
+/// 32-bit and half float textures reading back as nothing as its 32-bit ones did there (see the GPU
+/// crate's `float_reads.rs`); none without a GPU.
+fn powervr_gl() -> Option<Gpu> {
     let limits = procraft_gpu::wgpu::Limits {
         max_texture_dimension_1d: 8192,
         max_texture_dimension_2d: 8192,
@@ -3678,17 +3674,26 @@ fn liquify_moves_paint_on_a_powervr_s_limits_where_full_floats_read_as_nothing()
         max_compute_workgroup_storage_size: 16 << 10,
         ..procraft_gpu::wgpu::Limits::downlevel_defaults()
     };
-    let (Ok(full), Ok(weak)) = (Gpu::headless(), Gpu::headless_limited(limits)) else {
+    let gpu = Gpu::headless_limited(limits).ok()?;
+    gpu.settle_float_reads(procraft_gpu::wgpu::TextureFormat::Rg32Float, false);
+    gpu.settle_float_reads(procraft_gpu::wgpu::TextureFormat::Rg16Float, false);
+    gpu.draw_copies(true);
+    Some(gpu)
+}
+
+/// #444: on a GPU held to a PowerVR Rogue GE8320's on its OpenGL ES (see [`powervr_gl`]), Liquify
+/// opens on a painted layer, and a finger's stroke in each of its ways (crystals' pieces thrown off
+/// as it lifts) changes the picture, as on a full GPU (within a few steps of 8 bits where an edge
+/// is pushed); kept, it stays so. No GPU error anywhere.
+#[test]
+fn liquify_moves_paint_on_a_powervr_s_limits_where_full_floats_read_as_nothing() {
+    use crate::adjust::{LiquifyBrush, LiquifyKind};
+    let (Ok(full), Some(weak)) = (Gpu::headless(), powervr_gl()) else {
         return eprintln!("skipped: no GPU");
     };
-    let (full_floats, half_floats) =
-        (procraft_gpu::wgpu::TextureFormat::Rg32Float, procraft_gpu::wgpu::TextureFormat::Rg16Float);
     if !full.liquifies_in_floats() {
         return eprintln!("skipped: no GPU liquifying in floats to hold it to");
     }
-    weak.settle_float_reads(full_floats, false);
-    weak.settle_float_reads(half_floats, false);
-    weak.draw_copies(true);
     let kinds = [
         LiquifyKind::Push,
         LiquifyKind::TwirlRight,
@@ -3754,6 +3759,149 @@ fn liquify_moves_paint_on_a_powervr_s_limits_where_full_floats_read_as_nothing()
         // nothing would be its whole change apart)
         assert!(most <= 16 && mean < 0.1, "{name}: {most} {n} {mean}");
     }
+}
+
+/// #486, Liquify moving nothing on a phone, as a video showed it: a 720 x 1600 screen, an artwork
+/// larger than it (1800 x 2400, shown at 0.4 to fill its width) with lines drawn over colour on a
+/// layer above it, the composite made around a picture of the layers below (as on a device of
+/// little memory), the Reference window open on an imported picture, and Liquify as it opens (Push,
+/// Size 50%, Pressure Max, no distortion or momentum) pushed across the lines by a finger's
+/// touches, then again at Size 80%. On a GPU held to a PowerVR Rogue's on OpenGL ES (see
+/// [`powervr_gl`]), whose 32-bit float field read back as nothing, each push carries the lines
+/// along (a hundred pixels and more on average) to where a full GPU does, within a part of a pixel
+/// (its field kept in integers rounds as half floats do, not as the GPU's own blending: here 0.1
+/// of a pixel on average and 0.55 at most, after pushes of 175 and 370), and kept, Liquify leaves
+/// them so. No GPU error anywhere.
+#[test]
+fn liquify_moves_paint_on_a_phone_with_a_powervr_s_opengl_under_the_reference_window() {
+    use crate::adjust::LiquifyKind;
+    use crate::{Adjustment, ReferenceShows};
+    let (Some(full), Some(weak)) = (headless_gpu(), powervr_gl()) else { return };
+    if !full.liquifies_in_floats() {
+        return eprintln!("skipped: no GPU liquifying in floats to hold it to");
+    }
+    let (width, height, screen) = (1800, 2400, (720, 1600));
+    // a picture of its own for the Reference window
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(96, 64, image::Rgba([60, 120, 60, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let pictures = [full, weak].map(|gpu| {
+        let s = CanvasSession::new(width, height);
+        {
+            let mut st = s.shared.lock();
+            st.window_size = screen;
+            st.view = Some(View::fit((width, height), screen));
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+            st.canvas.as_mut().unwrap().set_cache_composites(true);
+        }
+        // a stroke from one window point to another
+        let stroke = |(x0, y0): (f32, f32), (x1, y1): (f32, f32)| {
+            s.stroke_begin(PointerKind::Finger, vec![sample(x0, y0, 0.0)]);
+            let along = |i: u32| {
+                let t = i as f32 / 24.0;
+                sample(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, f64::from(i) * 8.0)
+            };
+            s.stroke_add((1..=24).map(along).collect());
+            s.stroke_end(vec![]);
+        };
+        // colour across the middle, then lines down over it on a layer of their own
+        s.set_color(0.9, 0.85, 0.4);
+        s.set_brush_size(1.0);
+        for y in [600.0, 680.0, 760.0] {
+            stroke((80.0, y), (640.0, y));
+        }
+        s.add_layer();
+        s.set_color(0.15, 0.15, 0.2);
+        s.set_brush_size(0.3);
+        for x in [240.0, 330.0, 420.0, 510.0] {
+            stroke((x, 520.0), (x, 880.0));
+        }
+        s.set_reference_picture(png.get_ref().clone());
+        let mut window = s.reference_window();
+        window.shown = true;
+        window.shows = ReferenceShows::Image;
+        s.set_reference_window(window);
+        let mut shown = vec![picture(&s)];
+        assert!(s.adjustment_start(Adjustment::Liquify), "Liquify opens");
+        let open = s.adjustment_shown();
+        assert_eq!((open.liquify_kind, open.liquify.as_slice()), (LiquifyKind::Push, [0.5, 1.0, 0.0, 0.0].as_slice()));
+        // a finger dragged across the lines along `y` from `x0` to `x1`, as quick as in the video
+        let push = |x0: f32, x1: f32, y: f32, ms: f64| {
+            s.touch_down(1, PointerKind::Finger, vec![sample(x0, y, ms)]);
+            for i in 1..=30 {
+                let x = x0 + (x1 - x0) * i as f32 / 30.0;
+                s.touch_move(1, vec![sample(x, y, ms + f64::from(i) * 16.0)]);
+            }
+            s.touch_up(1, vec![sample(x1, y, ms + 500.0)]);
+        };
+        push(200.0, 520.0, 700.0, 1000.0);
+        shown.push(picture(&s));
+        s.adjustment_liquify_value(0, 0.8);
+        push(560.0, 260.0, 620.0, 3000.0);
+        shown.push(picture(&s));
+        assert!(s.adjustment_end(true));
+        assert_eq!(s.take_failure(), None);
+        shown.push(picture(&s));
+        shown
+    });
+    let [on_full, on_weak] = pictures;
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+    for (k, name) in ["push at 50%", "push at 80%"].into_iter().enumerate() {
+        let (before, full, weak) = (&on_full[k], &on_full[k + 1], &on_weak[k + 1]);
+        // each line where it crosses a row it was pushed along in: how far a full GPU took it, and
+        // how far from there the other left it
+        let (mut moved, mut off) = (Vec::new(), Vec::new());
+        for y in (0..height).step_by(2) {
+            let [was, now, other] = [before, full, weak].map(|px| line_middles(px, width, y));
+            if was.len() != now.len() || now.len() != other.len() {
+                continue;
+            }
+            for ((a, b), c) in was.iter().zip(&now).zip(&other) {
+                if (b - a).abs() > 5.0 {
+                    moved.push((b - a).abs());
+                    off.push((c - b).abs());
+                }
+            }
+        }
+        let most = off.iter().copied().fold(0.0, f32::max);
+        eprintln!(
+            "{name}: {} crossings of the lines pushed {:.1} px on average by a full GPU, {:.1} at most; the other \
+             left them {:.3} px from there on average, {most:.3} at most",
+            moved.len(),
+            mean(&moved),
+            moved.iter().copied().fold(0.0, f32::max),
+            mean(&off)
+        );
+        assert!(moved.len() > 500 && mean(&moved) > 100.0, "{name}: the lines were hardly pushed");
+        assert!(mean(&off) < 0.15 && most < 0.75, "{name}: left {} px off on average, {most} at most", mean(&off));
+    }
+    // kept, the picture is the one last shown
+    assert!(differ(&on_weak[2], &on_weak[3]).0 <= 1, "kept: {:?}", differ(&on_weak[2], &on_weak[3]));
+}
+
+/// Where dark lines cross row `y` of picture `px` (`width` wide): the middle of each run of pixels
+/// darker than the colour under them, weighted by how much darker (by green, which the lines lack
+/// and white and yellow have).
+fn line_middles(px: &[u8], width: u32, y: u32) -> Vec<f32> {
+    let row = px.chunks(4).skip((y * width) as usize).take(width as usize);
+    let mut middles = Vec::new();
+    let (mut sum, mut weight) = (0.0f32, 0.0f32);
+    for (x, p) in row.enumerate() {
+        let dark = (215.0 - f32::from(p[1])).max(0.0);
+        if dark > 0.0 {
+            sum += x as f32 * dark;
+            weight += dark;
+        } else if weight > 0.0 {
+            middles.push(sum / weight);
+            (sum, weight) = (0.0, 0.0);
+        }
+    }
+    if weight > 0.0 {
+        middles.push(sum / weight);
+    }
+    middles
 }
 
 #[test]
