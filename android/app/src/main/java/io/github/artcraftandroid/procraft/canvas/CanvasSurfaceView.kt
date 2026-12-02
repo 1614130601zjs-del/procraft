@@ -435,10 +435,10 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
      * erases while held).
      */
     private fun penButton(e: MotionEvent): Boolean {
-        if (isPen(e.getToolType(0), e.source)) penAt = Offset(e.x, e.y)
+        if (isPenOf(e, 0)) penAt = Offset(e.x, e.y)
         // by what the event says is held: some pens' drivers send no press of their own, only their
         // hover and touch events with the button in them
-        val penIn = (0 until e.pointerCount).any { isPen(e.getToolType(it), e.source) }
+        val penIn = (0 until e.pointerCount).any { isPenOf(e, it) }
         if (penIn) {
             // a key that comes now may be the pen's button's (the log tells it)
             vm.penHeardAt = e.eventTime
@@ -668,7 +668,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         val axis = device?.getMotionRange(MotionEvent.AXIS_PRESSURE, e.source)?.let { it.min..it.max }
         AppLog.i(TAG, pointerFacts(what, deviceFacts(device), toolType, e.source, kindOf(e, i), e.getPressure(i), axis, e.buttonState, e.getTouchMajor(i)))
         // every axis a pen's device says it gives (a barrel's turn has no axis of Android's own)
-        if (isPen(toolType, e.source)) {
+        if (isPenOf(e, i)) {
             val axes = device?.motionRanges.orEmpty().filter { it.source and e.source != 0 }.map { MotionEvent.axisToString(it.axis) }.distinct()
             AppLog.i(TAG, "its axes: ${axes.joinToString().ifEmpty { "none said" }}")
             // and the keys its buttons may come as, and whether the system hands its buttons on at all
@@ -686,7 +686,7 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
         val own = e.actionMasked == MotionEvent.ACTION_BUTTON_PRESS || e.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
         val named = if (own) e.actionButton else 0
         if (!penButtonsTold.isNew(e.deviceId, e.buttonState, named)) return
-        val tool = (0 until e.pointerCount).map { e.getToolType(it) }.firstOrNull { isPen(it, e.source) } ?: e.getToolType(0)
+        val tool = (0 until e.pointerCount).firstOrNull { isPenOf(e, it) }?.let { e.getToolType(it) } ?: e.getToolType(0)
         AppLog.i(TAG, penButtonsFacts(MotionEvent.actionToString(e.action), e.buttonState, named, tool, e.source, e.deviceId))
     }
 

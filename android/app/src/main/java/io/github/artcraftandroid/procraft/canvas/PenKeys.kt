@@ -62,8 +62,53 @@ internal const val SECOND_BUTTON = 2
 internal fun penButtonsIn(buttonState: Int): Int =
     (if (buttonState and PEN_FIRST != 0) FIRST_BUTTON else 0) or (if (buttonState and PEN_SECOND != 0) SECOND_BUTTON else 0)
 
-/** Whether a pointer of [toolType] from [source] is a pen's (its tip or its eraser end): see [pointerKind]. */
-internal fun isPen(toolType: Int, source: Int) = pointerKind(toolType, source).let { it == PointerKind.STYLUS || it == PointerKind.STYLUS_ERASER }
+/**
+ * Whether a pointer of [toolType] from [source] is a pen's (its tip or its eraser end), from a pen
+ * tablet that gives its pen as a finger or not ([penTablet]): see [pointerKind].
+ */
+internal fun isPen(toolType: Int, source: Int, penTablet: Boolean = false) =
+    pointerKind(toolType, source, penTablet = penTablet).let { it == PointerKind.STYLUS || it == PointerKind.STYLUS_ERASER }
+
+/** Whether pointer [index] of [e] is a pen's (see [isPen]), its device a pen tablet or not ([PenTablets]). */
+internal fun isPenOf(e: MotionEvent, index: Int) = isPen(e.getToolType(index), e.source, PenTablets.of(e.deviceId))
+
+/**
+ * USB pen tablets and pen displays whose pen comes to Android as a finger (a touchscreen's contact,
+ * its pressure kept), by their vendor's USB id: Huion and its Gaomon (0x256c), and UGEE and its
+ * XP-Pen (0x28bd).
+ */
+private val PEN_TABLET_VENDORS = setOf(0x256c, 0x28bd)
+
+/** The same, by the words their devices are named with ("HUION Huion Tablet_H640P", "UGTABLET 6 inch PenTablet"). */
+private val PEN_TABLET_NAME = Regex("""huion|gaomon|ugee|ugtablet|ugpen|xp-?pen|hanvon""", RegexOption.IGNORE_CASE)
+
+/** A pen display's own touchscreen comes as a device of its own, named so: its fingers stay fingers. */
+private val TOUCH_NAME = Regex("""touch""", RegexOption.IGNORE_CASE)
+
+/**
+ * Whether an input device of USB vendor [vendorId] called [name] is a pen tablet that gives its pen
+ * as a finger: plugged in, not [builtIn] (a pen tablet maker's own Android tablet keeps its
+ * fingers), by the vendor or the words in its name ([PEN_TABLET_VENDORS], [PEN_TABLET_NAME]), and
+ * not a pen display's own touchscreen ([TOUCH_NAME]). Its fingers are then its pen's tip (see
+ * [pointerKind]): such a tablet has no fingers of its own, and a pen read as a finger paints with
+ * a finger's settings and no pressure, or not at all with painting by finger off.
+ */
+internal fun penTabletDevice(vendorId: Int, name: String, builtIn: Boolean = false): Boolean =
+    !builtIn && (vendorId in PEN_TABLET_VENDORS || PEN_TABLET_NAME.containsMatchIn(name)) && !TOUCH_NAME.containsMatchIn(name)
+
+/** Which input devices are pen tablets giving their pen as a finger ([penTabletDevice]), asked once a device. */
+internal object PenTablets {
+    private val known = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+
+    /** Whether device [deviceId] is one (false for one the system no longer has). */
+    fun of(deviceId: Int): Boolean = known.getOrPut(deviceId) {
+        InputDevice.getDevice(deviceId)?.let {
+            // (built in or plugged in is told from Android 10 on)
+            val builtIn = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !it.isExternal
+            penTabletDevice(it.vendorId, it.name.orEmpty(), builtIn)
+        } ?: false
+    }
+}
 
 /** Whether an event's [source] says it came from a pen (a Bluetooth pen's says so too). */
 private fun fromStylus(source: Int) = source and InputDevice.SOURCE_STYLUS == InputDevice.SOURCE_STYLUS
@@ -78,16 +123,18 @@ private val TOUCHPAD_GESTURES = setOf(3, 4, 5)
 /**
  * What a pointer is to the canvas, by its [toolType], the [source] its event came from and the
  * event's [classification] (0 where the system has none): a pen's tip or eraser end, or a pointer
- * whose driver doesn't say what it is (an unknown tool type) in an event from a pen; a mouse, or a
- * touchpad moving the pointer (Android gives that one a finger's tool type), which does what a
- * touch is set to do, with no pressure, and is never taken for a hand resting by the pen; else a
- * finger. A touchpad's own swipes and pinches stay fingers'.
+ * whose driver doesn't say what it is (an unknown tool type) in an event from a pen; a finger or an
+ * unknown tool from a pen tablet that gives its pen so ([penTablet], see [penTabletDevice]) is its
+ * pen's tip too; a mouse, or a touchpad moving the pointer (Android gives that one a finger's tool
+ * type), which does what a touch is set to do, with no pressure, and is never taken for a hand
+ * resting by the pen; else a finger. A touchpad's own swipes and pinches stay fingers'.
  */
-internal fun pointerKind(toolType: Int, source: Int, classification: Int = 0): PointerKind = when {
+internal fun pointerKind(toolType: Int, source: Int, classification: Int = 0, penTablet: Boolean = false): PointerKind = when {
     toolType == MotionEvent.TOOL_TYPE_STYLUS -> PointerKind.STYLUS
     toolType == MotionEvent.TOOL_TYPE_ERASER -> PointerKind.STYLUS_ERASER
     toolType == MotionEvent.TOOL_TYPE_MOUSE -> PointerKind.MOUSE
     toolType == MotionEvent.TOOL_TYPE_UNKNOWN && fromStylus(source) -> PointerKind.STYLUS
+    penTablet && (toolType == MotionEvent.TOOL_TYPE_FINGER || toolType == MotionEvent.TOOL_TYPE_UNKNOWN) -> PointerKind.STYLUS
     source and InputDevice.SOURCE_MOUSE == InputDevice.SOURCE_MOUSE && classification !in TOUCHPAD_GESTURES -> PointerKind.MOUSE
     else -> PointerKind.FINGER
 }
@@ -112,9 +159,13 @@ internal fun palmContact(toolType: Int, kind: PointerKind, touchMajor: Float, xd
     else -> touchMajor / xdpi * 25.4f >= PALM_MM
 }
 
-/** What pointer [index] of [e] is to the canvas (see [pointerKind]). */
-internal fun pointerKindOf(e: MotionEvent, index: Int): PointerKind =
-    pointerKind(e.getToolType(index), e.source, if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) e.classification else 0)
+/** What pointer [index] of [e] is to the canvas (see [pointerKind]), its device a pen tablet or not ([PenTablets]). */
+internal fun pointerKindOf(e: MotionEvent, index: Int): PointerKind = pointerKind(
+    e.getToolType(index),
+    e.source,
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) e.classification else 0,
+    PenTablets.of(e.deviceId),
+)
 
 /**
  * [settings] as the tablet takes them: a mouse, or a touchpad moving the pointer, does what a finger

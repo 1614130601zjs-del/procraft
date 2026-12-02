@@ -468,6 +468,50 @@ class PenKeysTest {
     }
 
     /**
+     * A USB pen tablet or pen display that gives its pen as a finger (Huion's, Gaomon's, UGEE's and
+     * XP-Pen's in their Android mode) has it taken for the pen, by the device's vendor or name: it
+     * paints with the pen's settings and pressure, and is never a palm. Its own touchscreen (a pen
+     * display's, named so), the tablet's own screen and other devices' fingers stay fingers.
+     */
+    @Test
+    fun a_pen_tablet_that_gives_its_pen_as_a_finger_paints_as_the_pen() {
+        val screen = InputDevice.SOURCE_TOUCHSCREEN
+        val finger = MotionEvent.TOOL_TYPE_FINGER
+        // by vendor (Huion and Gaomon 0x256c, UGEE and XP-Pen 0x28bd), or by name
+        assertEquals(true, penTabletDevice(0x256c, "HUION Huion Tablet_H640P"))
+        assertEquals(true, penTabletDevice(0x256c, "GAOMON Gaomon Tablet_M10K"))
+        assertEquals(true, penTabletDevice(0x28bd, "UGTABLET 6 inch PenTablet"))
+        assertEquals(true, penTabletDevice(0, "HUION Kamvas 13"))
+        assertEquals(true, penTabletDevice(0x1234, "XP-Pen Deco 01 V2"))
+        assertEquals(true, penTabletDevice(0x1234, "UGEE M708"))
+        assertEquals(true, penTabletDevice(0x1234, "HANVON PenTablet"))
+        // not a pen display's own touchscreen, a tablet's built-in screen or pen, nor a Wacom (its fingers are fingers)
+        assertEquals(false, penTabletDevice(0x28bd, "UGTABLET Artist Pro 16TP Touch"))
+        assertEquals(false, penTabletDevice(0x256c, "HUION Kamvas Pro 13 Touchscreen"))
+        assertEquals(false, penTabletDevice(0, "NVTCapacitiveTouchScreen"))
+        assertEquals(false, penTabletDevice(0, "NVTCapacitivePen"))
+        assertEquals(false, penTabletDevice(0x056a, "Wacom Intuos S Finger"))
+        assertEquals(false, penTabletDevice(0, "sec_e-pen"))
+        // nor a pen tablet maker's own Android tablet's built-in screen, whatever it is named
+        assertEquals(false, penTabletDevice(0x28bd, "UGEE touch panel", builtIn = true))
+        assertEquals(false, penTabletDevice(0x28bd, "XPPen digitizer", builtIn = true))
+        assertEquals(true, penTabletDevice(0x28bd, "XPPen digitizer", builtIn = false))
+        // its finger (and an unknown tool) is the pen's tip; its pen's own tool types as ever
+        assertEquals(PointerKind.STYLUS, pointerKind(finger, screen, penTablet = true))
+        assertEquals(PointerKind.STYLUS, pointerKind(MotionEvent.TOOL_TYPE_UNKNOWN, screen, penTablet = true))
+        assertEquals(PointerKind.STYLUS, pointerKind(MotionEvent.TOOL_TYPE_STYLUS, screen, penTablet = true))
+        assertEquals(PointerKind.STYLUS_ERASER, pointerKind(MotionEvent.TOOL_TYPE_ERASER, screen, penTablet = true))
+        assertEquals(true, isPen(finger, screen, penTablet = true))
+        // never a palm, however big its contact reads
+        assertEquals(false, palmContact(finger, pointerKind(finger, screen, penTablet = true), 400f, 287f))
+        // (a mouse from it stays a mouse; other devices' fingers stay fingers)
+        assertEquals(PointerKind.MOUSE, pointerKind(MotionEvent.TOOL_TYPE_MOUSE, InputDevice.SOURCE_MOUSE, penTablet = true))
+        assertEquals(PointerKind.FINGER, pointerKind(finger, screen))
+        assertEquals(PointerKind.FINGER, pointerKind(finger, screen or InputDevice.SOURCE_STYLUS))
+        assertEquals(false, isPen(finger, screen))
+    }
+
+    /**
      * A hand resting on the screen never paints: a contact the screen calls a palm (one that tells
      * palms apart names them), at any size, and a finger's 25 mm or more across; a fingertip, a
      * pen's or a mouse's contact never, nor any on a screen that says nothing of a touch's size.
