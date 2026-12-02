@@ -51,6 +51,15 @@ impl Input {
     }
 }
 
+/// Each pointer's newest place in `input`, a move (none for anything else).
+fn newest_places(input: &Input) -> Vec<(u64, PenSample)> {
+    match input {
+        Input::Move(id, samples) => samples.last().map(|s| (*id, *s)).into_iter().collect(),
+        Input::Moves(moves) => moves.iter().filter_map(|m| m.samples.last().map(|s| (m.id, *s))).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The input kept for later, in order, and the host's clock as the newest input told it.
 #[derive(Default)]
 pub(crate) struct Mail {
@@ -93,8 +102,14 @@ impl CanvasSession {
                 if matches!(input, Input::Down(..) | Input::Moves(_) | Input::Move(..) | Input::Up(..)) {
                     crate::log_notes::ink_arrived();
                 }
+                // the brush's outline goes on with the pen meanwhile (where taking the move will put
+                // it, told now), while nothing but moves is kept before it
+                let moves_only =
+                    mail.kept.iter().all(|k| matches!(k, Input::Move(..) | Input::Moves(_) | Input::Tick(_)));
+                let newest = if moves_only { newest_places(&input) } else { Vec::new() };
                 mail.keep(input);
-                return Vec::new();
+                drop(mail);
+                return self.outline_ahead(&newest).into_iter().collect();
             }
             std::mem::take(&mut mail.kept)
         };
@@ -112,6 +127,27 @@ impl CanvasSession {
             }
         }
         out
+    }
+
+    /// Where the brush's outline goes for a move kept while something holds the canvas (each
+    /// pointer's newest place in it, `newest`): the pointer painting a stroke under way, its newest
+    /// place, as taking the move will tell it ([`TouchCommand::Cursor`]); none for anything else.
+    /// Read from the touches alone, never the canvas: while a heavy stroke's frame held the canvas,
+    /// the outline stayed where the pen was when the hold began (a tablet's frames of 100 to 500
+    /// ms), and followed it only once the moves kept were taken. (Asked with no input kept but
+    /// moves, so the touches are as they will be when that one is taken.)
+    fn outline_ahead(&self, newest: &[(u64, PenSample)]) -> Option<TouchCommand> {
+        let mut t = self.touches();
+        if !matches!(t.mode, super::Mode::Pen | super::Mode::Finger) || t.modify_pointer.is_some() {
+            return None;
+        }
+        let id = t.stroke_pointer;
+        let last = newest.iter().rev().find(|(moved, _)| *moved == id).map(|(_, s)| *s)?;
+        if t.pen_unpressed.is_some_and(|(p, _)| p == id) || !t.down.iter().any(|d| d.id == id) {
+            return None;
+        }
+        t.outline_shows = last.time_ms >= t.cursor_from;
+        Some(TouchCommand::Cursor { x: last.x, y: last.y })
     }
 
     /// Tells the touches what `told` does: now, unless input kept for later comes before it, or
@@ -338,6 +374,65 @@ mod tests {
         let mut st = s.shared.lock();
         s.shared.take_glass(&mut st);
         assert_eq!(st.backdrops, vec![[10.0, 10.0, 200.0, 300.0, 12.0, 1.0]]);
+    }
+
+    /// #490: the brush's outline follows the pen while a heavy stroke's frame holds the canvas. A
+    /// pen stroke under way, the canvas then held 1 s (as a frame laying a heavy stroke held it
+    /// on a tablet): each move meanwhile (a 250 Hz pen) comes back within a frame's wait with the
+    /// outline at that move's place, so it trails the pen by no more than that wait (bound: 60 ms,
+    /// the canvas waited for 20 ms at most); before, the moves came back with nothing, and the
+    /// outline stayed where the hold began until the first tick after it (up to the whole second).
+    /// The moves kept are then taken as before: the same asks of the app in order, and the same
+    /// stroke, as with the canvas free. Printed: the longest a move took to come back with the
+    /// outline.
+    #[test]
+    fn the_outline_follows_the_pen_while_a_frame_holds_the_canvas() {
+        let (s, free) = (shown(), shown());
+        let place = |i: usize| {
+            let x = 200.0 + i as f32 * 6.0;
+            (x, 200.0 + (x / 30.0).sin() * 20.0, 1000.0 + i as f64 * 4.0)
+        };
+        let mut free_out = Vec::new();
+        for t in [&s, &free] {
+            let _ = t.touch_down(1, PointerKind::Stylus, at(200.0, 200.0, 1000.0));
+            for i in 1..=5 {
+                let (x, y, ms) = place(i);
+                let _ = t.touch_moves(vec![TouchMove { id: 1, samples: at(x, y, ms) }]);
+            }
+        }
+        let holder = hold(&s, Duration::from_secs(1));
+        let started = Instant::now();
+        let mut longest = Duration::ZERO;
+        for i in 6..=40 {
+            let (x, y, ms) = place(i);
+            let asked = Instant::now();
+            let out = s.touch_moves(vec![TouchMove { id: 1, samples: at(x, y, ms) }]);
+            longest = longest.max(asked.elapsed());
+            assert_eq!(out, vec![TouchCommand::Cursor { x, y }], "move {i}: the outline at the pen");
+            free_out.extend(free.touch_moves(vec![TouchMove { id: 1, samples: at(x, y, ms) }]));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        let moved = started.elapsed();
+        assert!(s.shared.touch_input_kept(), "the moves kept while held");
+        holder.join().unwrap();
+        println!(
+            "the outline came back {:.1} ms at most after each move, the canvas held throughout ({:.0} ms of moves)",
+            longest.as_secs_f64() * 1000.0,
+            moved.as_secs_f64() * 1000.0
+        );
+        assert!(moved < Duration::from_secs(1), "the moves outlasted the hold: {moved:?}");
+        assert!(longest < Duration::from_millis(60), "a move took {longest:?} to come back with the outline");
+        // the host ticks as asked, and that takes what was kept, as the moves did with it free
+        let due = s.touch_deadline().expect("a tick asked for while input is kept");
+        let out = s.touch_tick(due);
+        free_out.extend(free.touch_tick(due));
+        assert!(!s.shared.touch_input_kept(), "the input kept was taken");
+        assert_eq!(out, free_out, "the same asks of the app, in order");
+        let (x, y, ms) = place(41);
+        let _ = (s.touch_up(1, at(x, y, ms)), free.touch_up(1, at(x, y, ms)));
+        let (st, free_st) = (s.shared.lock(), free.shared.lock());
+        assert_eq!(st.info.strokes, free_st.info.strokes, "the strokes");
+        assert_eq!(st.info.strokes, 1, "the pen's stroke");
     }
 
     /// With the touches' input not kept (the desktop's way, and the tablets' before), a touch
