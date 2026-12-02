@@ -330,19 +330,23 @@ const TIP_WORK_MOST: u64 = 4 << 30;
 /// it; held to what the tips get at first, they were left out of 37,317 renders of 37,322).
 const TIP_WORK_GL_MOST: u64 = 128 << 20;
 
-/// The most work the tips are given a render on a device (see [`TIP_WORK_FIRST`]): no more than
-/// [`TIP_WORK_MOST`], than what a storage binding of its GPU holds (`binding`, bytes, taken as so
-/// much work), nor than a quarter of the memory its canvases are given (`budget`, bytes; none: no
-/// most); and on OpenGL (ES) (`gl`) no more than [`TIP_WORK_GL_MOST`]. There a render's end can be
-/// told done before the GPU is through it, so the tips grew a sixteenth a frame on a GPU that fell
-/// further behind with each, up to 4 GiB of work (a Mali-G57 tablet's app grew to nearly 10 GB as
-/// one long line of a small dual brush was drawn; unproven as the cause). Never under
-/// [`TIP_WORK_LEAST`].
+/// The most work the tips are given a render on a device (see [`TIP_WORK_FIRST`]): [`TIP_WORK_MOST`];
+/// on OpenGL (ES) (`gl`) no more than [`TIP_WORK_GL_MOST`], than what a storage binding of its GPU
+/// holds (`binding`, bytes, taken as so much work), nor than a quarter of the memory its canvases are
+/// given (`budget`, bytes; none: no most). There a render's end can be told done before the GPU is
+/// through it, so the tips grew a sixteenth a frame on a GPU that fell further behind with each, up
+/// to 4 GiB of work (a Mali-G57 tablet's app grew to nearly 10 GB as one long line of a small dual
+/// brush was drawn; unproven as the cause). Elsewhere the GPU's word holds, and the tips are halved
+/// as soon as it falls behind: held there too, to a binding's worth and a quarter of the memory, a
+/// fast stroke's tip under motion filtering (a 36 px wet dual brush on a desktop's built-in GPU, 500
+/// to 800 MB of work) was cut short where the GPU kept up, and the stroke showed only what the
+/// smoothing had settled, 135 ms behind the pen. Never under [`TIP_WORK_LEAST`].
 fn tip_work_most(gl: bool, binding: u64, budget: u64) -> u64 {
+    if !gl {
+        return TIP_WORK_MOST;
+    }
     let budget = if budget == 0 { u64::MAX } else { budget / 4 };
-    let most = TIP_WORK_MOST.min(binding).min(budget);
-    let most = if gl { most.min(TIP_WORK_GL_MOST) } else { most };
-    most.max(TIP_WORK_LEAST)
+    TIP_WORK_GL_MOST.min(binding).min(budget).max(TIP_WORK_LEAST)
 }
 /// What laying again the stamps waiting for the rest of their display frame is taken to cost a tip
 /// laid in place, against what the stroke's own stamps laid in place this render take: a tip laid in
@@ -18201,21 +18205,25 @@ mod tests {
         assert_eq!(strips(IRect::new(0, 0, 64, 64), IRect::EMPTY), vec![IRect::new(0, 0, 64, 64)]);
     }
 
-    /// The tips' work is held to the device: a storage binding's worth (a Mali-G57's 256 MB), a
-    /// quarter of the memory its canvases are given, and on OpenGL (ES), whose word on when a render
-    /// is done can't be taken for the GPU's pace, 128 MB of work; never less than the least. A
-    /// computer's GPU (no budget, big bindings) keeps the most there was.
+    /// The tips' work is held to the device on OpenGL (ES), whose word on when a render is done
+    /// can't be taken for the GPU's pace: to 128 MB of work, a storage binding's worth (a Mali-G57's
+    /// 256 MB) and a quarter of the memory its canvases are given; never less than the least.
+    /// Elsewhere, where the tips are halved as soon as the GPU falls behind, the most there was,
+    /// whatever the binding and the canvases' memory: a desktop's built-in GPU (2 GB bindings, 1970 MB
+    /// for the canvases) held to a quarter of that cut a fast stroke's tip short.
     #[test]
     fn the_tips_work_is_held_to_the_device() {
         use super::{TIP_WORK_GL_MOST, TIP_WORK_LEAST, TIP_WORK_MOST, tip_work_most};
         const MB: u64 = 1 << 20;
         assert_eq!(tip_work_most(false, u64::MAX, 0), TIP_WORK_MOST);
-        assert_eq!(tip_work_most(false, 256 * MB, 0), 256 * MB);
-        assert_eq!(tip_work_most(false, 2048 * MB, 512 * MB), 128 * MB);
+        assert_eq!(tip_work_most(false, 256 * MB, 0), TIP_WORK_MOST);
+        assert_eq!(tip_work_most(false, 2047 * MB, 1970 * MB), TIP_WORK_MOST);
+        assert_eq!(tip_work_most(false, 2048 * MB, 512 * MB), TIP_WORK_MOST);
         assert_eq!(tip_work_most(true, 256 * MB, 1993 * MB), TIP_WORK_GL_MOST);
         assert_eq!(tip_work_most(true, u64::MAX, 0), TIP_WORK_GL_MOST);
         assert_eq!(tip_work_most(true, 64 * MB, 0), 64 * MB);
-        assert_eq!(tip_work_most(false, 0, 1), TIP_WORK_LEAST);
+        assert_eq!(tip_work_most(true, 2048 * MB, 256 * MB), 64 * MB);
+        assert_eq!(tip_work_most(true, 0, 1), TIP_WORK_LEAST);
     }
 
     /// A stroke paced on OpenGL (ES), its least share held to the GPU's rate (see `least_within`),

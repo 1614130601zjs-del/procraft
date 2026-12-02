@@ -117,6 +117,8 @@ mod scroll;
 /// A picker plugin's picture compiled: whose it is, its code, the keys it reads its controls by.
 pub(crate) type PickerProgram = (String, Arc<str>, Option<Arc<[String]>>, Arc<procraft_gpu::PictureProgram>);
 #[cfg(test)]
+mod desktop_trail_bench;
+#[cfg(test)]
 mod heavy_tests;
 #[cfg(test)]
 mod outline_tests;
