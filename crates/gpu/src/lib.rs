@@ -352,9 +352,53 @@ fn crashes_on_vulkan(name: &str) -> bool {
     name.to_ascii_lowercase().contains("powervr rogue")
 }
 
-/// The backends on Android, best first, for the GPUs Vulkan sees (`vulkan_gpus`): Vulkan, then
-/// OpenGL ES (for a device whose Vulkan is missing or fails); the other way round for a GPU whose
-/// Vulkan driver is known to crash (see [`crashes_on_vulkan`]).
+/// Whether a Mali GPU named `name`, its Vulkan driver telling its version as `driver` (as
+/// "v1.r38p1-01eac0-mbs2v41_0.0b37…"), loses the app's Vulkan device as a canvas opens: release
+/// r38p1, on Mali-G52 and Mali-G68 tablets and phones alike (Galaxy Tab S9 FE, Tab S10 Lite, A12,
+/// A13: lost 0 to 300 ms after a canvas was made, again on each new device, and in each later
+/// build). Such a GPU starts on OpenGL ES, without trying Vulkan first (see the core's
+/// `device::lost::start_known`). Other releases draw on Vulkan (r18p0 on a MatePad's Mali-G52), so
+/// a driver updated past it is tried on Vulkan again.
+pub fn loses_vulkan_devices(name: &str, driver: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("mali") && mali_release(driver) == Some((38, 1))
+}
+
+/// A Mali driver's release, as its version text tells it: "v1.r38p1-01eac0…" is r38p1, (38, 1).
+/// None where the text names none (another GPU's driver).
+fn mali_release(driver: &str) -> Option<(u32, u32)> {
+    let digits = |s: &str| -> Option<(u32, usize)> {
+        let n = s.bytes().take_while(u8::is_ascii_digit).count();
+        Some((s.get(..n)?.parse().ok()?, n))
+    };
+    driver.match_indices('r').find_map(|(at, _)| {
+        // the release follows a "v1." or a space, not a letter of another word
+        let before = driver.get(..at)?.chars().next_back();
+        if before.is_some_and(char::is_alphanumeric) {
+            return None;
+        }
+        let rest = driver.get(at + 1..)?;
+        let (release, n) = digits(rest)?;
+        let (patch, _) = digits(rest.get(n..)?.strip_prefix('p')?)?;
+        Some((release, patch))
+    })
+}
+
+/// The GPU Vulkan sees whose driver loses the app's device as a canvas opens (see
+/// [`loses_vulkan_devices`]), as the log names it: its name and its driver's version. Only on
+/// Android, asked once; none elsewhere, or for every other GPU.
+pub fn vulkan_known_to_lose() -> Option<String> {
+    if !cfg!(target_os = "android") {
+        return None;
+    }
+    vulkan_gpus()
+        .iter()
+        .find(|g| loses_vulkan_devices(&g.name, &g.driver))
+        .map(|g| format!("{}'s Vulkan driver {}", g.name, g.driver))
+}
+
+/// The backends on Android, best first, for the GPUs Vulkan sees (`vulkan_gpus`, by name): Vulkan,
+/// then OpenGL ES (for a device whose Vulkan is missing or fails); the other way round for a GPU
+/// whose Vulkan driver is known to crash (see [`crashes_on_vulkan`]).
 fn android_backends(vulkan_gpus: &[String]) -> Vec<wgpu::Backends> {
     if vulkan_gpus.iter().any(|name| crashes_on_vulkan(name)) {
         vec![wgpu::Backends::GL, wgpu::Backends::VULKAN]
@@ -428,24 +472,35 @@ pub fn vulkan_crashed(crashed: bool) {
 /// needs it.
 fn opengl_kept() -> bool {
     VULKAN_CRASHED.load(Ordering::Relaxed)
-        || (cfg!(target_os = "android") && vulkan_gpus().iter().any(|name| crashes_on_vulkan(name)))
+        || (cfg!(target_os = "android") && vulkan_gpus().iter().any(|g| crashes_on_vulkan(&g.name)))
 }
 
-/// The GPUs Vulkan sees, by name, asked once (it lists them, making no device); none where it
-/// can't.
-fn vulkan_gpus() -> &'static [String] {
-    static SEEN: OnceLock<Vec<String>> = OnceLock::new();
+/// A GPU as Vulkan sees it, listing it (see [`vulkan_gpus`]).
+struct VulkanGpu {
+    name: String,
+    /// Its driver's own version text ("v1.r38p1-01eac0…" on a Mali).
+    driver: String,
+}
+
+/// The GPUs Vulkan sees, asked once (it lists them, making no device); none where it can't.
+fn vulkan_gpus() -> &'static [VulkanGpu] {
+    static SEEN: OnceLock<Vec<VulkanGpu>> = OnceLock::new();
     SEEN.get_or_init(|| {
-        let seen: Vec<String> = std::panic::catch_unwind(|| Gpu::adapters(wgpu::Backends::VULKAN))
+        let seen: Vec<VulkanGpu> = std::panic::catch_unwind(|| Gpu::adapters(wgpu::Backends::VULKAN))
             .unwrap_or_default()
             .into_iter()
-            .map(|a| a.name)
+            .map(|a| VulkanGpu { name: a.name, driver: a.driver_info })
             .collect();
-        if let Some(name) = seen.iter().find(|name| crashes_on_vulkan(name)) {
-            log::info!("{name}: its Vulkan driver is known to crash, so OpenGL ES first");
+        if let Some(g) = seen.iter().find(|g| crashes_on_vulkan(&g.name)) {
+            log::info!("{}: its Vulkan driver is known to crash, so OpenGL ES first", g.name);
         }
         seen
     })
+}
+
+/// The names of the GPUs Vulkan sees (see [`vulkan_gpus`]).
+fn vulkan_gpu_names() -> Vec<String> {
+    vulkan_gpus().iter().map(|g| g.name.clone()).collect()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -540,7 +595,7 @@ impl Gpu {
             return vec![chosen];
         }
         if cfg!(target_os = "android") {
-            android_backends(vulkan_gpus())
+            android_backends(&vulkan_gpu_names())
         } else if cfg!(all(windows, target_arch = "aarch64")) {
             vec![wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL]
         } else if cfg!(windows) {
@@ -1225,7 +1280,8 @@ mod tests {
     fn opengl_is_the_last_backend_tried() {
         if std::env::var_os("WGPU_BACKEND").is_none() {
             let backends = super::Gpu::backends();
-            let first = cfg!(target_os = "android") && super::vulkan_gpus().iter().any(|n| super::crashes_on_vulkan(n));
+            let first =
+                cfg!(target_os = "android") && super::vulkan_gpus().iter().any(|g| super::crashes_on_vulkan(&g.name));
             assert_eq!(if first { backends.first() } else { backends.last() }, Some(&wgpu::Backends::GL));
         }
     }
@@ -1260,6 +1316,54 @@ mod tests {
         }
         // Vulkan seeing no GPU at all: Vulkan first still (it fails soft, and OpenGL ES follows)
         assert_eq!(android_backends(&[]), [Backends::VULKAN, Backends::GL]);
+    }
+
+    /// The Mali drivers that lose the app's Vulkan device as a canvas opens, by the GPU and driver
+    /// each tester's log names (Vulkan's own words for them): release r38p1 on a Mali-G68 (Galaxy
+    /// Tab S9 FE, Tab S10 Lite) and a Mali-G52 (Galaxy A12, A13), whichever build of it. Not the
+    /// releases that draw on Vulkan (a MatePad's r18p0, r32p1, r44p1, r49p1, r54p3), nor r38p0
+    /// (none seen), another GPU, or OpenGL ES's words for the same driver read as Vulkan's.
+    #[test]
+    fn mali_drivers_known_to_lose_the_vulkan_device_are_told_by_their_release() {
+        use super::{loses_vulkan_devices, mali_release};
+        let lost = [
+            ("Mali-G68", "v1.r38p1-01eac0-mbs2v41_0.0b37450fbb12e582df79a7906d0ad856"),
+            ("Mali-G52", "v1.r38p1-01bet0-mbs2v41_0.6d20ec041e51b2f2d25dfc265586ebe8"),
+            // (the same driver's text with the GPU's name before it, as wgpu may give it)
+            ("Mali-G68", "Mali-G68 v1.r38p1-01eac0-mbs2v41_0.0b37450fbb12e582df79a7906d0ad856"),
+            ("Mali-G72", "v1.r38p1-01eac0"),
+        ];
+        for (name, driver) in lost {
+            assert!(loses_vulkan_devices(name, driver), "{name} {driver}");
+        }
+        let drawn = [
+            ("Mali-G52", "v1.r18p0-01rel0.ba548f403b67fe8cf761fb65dbed7cc1"),
+            ("Mali-G57 MC2", "v1.r32p1-01eac0.0a0b917d9265b4c01be9925306306139"),
+            ("Mali-G615 MC2", "v1.r44p1-01eac0.ed1fb6cfc1040479b92ddf50a952e57c"),
+            ("Mali-G720-Immortalis MC12", "v1.r44p1-01eac0.97cfdb5d49b593ea0a6dc1bdbc33dec8"),
+            ("Mali-G52 MC2", "v1.r49p1-03bet0.3a1759ee1cb57182986f58db4ad336c2"),
+            ("Mali-G715", "v1.r54p3-00eac0.3b2383583c05a191e2a44038212e020d"),
+            ("Mali-G68", "v1.r38p0-01eac0"),
+            ("Mali-G68", "v1.r38p2-01eac0"),
+            ("Adreno (TM) 750", "512.744.0"),
+            ("PowerVR Rogue GE8320", "1.15@5880279"),
+            ("Samsung Xclipse 940", "v1.r38p1"),
+            ("Mali-G68", ""),
+        ];
+        for (name, driver) in drawn {
+            assert!(!loses_vulkan_devices(name, driver), "{name} {driver}");
+        }
+        assert_eq!(mali_release("OpenGL ES 3.2 v1.r38p1-01eac0-mbs2v41_0.0b37"), Some((38, 1)));
+        assert_eq!(mali_release("v1.r54p3-00eac0.3b23"), Some((54, 3)));
+        // (no release where the r begins another word, or isn't followed by its numbers)
+        assert_eq!(mali_release("driver r"), None);
+        assert_eq!(mali_release("for38p1"), None);
+        assert_eq!(mali_release("v1.rp1"), None);
+        assert_eq!(mali_release("v1.r38"), None);
+        // on the PC nothing is known to lose its device (only Android asks)
+        if !cfg!(target_os = "android") {
+            assert_eq!(super::vulkan_known_to_lose(), None);
+        }
     }
 
     /// Held by the tests that silence the panics they catch while they do (the panic hook is the
@@ -1443,7 +1547,7 @@ mod tests {
         super::vulkan_crashed(false);
         assert_eq!(
             super::opengl_kept(),
-            cfg!(target_os = "android") && super::vulkan_gpus().iter().any(|n| super::crashes_on_vulkan(n))
+            cfg!(target_os = "android") && super::vulkan_gpus().iter().any(|g| super::crashes_on_vulkan(&g.name))
         );
     }
 

@@ -187,13 +187,23 @@ pub(crate) fn start_log() {
 
 /// The backend to start from: the next one after a try that never finished (see the module's
 /// note), else the one used last; OpenGL ES, not Vulkan, where Vulkan's driver crashed the app
-/// (see [`start_in`]).
+/// (see [`start_in`]), lost the app's device in this build, or is known to lose it on this GPU
+/// (see [`lost::start_known`]).
 pub(crate) fn first_backend() -> usize {
     let order = Gpu::backends();
     if let Some(opengl) = lost::left_vulkan(&order) {
         return opengl;
     }
-    record().map_or(0, |(dir, build)| lost::start_for(&dir, &build, &order, start_in(&dir, &order)))
+    let record = record();
+    let start = record.as_ref().map_or(0, |(dir, build)| lost::start_for(dir, build, &order, start_in(dir, &order)));
+    let known = procraft_gpu::vulkan_known_to_lose();
+    lost::start_known(
+        record.as_ref().map(|(dir, _)| dir.as_path()),
+        &order,
+        start,
+        known.as_deref(),
+        Gpu::backends_named(),
+    )
 }
 
 /// Backend `backend` is about to be tried.

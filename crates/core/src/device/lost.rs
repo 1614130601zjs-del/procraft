@@ -18,6 +18,12 @@
 //! A canvas Vulkan couldn't make at all (its driver refusing what it is asked) goes the same way
 //! ([`canvas_failed`]): the artwork opens on OpenGL ES before the app is told the device can't
 //! draw it. A Tab S6 Lite's Mali-G72 showed no canvas at all where the build before drew one.
+//!
+//! And a GPU whose Vulkan driver is known to lose the app's device as a canvas opens (a Mali's
+//! release r38p1, see `procraft_gpu::loses_vulkan_devices`) starts on OpenGL ES without trying
+//! Vulkan at all ([`start_known`]): each update of the app tried Vulkan again, which compiled the
+//! canvases' pipelines (7 s on a Galaxy Tab S9 FE), lost the device 50 ms after the canvas was
+//! made and reopened the artwork on OpenGL ES, 9.3 s to the first canvas against 1.8 s.
 // (the render thread finds a device lost: only the tablet apps have one, and the tests)
 #![cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 
@@ -363,6 +369,39 @@ pub(crate) fn start_for(dir: &Path, build: &str, order: &[wgpu::Backends], start
     }
 }
 
+/// The backend to start from, of those in `order`, where the record in `dir` (none: not kept)
+/// starts from `start` (see `start_for`), on a GPU whose Vulkan driver is `known` to lose the
+/// app's device (as the log names it, see `procraft_gpu::vulkan_known_to_lose`; none: not such a
+/// GPU): OpenGL ES rather than Vulkan, Vulkan never tried. OpenGL ES is then kept even where some
+/// of the canvases' pipelines fail on it, as where Vulkan's driver crashed the app (Vulkan would
+/// only lose the device). Vulkan as recorded where OpenGL ES's driver crashed the app here (a try
+/// on it that never finished, or its crashes counted, see `driver_crashes`): a crash is worse
+/// than a loss, and Vulkan is all that is left. Nor where `named` (`WGPU_BACKEND` names the
+/// backends). The way back to Vulkan is a driver of another release (a system update), which the
+/// table doesn't know: Vulkan is tried again then, and left again by its losses as any other.
+pub(crate) fn start_known(
+    dir: Option<&Path>,
+    order: &[wgpu::Backends],
+    start: usize,
+    known: Option<&str>,
+    named: bool,
+) -> usize {
+    let Some(gpu) = known.filter(|_| !named) else { return start };
+    if order.get(start) != Some(&wgpu::Backends::VULKAN) {
+        return start;
+    }
+    let Some(opengl) = order.iter().position(|b| *b == wgpu::Backends::GL) else { return start };
+    let saved = dir.and_then(|dir| std::fs::read_to_string(dir.join(RECORD)).ok()).unwrap_or_default();
+    let unfinished = matches!(read(&saved), Some((backend, Stage::Trying)) if backend == opengl);
+    if unfinished || super::driver_crashes::opengl_crashed(&saved) {
+        log::warn!("{gpu} is known to lose the app's device, but OpenGL ES's driver crashed the app here: Vulkan");
+        return start;
+    }
+    log::warn!("{gpu} is known to lose the app's device as a canvas opens: OpenGL ES, Vulkan not tried");
+    procraft_gpu::vulkan_crashed(true);
+    opengl
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::start_in;
@@ -547,6 +586,135 @@ mod tests {
         eprintln!("OpenGL device and stroke in {} ms: {red} red pixels", started.elapsed().as_millis());
         assert!(red > 300, "the stroke drew {red} pixels on OpenGL");
         assert_eq!(gl.errors(), 0);
+    }
+
+    /// A Galaxy Tab S9 FE's Mali-G68, Vulkan driver r38p1 (deja's log, 12-01): each start in a new
+    /// build tried Vulkan again and lost the device 50 ms after the canvas was made. A GPU known so
+    /// starts on OpenGL ES with no record and from a record on Vulkan alike; one that drew on
+    /// OpenGL ES stays there. Vulkan as recorded where OpenGL ES's driver crashed the app here (its
+    /// try never finished, or its crashes counted), where `WGPU_BACKEND` names the backends, where
+    /// there is no OpenGL ES, or for a GPU not known (another driver release: the way back).
+    #[test]
+    fn a_gpu_known_to_lose_its_vulkan_device_starts_on_opengl_without_trying_vulkan() {
+        use super::super::driver_crashes::opengl_crashed;
+        let known = Some("Mali-G68's Vulkan driver v1.r38p1-01eac0-mbs2v41_0.0b37450fbb12e582df79a7906d0ad856");
+        let dir = folder("known");
+        let start =
+            |dir: &Path| start_known(Some(dir), &TWO, start_for(dir, BUILD, &TWO, start_in(dir, &TWO)), known, false);
+        // no record yet (a first start), or none kept
+        assert_eq!(start(&dir), 1);
+        assert_eq!(start_known(None, &TWO, 0, known, false), 1);
+        // drawing on Vulkan before this build knew the GPU: OpenGL ES now
+        note_in(&dir, BUILD, 0, Stage::Drew);
+        assert_eq!(start(&dir), 1);
+        // the start on OpenGL ES tried, made and drawn: kept
+        note_in(&dir, BUILD, 1, Stage::Trying);
+        note_in(&dir, BUILD, 1, Stage::Made);
+        note_in(&dir, BUILD, 1, Stage::Drew);
+        assert_eq!(start(&dir), 1);
+        // OpenGL ES's try never finished (it crashed the app): Vulkan, as the record goes on to it
+        note_in(&dir, HOTFIX, 1, Stage::Trying);
+        assert_eq!(start_in(&dir, &TWO), 0);
+        assert_eq!(start(&dir), 0);
+        // OpenGL ES's driver crashed the app once drawing, so its runs' ends sent it to Vulkan
+        let crashed = format!(
+            "0 made
+{BUILD}
+driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by frames yes, system s"
+        );
+        std::fs::write(dir.join(RECORD), &crashed).unwrap();
+        assert!(opengl_crashed(&crashed));
+        assert_eq!(start(&dir), 0);
+        // and as before for a GPU not known, where the backends are named, or OpenGL ES isn't there
+        std::fs::remove_file(dir.join(RECORD)).unwrap();
+        assert_eq!(start_known(Some(&dir), &TWO, 0, None, false), 0);
+        assert_eq!(start_known(Some(&dir), &TWO, 0, known, true), 0);
+        assert_eq!(start_known(Some(&dir), &[Backends::VULKAN], 0, known, false), 0);
+        // (an old PowerVR's order, OpenGL ES first: its start as it is)
+        assert_eq!(start_known(Some(&dir), &[Backends::GL, Backends::VULKAN], 0, known, false), 0);
+        assert_eq!(start_known(Some(&dir), &[Backends::GL, Backends::VULKAN], 1, known, false), 0);
+        procraft_gpu::vulkan_crashed(false);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The start a GPU known to lose its Vulkan device makes, on this machine, timed against the
+    /// one before: there Vulkan was tried first (its device and the canvases' pipelines made, a
+    /// canvas made), lost as the canvas opened, then a device and the canvas made on OpenGL ES.
+    /// Now only OpenGL ES is tried, and the canvas draws there. Printed: both starts' time to the
+    /// canvas. Bound: the start skipping Vulkan takes less time than the one trying it first.
+    #[test]
+    fn a_start_skipping_a_vulkan_known_to_lose_its_device_reaches_the_canvas_sooner() {
+        let order = Gpu::backends();
+        let position = |backend| order.iter().position(|b| *b == backend);
+        let (Some(vulkan), Some(opengl)) = (position(Backends::VULKAN), position(Backends::GL)) else {
+            return eprintln!("skipped: no Vulkan and OpenGL here");
+        };
+        let known = Some("Mali-G68's Vulkan driver v1.r38p1");
+        let canvas_on = |gpu: &Gpu| {
+            let doc = procraft_engine::document::Document::new(256, 256);
+            procraft_gpu::Canvas::new(gpu, &doc).map(|canvas| (canvas, doc))
+        };
+        // before: Vulkan first, lost as the canvas opened, then OpenGL ES
+        let started = Instant::now();
+        let mut tried_before = Vec::new();
+        let Ok((on_vulkan, from)) = Gpu::for_canvases_from(vulkan, |b| tried_before.push(b)) else {
+            return eprintln!("skipped: no GPU");
+        };
+        if from != vulkan {
+            return eprintln!("skipped: no Vulkan device");
+        }
+        let Ok(lost_canvas) = canvas_on(&on_vulkan) else { return eprintln!("skipped: no canvas on Vulkan") };
+        on_vulkan.device.destroy();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_vulkan.wait()));
+        drop(lost_canvas);
+        drop(on_vulkan);
+        let Ok((gl, from)) = Gpu::for_canvases_from(opengl, |b| tried_before.push(b)) else {
+            return eprintln!("skipped: OpenGL makes no device here");
+        };
+        if from != opengl {
+            return eprintln!("skipped: OpenGL's pipelines failed here");
+        }
+        let _canvas = canvas_on(&gl).expect("the canvas on OpenGL ES");
+        let before = started.elapsed();
+        drop(_canvas);
+        drop(gl);
+
+        // now: the start decided without a record, OpenGL ES alone tried
+        let started = Instant::now();
+        let from = start_known(None, &order, vulkan, known, false);
+        assert_eq!(from, opengl);
+        let mut tried = Vec::new();
+        let (gl, made_on) = Gpu::for_canvases_from(from, |b| tried.push(b)).expect("an OpenGL ES device");
+        let (mut canvas, mut doc) = canvas_on(&gl).expect("the canvas on OpenGL ES");
+        let now = started.elapsed();
+        assert_eq!((made_on, tried.as_slice()), (opengl, &[opengl][..]), "Vulkan was tried");
+        assert_eq!(tried_before, [vulkan, opengl]);
+        // and it draws there
+        let layer = doc.current();
+        canvas
+            .begin_stroke(layer, procraft_gpu::StrokeStyle::new(procraft_gpu::StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0));
+        let stamps: Vec<_> = (0..24)
+            .map(|i| {
+                procraft_engine::stroke::Stamp::round(
+                    procraft_engine::geom::Vec2::new(10.0 + 2.0 * i as f32, 32.0),
+                    5.0,
+                    1.0,
+                )
+            })
+            .collect();
+        canvas.add_stamps(&stamps);
+        canvas.end_stroke();
+        canvas.render(&gl, &mut doc, None);
+        let pixels = canvas.read_layer(&gl, layer).unwrap();
+        let red = pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[3] > 200).count();
+        procraft_gpu::vulkan_crashed(false);
+        println!(
+            "to the canvas: {} ms trying Vulkan first and losing it, {} ms on OpenGL ES at once; {red} red pixels drawn",
+            before.as_millis(),
+            now.as_millis()
+        );
+        assert!(red > 300, "{red}");
+        assert!(now < before, "{now:?} against {before:?}");
     }
 
     /// Every file under `dir` with its bytes, in order.
