@@ -1,9 +1,10 @@
 //! Crop and Resize as it is edited, the same in every app: the rectangle kept (canvas pixels), its
 //! turn, the size it becomes (resampled, or the rectangle's), the DPI, and the rules a drag on the
-//! frame follows: which part a press takes, snapping to the canvas's sides and middle, a locked
-//! aspect following the width. The app draws the frame and the settings; Done crops (crop.rs).
+//! frame follows: which part a press takes, snapping to the canvas's sides and middle (and the
+//! picture's), a locked aspect following the width. The app draws the frame, the guides it snapped
+//! onto and the settings; Done crops (crop.rs).
 
-use procraft_engine::document::canvas_edge_most;
+use procraft_engine::document::{LayerKind, canvas_edge_most};
 use procraft_engine::geom::Vec2;
 
 use crate::CanvasSession;
@@ -14,7 +15,12 @@ const CROP_SCALE: f32 = 0.597;
 /// How near (points) a corner or a side's middle a press takes it, and how near (points) the frame
 /// snaps.
 const REACH: f32 = 28.0;
-const SNAP: f32 = 10.0;
+const SNAP: f32 = 25.0;
+/// How far (points) a guide the frame lies on runs on past the canvas's sides, fading out.
+const GUIDE_FADE: f32 = 50.0;
+/// How near (canvas pixels) a line the frame's sides and middles count as lying on it: half a
+/// pixel, as the frame is kept to whole pixels and a middle may fall between two.
+const ON_LINE: f32 = 0.5;
 /// The size readout by the touch while a corner or side is dragged (points): its size, how far
 /// above the touch its top is (twice its height), how far beside the touch it starts, as parts of
 /// its width (right of the frame's middle, and this far past it, to the touch's right; else to its
@@ -40,6 +46,53 @@ enum Grab {
     BottomRight,
 }
 
+impl Grab {
+    /// The sides it moves, as places in left, top, right, bottom: one across (left or right) and
+    /// one down (top or bottom), none for a way it leaves; none either way for the whole frame.
+    fn sides(self) -> (Option<usize>, Option<usize>) {
+        match self {
+            Grab::Move => (None, None),
+            Grab::Left => (Some(0), None),
+            Grab::Right => (Some(2), None),
+            Grab::Top => (None, Some(1)),
+            Grab::Bottom => (None, Some(3)),
+            Grab::TopLeft => (Some(0), Some(1)),
+            Grab::TopRight => (Some(2), Some(1)),
+            Grab::BottomLeft => (Some(0), Some(3)),
+            Grab::BottomRight => (Some(2), Some(3)),
+        }
+    }
+
+    /// Where its points lie across (x) and down (y) on frame `e` (left, top, right, bottom): a
+    /// corner's one point, a side's two ends and middle, the whole frame's corners, sides' middles
+    /// and middle.
+    fn points(self, e: [f32; 4]) -> (Vec<f32>, Vec<f32>) {
+        let [l, t, r, b] = e;
+        let (across, down) = (vec![l, (l + r) / 2.0, r], vec![t, (t + b) / 2.0, b]);
+        match self.sides() {
+            (None, None) => (across, down),
+            (Some(x), None) => (vec![side(e, x)], down),
+            (None, Some(y)) => (across, vec![side(e, y)]),
+            (Some(x), Some(y)) => (vec![side(e, x)], vec![side(e, y)]),
+        }
+    }
+}
+
+/// Side `i` (left, top, right, bottom) of frame `e`.
+fn side(e: [f32; 4], i: usize) -> f32 {
+    e.get(i).copied().unwrap_or_default()
+}
+
+/// The nearest of `lines` to any of `features` nearer than `reach`: how far the feature moves onto
+/// it, and how far that is.
+fn pull(features: &[f32], lines: &[f32], reach: f32) -> Option<(f32, f32)> {
+    features
+        .iter()
+        .flat_map(|&f| lines.iter().map(move |&line| (line - f, (line - f).abs())))
+        .filter(|&(_, d)| d < reach)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 /// The crop as its frame and settings show it.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct CropShown {
@@ -62,6 +115,11 @@ pub struct CropShown {
     pub corners: Vec<f32>,
     /// While a corner or side is dragged: the size readout by the touch.
     pub readout: Option<CropReadout>,
+    /// While the frame is dragged with snapping on (and unturned): the lines it snaps onto that
+    /// the part dragged lies on, as guides across the canvas from side to side (x0, y0, x1, y1 in
+    /// turn, window pixels); each runs on `snap_fade` window pixels past both ends, fading out.
+    pub snap_lines: Vec<f32>,
+    pub snap_fade: f32,
 }
 
 /// The size a corner or side being dragged frames, as it lies on the screen (the frame's width and
@@ -83,7 +141,12 @@ pub(crate) struct CropEdit {
     resample: bool,
     size: (u32, u32),
     aspect_locked: bool,
+    /// Snapping: off each time Crop and Resize starts, kept through Reset.
     snapping: bool,
+    /// The box round everything painted on the layers shown (left, top, right, bottom), which the
+    /// frame snaps onto besides the canvas: found once snapping comes on (none if nothing is
+    /// painted, or the whole canvas is); none yet before.
+    picture: Option<Option<[f32; 4]>>,
     dpi: f32,
     /// A drag on the frame: what it took, the rectangle then, where it began (canvas pixels) and
     /// how far (canvas pixels) the frame snaps; and where the touch is now (window pixels).
@@ -104,6 +167,55 @@ impl CropEdit {
             let d = p - c;
             Vec2::new(c.x + d.x * k - d.y * s, c.y + d.x * s + d.y * k)
         })
+    }
+
+    /// The lines the frame snaps onto (canvas pixels) across (x) and down (y): the canvas's sides
+    /// and middle, and the picture's on a canvas `canvas` big.
+    fn lines(&self, canvas: (f32, f32)) -> (Vec<f32>, Vec<f32>) {
+        let (mut xs, mut ys) = (vec![0.0, canvas.0 / 2.0, canvas.0], vec![0.0, canvas.1 / 2.0, canvas.1]);
+        if let Some(Some([l, t, r, b])) = self.picture {
+            xs.extend([l, (l + r) / 2.0, r]);
+            ys.extend([t, (t + b) / 2.0, b]);
+        }
+        (xs, ys)
+    }
+
+    /// Whether the frame snaps now: snapping on, and the crop unturned.
+    fn snaps(&self) -> bool {
+        self.snapping && self.angle == 0.0
+    }
+
+    /// The guides to show (canvas pixels, x0, y0, x1, y1 each) on a canvas `canvas` big: while the
+    /// frame is dragged and the part dragged has snapped (lies on a line the way it moves), every
+    /// line it snaps onto that the part lies on (a corner's point, a side's ends and middle, the
+    /// whole frame's sides and middles).
+    fn guides(&self, canvas: (f32, f32)) -> Vec<[f32; 4]> {
+        let (Some((grab, ..)), Some(rect)) = (self.drag, self.rect) else { return Vec::new() };
+        if !self.snaps() {
+            return Vec::new();
+        }
+        let (px, py) = grab.points(rect);
+        let (xs, ys) = self.lines(canvas);
+        let on = |points: &[f32], lines: Vec<f32>| {
+            let mut on: Vec<f32> =
+                lines.into_iter().filter(|line| points.iter().any(|p| (p - line).abs() <= ON_LINE)).collect();
+            on.sort_by(f32::total_cmp);
+            on.dedup();
+            on
+        };
+        let (across, down) = (on(&px, xs), on(&py, ys));
+        // a side moves one way only: across, for the left or right
+        let snapped = match grab.sides() {
+            (Some(_), None) => !across.is_empty(),
+            (None, Some(_)) => !down.is_empty(),
+            _ => !across.is_empty() || !down.is_empty(),
+        };
+        if !snapped {
+            return Vec::new();
+        }
+        let across = across.into_iter().map(|x| [x, 0.0, x, canvas.1]);
+        let down = down.into_iter().map(|y| [0.0, y, canvas.0, y]);
+        across.chain(down).collect()
     }
 
     /// Where the frame goes when the drag reaches `at` (canvas pixels) on a canvas `canvas` big.
@@ -139,34 +251,61 @@ impl CropEdit {
                 b += d.y;
             }
         }
-        // snapping: the frame's sides to the canvas's sides and middle
-        if self.snapping {
-            let snap_to = |v: f32, targets: [f32; 3]| targets.into_iter().find(|&s| (s - v).abs() < snap).unwrap_or(v);
-            let xs = [0.0, canvas.0 / 2.0, canvas.0];
-            let ys = [0.0, canvas.1 / 2.0, canvas.1];
-            if grab == Grab::Move {
-                let (dl, dr) = (snap_to(l, xs) - l, snap_to(r, xs) - r);
-                let dx = if dl != 0.0 { dl } else { dr };
-                l += dx;
-                r += dx;
-                let (dt, db) = (snap_to(t, ys) - t, snap_to(b, ys) - b);
-                let dy = if dt != 0.0 { dt } else { db };
-                t += dy;
-                b += dy;
-            } else {
-                (l, r, t, b) = (snap_to(l, xs), snap_to(r, xs), snap_to(t, ys), snap_to(b, ys));
-            }
-        }
-        // a locked aspect follows the width
         let (sw, sh) = (start[2] - start[0], start[3] - start[1]);
-        if self.aspect_locked && grab != Grab::Move && sw > 0.0 {
+        let locked = self.aspect_locked && grab != Grab::Move && sw > 0.0 && sh > 0.0;
+        // a locked aspect follows the width (the top moves, if taken, else the bottom)
+        let top_taken = matches!(grab, Grab::Top | Grab::TopLeft | Grab::TopRight);
+        let follow_width = |[l, t, r, b]: [f32; 4]| {
             let h = (r - l) * sh / sw;
-            if matches!(grab, Grab::Top | Grab::TopLeft | Grab::TopRight) {
-                t = b - h;
-            } else {
-                b = t + h;
+            if top_taken { [l, b - h, r, b] } else { [l, t, r, t + h] }
+        };
+        let mut e = [l, t, r, b];
+        if locked {
+            e = follow_width(e);
+        }
+        // snapping, unturned: the part dragged onto the nearest line of the canvas's (or the
+        // picture's) sides and middles within reach; moved whole, the frame's sides or middle
+        if self.snaps() {
+            let (xs, ys) = self.lines(canvas);
+            match grab.sides() {
+                (None, None) => {
+                    let [l, t, r, b] = e;
+                    let dx = pull(&[l, (l + r) / 2.0, r], &xs, snap).map_or(0.0, |p| p.0);
+                    let dy = pull(&[t, (t + b) / 2.0, b], &ys, snap).map_or(0.0, |p| p.0);
+                    e = [l + dx, t + dy, r + dx, b + dy];
+                }
+                (x, y) => {
+                    // each side moved: (which, (how far onto its line, how far that is))
+                    let px = x.and_then(|x| pull(&[side(e, x)], &xs, snap).map(|p| (x, p)));
+                    let py = y.and_then(|y| pull(&[side(e, y)], &ys, snap).map(|p| (y, p)));
+                    // a locked aspect keeps one: the nearer, the other side following
+                    let (px, py) = match (px, py) {
+                        (Some(a), Some(b)) if locked => {
+                            let ((_, (_, across)), (_, (_, down))) = (a, b);
+                            if across <= down { (Some(a), None) } else { (None, Some(b)) }
+                        }
+                        pulls => pulls,
+                    };
+                    for (i, (by, _)) in px.into_iter().chain(py) {
+                        if let Some(v) = e.get_mut(i) {
+                            *v += by;
+                        }
+                    }
+                    if locked {
+                        e = match (py, x) {
+                            // pulled down onto a line: the width follows the height
+                            (Some(_), Some(x)) => {
+                                let [l, t, r, b] = e;
+                                let w = (b - t) * sw / sh;
+                                if x == 0 { [r - w, t, r, b] } else { [l, t, l + w, b] }
+                            }
+                            _ => follow_width(e),
+                        };
+                    }
+                }
             }
         }
+        let [mut l, mut t, mut r, mut b] = e;
         // unturned and not resampled, the sides are whole canvas pixels: what is kept is a plain
         // copy (moved, the frame keeps its size)
         if self.whole_pixels() {
@@ -218,12 +357,40 @@ impl CropEdit {
     }
 }
 
+impl crate::State {
+    /// The box round everything painted on the layers shown (left, top, right, bottom, canvas
+    /// pixels); none if nothing is, it takes in the whole canvas, or the GPU can't tell.
+    fn painted_bounds(&mut self) -> Option<[f32; 4]> {
+        self.flush();
+        let (Some(canvas), Some(gpu)) = (self.canvas.as_ref(), self.gpu.as_ref()) else { return None };
+        let layers: Vec<_> = self
+            .doc
+            .layers()
+            .iter()
+            .filter(|l| l.kind == LayerKind::Paint && crate::transform::shown(&self.doc, l))
+            .map(|l| l.id)
+            .collect();
+        let all = canvas.painted_boxes(gpu, &layers).into_iter().flatten().reduce(|a, b| a.union(b))?;
+        let (w, h) = (i32::try_from(self.doc.width()).ok()?, i32::try_from(self.doc.height()).ok()?);
+        let whole = all.x0 <= 0 && all.y0 <= 0 && all.x1 >= w && all.y1 >= h;
+        (!all.is_empty() && !whole).then_some([all.x0 as f32, all.y0 as f32, all.x1 as f32, all.y1 as f32])
+    }
+}
+
 #[uniffi::export]
 impl CanvasSession {
-    /// Starts Crop and Resize (again): the whole canvas kept, unturned, at its size, the canvas
-    /// fitted to the window and shrunk so the frame's handles are clear. Aspect lock and snapping
-    /// stay as they were.
+    /// Starts Crop and Resize: the whole canvas kept, unturned, at its size, the canvas fitted to
+    /// the window and shrunk so the frame's handles are clear, snapping off. Aspect lock stays as
+    /// it was.
     pub fn crop_begin(&self) {
+        self.crop_reset();
+        let e = &mut self.shared.lock().crop_edit;
+        e.snapping = false;
+        e.picture = None;
+    }
+
+    /// Reset in Crop and Resize: as it starts, but snapping stays as it is.
+    pub fn crop_reset(&self) {
         self.fit_canvas_scaled(CROP_SCALE);
         let mut st = self.shared.lock();
         let (w, h, dpi) = (st.doc.width(), st.doc.height(), st.doc.dpi);
@@ -253,6 +420,16 @@ impl CanvasSession {
         let middle =
             corners.as_chunks::<2>().0.iter().fold(Vec2::new(0.0, 0.0), |m, &[x, y]| m + Vec2::new(x, y) * 0.25);
         let readout = e.readout(middle, st.shown_turns(), st.window_size.0 as f32, st.interface_scale());
+        let canvas = (st.doc.width() as f32, st.doc.height() as f32);
+        let snap_lines = st.view.map_or_else(Vec::new, |v| {
+            e.guides(canvas)
+                .into_iter()
+                .flat_map(|[x0, y0, x1, y1]| {
+                    let (a, b) = (v.to_screen().apply(Vec2::new(x0, y0)), v.to_screen().apply(Vec2::new(x1, y1)));
+                    [a.x, a.y, b.x, b.y]
+                })
+                .collect()
+        });
         Some(CropShown {
             x: l,
             y: t,
@@ -267,6 +444,8 @@ impl CanvasSession {
             dpi: e.dpi,
             corners,
             readout,
+            snap_lines,
+            snap_fade: GUIDE_FADE * st.display_scale,
         })
     }
 
@@ -372,8 +551,15 @@ impl CanvasSession {
         }
     }
 
+    /// Snapping on or off; on, the frame snaps onto the canvas's sides and middle and those of
+    /// what is painted on the layers shown (found now, once each time Crop and Resize starts).
     pub fn crop_set_snapping(&self, on: bool) {
-        self.shared.lock().crop_edit.snapping = on;
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.crop_edit.snapping = on;
+        if on && st.crop_edit.rect.is_some() && st.crop_edit.picture.is_none() {
+            st.crop_edit.picture = Some(st.painted_bounds());
+        }
     }
 
     pub fn crop_set_aspect_locked(&self, on: bool) {
@@ -506,5 +692,186 @@ mod tests {
         let mut e = edit([0.0, 100.0, 400.0, 400.0], Grab::TopRight, (400.0, 100.0));
         e.aspect_locked = true;
         assert_eq!(e.dragged(Vec2::new(200.0, 100.0), canvas), Some([0.0, 250.0, 200.0, 400.0]));
+    }
+
+    /// A drag on `grab` from `from` with snapping on, reaching `reach` canvas pixels.
+    fn snapping(rect: [f32; 4], grab: Grab, from: (f32, f32), reach: f32) -> CropEdit {
+        CropEdit {
+            rect: Some(rect),
+            drag: Some((grab, rect, Vec2::new(from.0, from.1), reach)),
+            snapping: true,
+            ..CropEdit::default()
+        }
+    }
+
+    const SQUARE: (f32, f32) = (2048.0, 2048.0);
+
+    #[test]
+    fn a_side_snaps_onto_a_line_nearer_than_the_reach_and_not_past_it() {
+        let whole = [0.0, 0.0, 2048.0, 2048.0];
+        let right_to = |e: &CropEdit, x: f32| e.dragged(Vec2::new(x, 1024.0), SQUARE).map(|r| r[2]);
+        // 50 canvas pixels' reach: 49 either side of the canvas's middle snaps there, 51 doesn't
+        let e = snapping(whole, Grab::Right, (2048.0, 1024.0), 50.0);
+        assert_eq!(right_to(&e, 1024.0 + 49.0), Some(1024.0));
+        assert_eq!(right_to(&e, 1024.0 - 49.0), Some(1024.0));
+        assert_eq!(right_to(&e, 1024.0 + 51.0), Some(1075.0));
+        assert_eq!(right_to(&e, 1024.0 - 51.0), Some(973.0));
+        // the canvas's side too
+        assert_eq!(right_to(&e, 2048.0 - 30.0), Some(2048.0));
+        // snapping off: where it is dragged
+        let mut off = snapping(whole, Grab::Right, (2048.0, 1024.0), 50.0);
+        off.snapping = false;
+        assert_eq!(right_to(&off, 1024.0 + 10.0), Some(1034.0));
+        // turned: no snapping (and no whole pixels)
+        let mut turned = snapping(whole, Grab::Right, (2048.0, 1024.0), 50.0);
+        turned.angle = 0.1;
+        assert_eq!(right_to(&turned, 1024.0 + 10.5), Some(1034.5));
+        // a corner snaps each way on its own
+        let e = snapping(whole, Grab::TopLeft, (0.0, 0.0), 50.0);
+        assert_eq!(e.dragged(Vec2::new(1000.0, 30.0), SQUARE), Some([1024.0, 0.0, 2048.0, 2048.0]));
+        assert_eq!(e.dragged(Vec2::new(1000.0, 1060.0), SQUARE), Some([1024.0, 1024.0, 2048.0, 2048.0]));
+    }
+
+    #[test]
+    fn moved_whole_the_frame_snaps_by_its_nearest_side_or_middle() {
+        // its middle onto the canvas's
+        let e = snapping([0.0, 1024.0, 1024.0, 2048.0], Grab::Move, (512.0, 1536.0), 50.0);
+        assert_eq!(e.dragged(Vec2::new(1012.0, 1536.0), SQUARE), Some([512.0, 1024.0, 1536.0, 2048.0]));
+        // its right side onto the canvas's
+        let e = snapping([0.0, 1024.0, 600.0, 2048.0], Grab::Move, (300.0, 1536.0), 50.0);
+        assert_eq!(e.dragged(Vec2::new(1730.0, 1536.0), SQUARE), Some([1448.0, 1024.0, 2048.0, 2048.0]));
+        // the left 10 off the canvas's side, the right 6 off its middle: the right, nearer, wins
+        let e = snapping([0.0, 0.0, 1040.0, 500.0], Grab::Move, (0.0, 0.0), 50.0);
+        assert_eq!(e.dragged(Vec2::new(-10.0, 300.0), SQUARE), Some([-16.0, 300.0, 1024.0, 800.0]));
+    }
+
+    #[test]
+    fn the_picture_s_sides_and_middle_are_snapped_onto_too() {
+        let mut e = snapping([0.0, 0.0, 2048.0, 2048.0], Grab::Left, (0.0, 1024.0), 50.0);
+        e.picture = Some(Some([300.0, 400.0, 900.0, 1000.0]));
+        let left_to = |e: &CropEdit, x: f32| e.dragged(Vec2::new(x, 1024.0), SQUARE).map(|r| r[0]);
+        assert_eq!(left_to(&e, 330.0), Some(300.0));
+        assert_eq!(left_to(&e, 620.0), Some(600.0), "its middle");
+        assert_eq!(left_to(&e, 860.0), Some(900.0));
+        // nothing painted (or all of it): the canvas's lines alone
+        e.picture = Some(None);
+        assert_eq!(left_to(&e, 330.0), Some(330.0));
+    }
+
+    #[test]
+    fn a_locked_corner_snaps_by_the_nearer_line_the_other_side_following() {
+        // 3:2 from the top left, the bottom right corner dragged across
+        let mut e = snapping([0.0, 0.0, 900.0, 600.0], Grab::BottomRight, (900.0, 600.0), 50.0);
+        e.aspect_locked = true;
+        // the right side 14 from the canvas's middle (the bottom near nothing): it snaps there
+        assert_eq!(e.dragged(Vec2::new(1010.0, 0.0), SQUARE), Some([0.0, 0.0, 1024.0, 683.0]));
+        // the bottom 4 from the canvas's middle (the right near nothing): it snaps, the width follows
+        assert_eq!(e.dragged(Vec2::new(1530.0, 0.0), SQUARE), Some([0.0, 0.0, 1536.0, 1024.0]));
+    }
+
+    #[test]
+    fn guides_show_the_lines_the_part_dragged_lies_on() {
+        // the right side on the canvas's middle: that line, and those through its ends and middle
+        // (the left side lies on the canvas's too, but isn't dragged)
+        let mut e = snapping([0.0, 0.0, 2048.0, 2048.0], Grab::Right, (2048.0, 1024.0), 50.0);
+        e.rect = Some([0.0, 0.0, 1024.0, 2048.0]);
+        assert_eq!(
+            e.guides(SQUARE),
+            [
+                [1024.0, 0.0, 1024.0, 2048.0],
+                [0.0, 0.0, 2048.0, 0.0],
+                [0.0, 1024.0, 2048.0, 1024.0],
+                [0.0, 2048.0, 2048.0, 2048.0]
+            ]
+        );
+        // not snapped the way it moves: none, though its ends and middle lie on the canvas's lines
+        e.rect = Some([0.0, 0.0, 1075.0, 2048.0]);
+        assert!(e.guides(SQUARE).is_empty());
+        // a corner: the two through it
+        let mut e = snapping([0.0, 0.0, 2048.0, 2048.0], Grab::TopLeft, (0.0, 0.0), 50.0);
+        e.rect = Some([0.0, 1024.0, 1024.0, 2048.0]);
+        assert_eq!(e.guides(SQUARE), [[0.0, 0.0, 0.0, 2048.0], [0.0, 1024.0, 2048.0, 1024.0]]);
+        // moved whole: those its sides and middles lie on
+        let mut e = snapping([0.0, 1024.0, 1024.0, 2048.0], Grab::Move, (512.0, 1536.0), 50.0);
+        e.rect = Some([512.0, 1024.0, 1536.0, 2048.0]);
+        assert_eq!(
+            e.guides(SQUARE),
+            [[1024.0, 0.0, 1024.0, 2048.0], [0.0, 1024.0, 2048.0, 1024.0], [0.0, 2048.0, 2048.0, 2048.0]]
+        );
+        // half a pixel off a line (an odd canvas's middle) is on it; more is not
+        let mut e = snapping([0.0, 0.0, 99.0, 99.0], Grab::TopLeft, (0.0, 0.0), 10.0);
+        e.rect = Some([50.0, 51.0, 99.0, 99.0]);
+        assert_eq!(e.guides((99.0, 99.0)), [[49.5, 0.0, 49.5, 99.0]]);
+        // snapping off, turned, or not dragging: none
+        let mut e = snapping([0.0, 0.0, 2048.0, 2048.0], Grab::Right, (2048.0, 1024.0), 50.0);
+        e.rect = Some([0.0, 0.0, 1024.0, 2048.0]);
+        e.snapping = false;
+        assert!(e.guides(SQUARE).is_empty());
+        e.snapping = true;
+        e.angle = 0.2;
+        assert!(e.guides(SQUARE).is_empty());
+        e.angle = 0.0;
+        e.drag = None;
+        assert!(e.guides(SQUARE).is_empty());
+    }
+
+    #[test]
+    fn snapping_is_off_each_time_crop_starts_and_kept_through_reset() {
+        let s = CanvasSession::new(100, 100);
+        s.crop_begin();
+        assert!(!s.crop_shown().unwrap().snapping);
+        s.crop_set_snapping(true);
+        s.crop_reset();
+        assert!(s.crop_shown().unwrap().snapping, "Reset keeps it");
+        s.crop_end(false);
+        s.crop_begin();
+        assert!(!s.crop_shown().unwrap().snapping, "off again");
+    }
+
+    #[test]
+    fn the_frame_snaps_within_25_points_whatever_the_zoom_and_shows_its_guides() {
+        use procraft_engine::geom::Affine;
+        use procraft_engine::view::View;
+        // (window pixels a point, window pixels a canvas pixel)
+        for (display, zoom) in [(2.0, 1.0), (2.0, 0.25), (3.0, 0.5)] {
+            let s = CanvasSession::new(2048, 2048);
+            s.set_display_scale(display);
+            s.crop_begin();
+            s.crop_set_snapping(true);
+            let reach = 25.0 * display / zoom;
+            // the whole canvas framed again, shown at `zoom`; the right side's middle taken and
+            // dragged to `x` (canvas pixels), still held
+            let drag_right_to = |x: f32| {
+                s.crop_reset();
+                {
+                    let mut st = s.shared.lock();
+                    st.view_motion = None;
+                    st.view = Some(View::from_affine(Affine::scale(zoom)));
+                }
+                s.crop_press(2048.0 * zoom, 1024.0 * zoom);
+                s.crop_drag(x * zoom, 1024.0 * zoom);
+                s.crop_shown().unwrap()
+            };
+            let c = drag_right_to(1024.0 + reach - 1.0);
+            assert_eq!(c.width, 1024.0, "{display} {zoom}");
+            // its guides in the window: the line it is on, and those through its ends and middle,
+            // running on 50 points past the canvas
+            let z = 2048.0 * zoom;
+            assert_eq!(c.snap_lines[..4], [z / 2.0, 0.0, z / 2.0, z], "{display} {zoom}");
+            assert_eq!(c.snap_lines.len(), 16);
+            assert_eq!(c.snap_fade, 50.0 * display);
+            s.crop_release();
+            assert!(s.crop_shown().unwrap().snap_lines.is_empty(), "gone when let go");
+            let c = drag_right_to(1024.0 + reach + 1.0);
+            assert_eq!(c.width, (1024.0 + reach + 1.0).round(), "{display} {zoom}");
+            assert!(c.snap_lines.is_empty());
+            s.crop_release();
+            // off: no snapping, no guides
+            s.crop_set_snapping(false);
+            let c = drag_right_to(1024.0 + 3.0);
+            assert_eq!((c.width, c.snap_lines.len()), (1027.0, 0));
+            s.crop_release();
+            s.crop_set_snapping(true);
+        }
     }
 }

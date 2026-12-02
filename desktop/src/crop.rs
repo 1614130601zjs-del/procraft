@@ -92,7 +92,8 @@ impl Crop {
                 ended = true;
             }
             Some(Tapped::Button(1)) => self.settings_open = !self.settings_open,
-            Some(Tapped::Button(_)) => session.crop_begin(),
+            // Reset: as it starts, snapping kept
+            Some(Tapped::Button(_)) => session.crop_reset(),
             Some(Tapped::Done) => {
                 session.crop_end(true);
                 ended = true;
@@ -320,6 +321,36 @@ fn frame(ui: &Ui, shown: &CropShown, ppp: f32) {
         let m = lerp(p, next, 0.5);
         painter.line_segment([m - to_next * arm, m + to_next * arm], Stroke::new(w, argb(MARK)));
     }
+    // while dragged with snapping on: the lines it lies on, across the canvas, fading out past it
+    let guide = argb(crate::transform::SNAP_GUIDE);
+    for &[x0, y0, x1, y1] in shown.snap_lines.as_chunks::<4>().0 {
+        let (a, b) = (pos2(x0 / ppp, y0 / ppp), pos2(x1 / ppp, y1 / ppp));
+        painter.line_segment([a, b], Stroke::new(1.0, guide));
+        let past = (b - a) / (b - a).length().max(1.0) * (shown.snap_fade / ppp);
+        for (end, out) in [(a, a - past), (b, b + past)] {
+            fading_line(painter, end, out, guide);
+        }
+    }
+}
+
+/// A line from `from` to `to` in `colour`, fading out along it.
+fn fading_line(painter: &egui::Painter, from: Pos2, to: Pos2, colour: Color32) {
+    const STEPS: usize = 16;
+    let mut mesh = egui::Mesh::default();
+    let along = to - from;
+    let across = along.rot90() / along.length().max(1e-3) * 0.5;
+    mesh.colored_vertex(from - across, colour);
+    mesh.colored_vertex(from + across, colour);
+    for i in 1..=STEPS {
+        let f = i as f32 / STEPS as f32;
+        let (at, c) = (from + along * f, colour.gamma_multiply(1.0 - f));
+        let n = mesh.vertices.len() as u32;
+        mesh.colored_vertex(at - across, c);
+        mesh.colored_vertex(at + across, c);
+        mesh.add_triangle(n - 2, n - 1, n);
+        mesh.add_triangle(n - 1, n, n + 1);
+    }
+    painter.add(mesh);
 }
 
 /// A number typed into a capsule `rect`, its `unit` after it; `typed` holds what is typed while it

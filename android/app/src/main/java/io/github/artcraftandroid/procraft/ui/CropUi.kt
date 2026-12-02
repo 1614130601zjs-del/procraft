@@ -40,6 +40,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -134,6 +135,17 @@ fun BoxScope.CropOverlay(vm: CanvasViewModel) {
             drawLine(Mark, p, p + toPrev * arm, w, StrokeCap.Butt)
             val m = (p + next) / 2f
             drawLine(Mark, m - toNext * arm, m + toNext * arm, w, StrokeCap.Butt)
+        }
+        // while dragged with snapping on: the lines it lies on, across the canvas, fading out past it
+        val snaps = vm.cropSnapLines
+        for (i in 0 until snaps.size / 4) {
+            val a = Offset(snaps[4 * i], snaps[4 * i + 1])
+            val b = Offset(snaps[4 * i + 2], snaps[4 * i + 3])
+            drawLine(SnapGuide, a, b, 1.dp.toPx())
+            val past = (b - a).let { it / it.getDistance().coerceAtLeast(1f) } * vm.cropSnapFade
+            for ((end, out) in listOf(a to a - past, b to b + past)) {
+                drawLine(Brush.linearGradient(listOf(SnapGuide, SnapGuide.copy(alpha = 0f)), end, out), end, out, 1.dp.toPx())
+            }
         }
     }
     SizeReadout(vm)

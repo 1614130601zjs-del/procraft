@@ -5711,13 +5711,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** While a corner or side of the frame is dragged: the size it frames, by the touch. */
     var cropReadout by mutableStateOf<io.github.artcraftandroid.procraft.core.CropReadout?>(null)
         private set
+    /**
+     * While the frame is dragged with snapping on: the lines it lies on, across the canvas (x0, y0,
+     * x1, y1 in turn, window pixels), each running on [cropSnapFade] window pixels past both ends.
+     */
+    var cropSnapLines by mutableStateOf<List<Float>>(emptyList())
+        private set
+    var cropSnapFade by mutableStateOf(0f)
+        private set
 
     /** The crop as the core has it now. */
     private fun readCrop() {
         val c = session?.cropShown()
         cropRect = c?.let { androidx.compose.ui.geometry.Rect(it.x, it.y, it.x + it.width, it.y + it.height) }
         cropReadout = c?.readout
+        cropSnapLines = c?.snapLines ?: emptyList()
         if (c == null) return
+        cropSnapFade = c.snapFade
         cropAngle = c.angle
         cropResample = c.resample
         cropSize = c.sizeWidth.toInt() to c.sizeHeight.toInt()
@@ -5734,19 +5744,22 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The canvas's size, pixels. */
     fun canvasSize(): Pair<Int, Int> = session?.info()?.let { it.width.toInt() to it.height.toInt() } ?: (0 to 0)
 
-    fun beginCrop() {
+    fun beginCrop() = startCrop(reset = false)
+
+    /** Reset: as Crop and Resize starts, but snapping stays as it is. */
+    fun resetCrop() = startCrop(reset = true)
+
+    private fun startCrop(reset: Boolean) {
         closePanels()
         val (w, _) = canvasSize()
         if (w == 0) return
         // the canvas fitted to the screen and shrunk, in the middle, so the frame's handles are clear
-        session?.cropBegin()
+        if (reset) session?.cropReset() else session?.cropBegin()
         refreshView()
         followView()
         readCrop()
         cropSettingsOpen = false
     }
-
-    fun resetCrop() = beginCrop()
 
     /** A press on the frame at window point [at]: near a corner or a side's middle it takes that, else the whole frame. */
     fun cropPress(at: Offset) {

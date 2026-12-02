@@ -7,8 +7,8 @@ private let turnOrange = Color(argb: 0xFFFE_B800)
 private let turnLine = Color(argb: 0xFFFE_BF00)
 private let nodeShadow = Color(argb: 0x1F00_0000)
 private let meshLine = Color(argb: 0xFF8B_8B8B)
-/// The lines a moved box snapped onto, across the canvas.
-private var snapGuide: Color {
+/// The lines a moved box (or the crop's frame) snapped onto, across the canvas.
+var snapGuide: Color {
     Color(argb: Look.shared.light ? 0xFFFF_9500 : 0xFFFF_9F0A)
 }
 

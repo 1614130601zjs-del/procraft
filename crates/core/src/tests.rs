@@ -18447,6 +18447,63 @@ fn a_dragged_crop_frame_keeps_whole_pixels() {
 }
 
 #[test]
+fn a_snapping_crop_frame_snaps_onto_the_box_round_what_the_layers_shown_have_painted() {
+    let Some(s) = session(1000, 1000) else { return };
+    s.set_brush_size(0.2);
+    // a dot on the first layer, one on a second, and one on a third that is hidden
+    let mut ids = vec![s.layers()[0].id];
+    for (k, (x, y)) in [(300.0, 400.0), (600.0, 700.0), (800.0, 150.0)].into_iter().enumerate() {
+        if k > 0 {
+            ids.push(s.add_layer());
+        }
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, y, 0.0)]);
+        s.stroke_end(vec![]);
+    }
+    assert!(s.set_layer_visible(ids[2], false));
+    let _ = pixel(&s, 0, 0);
+    // each layer's box, as the GPU finds it
+    let boxes: Vec<[f32; 4]> = {
+        let guard = s.shared.lock();
+        let (canvas, gpu) = (guard.canvas.as_ref().unwrap(), guard.gpu.as_ref().unwrap());
+        let ids: Vec<_> = ids.iter().map(|&id| procraft_engine::document::LayerId(id)).collect();
+        canvas
+            .painted_boxes(gpu, &ids)
+            .into_iter()
+            .map(|b| b.map(|b| [b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32]).unwrap())
+            .collect()
+    };
+    let shown = [boxes[0][0].min(boxes[1][0]), boxes[0][1].min(boxes[1][1]), boxes[0][2].max(boxes[1][2])];
+    s.crop_begin();
+    s.shared.lock().view_motion = None;
+    s.crop_set_snapping(true);
+    let to_window = |x: f32, y: f32| {
+        let v = s.shared.lock().view.unwrap();
+        v.to_screen().apply(procraft_engine::geom::Vec2::new(x, y))
+    };
+    // the whole canvas framed again (snapping kept), a side taken at its middle and dragged to
+    // `to` (canvas pixels), let go
+    let drag = |from: (f32, f32), to: (f32, f32)| {
+        s.crop_reset();
+        let (a, b) = (to_window(from.0, from.1), to_window(to.0, to.1));
+        s.crop_press(a.x, a.y);
+        s.crop_drag(b.x, b.y);
+        s.crop_release();
+        s.crop_shown().unwrap()
+    };
+    // 6 pixels short of the shown box's left, top and right: onto them
+    assert_eq!(drag((0.0, 500.0), (shown[0] + 6.0, 500.0)).x, shown[0]);
+    assert_eq!(drag((500.0, 0.0), (500.0, shown[1] - 6.0)).y, shown[1]);
+    let c = drag((1000.0, 500.0), (shown[2] + 6.0, 500.0));
+    assert_eq!(c.x + c.width, shown[2]);
+    // not onto the hidden layer's: the right side 6 short of it stays where it is dragged
+    let c = drag((1000.0, 500.0), (boxes[2][2] + 6.0, 500.0));
+    assert_eq!(c.x + c.width, boxes[2][2] + 6.0);
+    // with snapping off, nowhere
+    s.crop_set_snapping(false);
+    assert_eq!(drag((0.0, 500.0), (shown[0] + 6.0, 500.0)).x, shown[0] + 6.0);
+}
+
+#[test]
 fn a_crop_drops_what_was_undone_before_it() {
     let Some(s) = session(100, 100) else { return };
     s.set_brush_size(0.4);

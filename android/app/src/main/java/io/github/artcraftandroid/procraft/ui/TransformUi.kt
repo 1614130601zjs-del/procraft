@@ -86,8 +86,8 @@ private val RotateGreen = Color(0xFF00E607)
 private val RotateLine = Color(0xFF00E400)
 private val TurnOrange = Color(0xFFFEB800)
 
-/** The lines a moved box snapped onto, across the canvas. */
-private val SnapGuide get() = if (Pc.light) Color(0xFFFF9500) else Color(0xFFFF9F0A)
+/** The lines a moved box (or the crop's frame) snapped onto, across the canvas. */
+internal val SnapGuide get() = if (Pc.light) Color(0xFFFF9500) else Color(0xFFFF9F0A)
 private val TurnLine = Color(0xFFFEBF00)
 internal val Dash = Color(0xE6000000)
 internal val DashGap = Color(0xE6FFFFFF)

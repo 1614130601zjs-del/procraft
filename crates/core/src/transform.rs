@@ -273,7 +273,7 @@ pub(crate) fn shape_read_back(
 }
 
 /// Whether `l` shows: it and every group it is in visible.
-fn shown(doc: &Document, l: &Layer) -> bool {
+pub(crate) fn shown(doc: &Document, l: &Layer) -> bool {
     l.visible && l.parent.and_then(|p| doc.layer(p)).is_none_or(|p| shown(doc, p))
 }
 

@@ -103,8 +103,21 @@ final class CropTool {
 
     /// The canvas fitted to the screen and shrunk, in the middle, so the frame's handles are clear.
     func begin() {
+        start(reset: false)
+    }
+
+    /// Reset: as it starts, but snapping stays as it is.
+    func reset() {
+        start(reset: true)
+    }
+
+    private func start(reset: Bool) {
         model.closePanels()
-        model.session.cropBegin()
+        if reset {
+            model.session.cropReset()
+        } else {
+            model.session.cropBegin()
+        }
         model.refreshView()
         model.followView()
         read()
@@ -221,6 +234,34 @@ struct CropOverlay: View {
         context.stroke(marks, with: .color(mark), lineWidth: 3)
     }
 
+    /// While the frame is dragged with snapping on: the lines it lies on, across the canvas,
+    /// fading out past it.
+    private func drawGuides(_ context: GraphicsContext, _ c: CropShown) {
+        let px = model.pixels
+        let fade = CGFloat(c.snapFade) / px
+        let s = c.snapLines
+        for i in 0 ..< s.count / 4 {
+            let a = CGPoint(x: CGFloat(s[4 * i]) / px, y: CGFloat(s[4 * i + 1]) / px)
+            let b = CGPoint(x: CGFloat(s[4 * i + 2]) / px, y: CGFloat(s[4 * i + 3]) / px)
+            var line = Path()
+            line.move(to: a)
+            line.addLine(to: b)
+            context.stroke(line, with: .color(snapGuide), lineWidth: 1)
+            let u = unit(a, b)
+            let tails = [
+                (a, CGPoint(x: a.x - u.x * fade, y: a.y - u.y * fade)),
+                (b, CGPoint(x: b.x + u.x * fade, y: b.y + u.y * fade)),
+            ]
+            for (end, out) in tails {
+                var tail = Path()
+                tail.move(to: end)
+                tail.addLine(to: out)
+                let gradient = Gradient(colors: [snapGuide, snapGuide.opacity(0)])
+                context.stroke(tail, with: .linearGradient(gradient, startPoint: end, endPoint: out), lineWidth: 1)
+            }
+        }
+    }
+
     var body: some View {
         let tool = model.crop
         if let shown = tool.shown {
@@ -228,6 +269,7 @@ struct CropOverlay: View {
             ZStack(alignment: .topTrailing) {
                 Canvas { context, _ in
                     draw(context, cs)
+                    drawGuides(context, shown)
                 }
                 .contentShape(Rectangle())
                 // the core takes the part pressed and follows the drag (snapping, a locked aspect)
@@ -250,7 +292,7 @@ struct CropOverlay: View {
                     buttons: [
                         ToolHeaderButton(label: "Cancel") { tool.end(keep: false) },
                         ToolHeaderButton(label: "Settings", chosen: tool.settingsOpen) { tool.settingsOpen.toggle() },
-                        ToolHeaderButton(label: "Reset") { tool.begin() },
+                        ToolHeaderButton(label: "Reset") { tool.reset() },
                     ],
                     onDone: { tool.end(keep: true) }
                 )
