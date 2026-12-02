@@ -22,6 +22,7 @@ use procraft_gpu::Gpu;
 mod driver_crashes;
 mod lost;
 
+pub(crate) use driver_crashes::EndedRun;
 pub(crate) use lost::canvas_made;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub(crate) use lost::{canvas_failed, canvas_retried, lost, recover};
@@ -151,7 +152,14 @@ pub fn set_gpu_record_folder(dir: String, build: String) {
     // the canvases' pipelines kept there between runs as well, where the GPU can, for this build
     procraft_gpu::keep_pipelines_for(PathBuf::from(&dir), &build);
     procraft_gpu::tell_pipelines(making_pipeline);
+    // the GPU refusing memory lowers what the layers' textures may take (see `memory_ceiling`)
+    procraft_gpu::tell_out_of_memory(crate::memory_ceiling::gpu_refused);
     *RECORD_FOLDER.lock().unwrap_or_else(PoisonError::into_inner) = Some((PathBuf::from(dir), build));
+}
+
+/// The folder the GPU's start record is kept in (the app's own), if it is kept.
+pub(crate) fn record_folder() -> Option<PathBuf> {
+    record().map(|(dir, _)| dir)
 }
 
 /// The log, to Android's (tag "procraft") and to the app's log file once that has begun (see

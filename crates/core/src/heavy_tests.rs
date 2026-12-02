@@ -1236,6 +1236,11 @@ fn heavy_tip_lag() {
             };
             s.stroke_begin(PointerKind::Stylus, vec![at(0)]);
             let mut gaps = Vec::new();
+            // the frames looked at, those whose ink reached further than the frame before's, and its reach
+            let (mut looked, mut grew, mut last_reach) = (0usize, 0usize, 0u32);
+            // the same as a screen recording's measure finds it: the furthest column whose five middle
+            // rows are on average 3 levels darker than the page
+            let (mut grew_seen, mut last_seen) = (0usize, 0u32);
             let mut next_frame = frame_ms;
             for k in 1..total {
                 s.stroke_add(vec![at(k)]);
@@ -1263,10 +1268,29 @@ fn heavy_tip_lag() {
                         }
                     }
                 }
+                let seen = (0..side)
+                    .filter(|&x| {
+                        let dark: f32 = (y as u32 - 2..=y as u32 + 2)
+                            .map(|yy| {
+                                let i = row(yy) + x as usize * 4;
+                                let lum = |v: &[u8]| v.iter().take(3).map(|&c| f32::from(c)).sum::<f32>() / 3.0;
+                                lum(&blank[i..i + 3]) - lum(&pixels[i..i + 3])
+                            })
+                            .sum::<f32>()
+                            / 5.0;
+                        dark >= 3.0
+                    })
+                    .max()
+                    .unwrap_or(0);
                 let pen = at(k).x / zoom;
                 if t > 150.0 {
                     gaps.push((pen - reach as f32) * zoom);
+                    looked += 1;
+                    grew += usize::from(reach > last_reach + 1);
+                    grew_seen += usize::from(seen > last_seen + 1);
                 }
+                last_reach = reach;
+                last_seen = seen;
             }
             s.stroke_end(vec![at(total)]);
             {
@@ -1279,13 +1303,121 @@ fn heavy_tip_lag() {
             gaps.sort_by(f32::total_cmp);
             let med = gaps.get(gaps.len() / 2).copied().unwrap_or(f32::NAN);
             println!(
-                "{name:12} {label:16} gap med {med:6.1} px = {:5.1} ms (min {:6.1}, max {:6.1}; {} frames)",
+                "{name:12} {label:16} gap med {med:6.1} px = {:5.1} ms (min {:6.1}, max {:6.1}; {} frames, ink further in \
+                 {grew} of {looked}, as a recording sees it in {grew_seen})",
                 med / speed * 1000.0,
                 gaps.first().copied().unwrap_or(f32::NAN),
                 gaps.last().copied().unwrap_or(f32::NAN),
                 gaps.len()
             );
         }
+    }
+}
+
+/// What each pen event costs the app's own thread, as the tablet hands it over: its samples to the
+/// touches, the prediction after it and the touches' next wait asked, a frame drawn every second
+/// event (a pen at 240 a second, a screen at 120), at 1500 screen pixels a second. Per brush
+/// (`INPUT_BRUSHES`): the median and 90th percentile of each part, µs.
+#[test]
+#[ignore]
+fn heavy_input_cost() {
+    let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
+    let names = env("INPUT_BRUSHES", "Pangolin,Swallow");
+    let (side, width, height) = (2048u32, 2560u32, 1600u32);
+    crate::big_pictures::ASIDE.with(|a| a.set(true));
+    let Some(s) = session(side, width) else { return };
+    s.resize_window(width, height);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let window = s.shared.lock().gpu.as_ref().unwrap().device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("window"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = window.create_view(&Default::default());
+    let started = Instant::now();
+    let at = |k: usize| PenSample {
+        x: 300.0 + 1500.0 * (k as f32 / 240.0),
+        y: 800.0,
+        pressure: 0.5,
+        tilt: 0.0,
+        orientation: 0.0,
+        time_ms: k as f64 * 1000.0 / 240.0,
+        roll: 0.0,
+    };
+    let us = |t: Instant| t.elapsed().as_secs_f64() * 1e6;
+    let q = |v: &mut Vec<f64>, at: f64| {
+        v.sort_by(f64::total_cmp);
+        v.get(((v.len().max(1) - 1) as f64 * at).round() as usize).copied().unwrap_or(f64::NAN)
+    };
+    for name in names.split(',') {
+        let found = {
+            let st = s.shared.lock();
+            st.library.iter().enumerate().find_map(|(set, entry)| {
+                let at = entry.brushes.iter().position(|b| b.name == name)?;
+                Some((set as u32, at as u32))
+            })
+        };
+        let Some((set, index)) = found else { continue };
+        s.select_brush(set, index);
+        crate::big_pictures::wait_for_big_pictures(std::time::Duration::from_secs(60));
+        let (mut moves, mut predicts, mut deadlines, mut events) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for round in 0..3 {
+            s.touch_down(1, PointerKind::Stylus, vec![at(0)]);
+            for k in 1..360usize {
+                let t = Instant::now();
+                let m = Instant::now();
+                s.touch_moves(vec![crate::touch::TouchMove { id: 1, samples: vec![at(k)] }]);
+                let moved = us(m);
+                let p = Instant::now();
+                s.stroke_predict(vec![at(k + 2)]);
+                let predicted = us(p);
+                let d = Instant::now();
+                let _ = s.touch_deadline();
+                let waited = us(d);
+                let all = us(t);
+                if round > 0 && k > 20 {
+                    moves.push(moved);
+                    predicts.push(predicted);
+                    deadlines.push(waited);
+                    events.push(all);
+                }
+                if k % 2 == 0 {
+                    s.shared.lock().draw_frame(
+                        &view,
+                        format,
+                        (width, height),
+                        procraft_engine::profile::Profile::Srgb,
+                        started,
+                    );
+                }
+            }
+            s.touch_up(1, vec![at(360)]);
+            s.shared.lock().draw_frame(
+                &view,
+                format,
+                (width, height),
+                procraft_engine::profile::Profile::Srgb,
+                started,
+            );
+            s.undo();
+        }
+        println!(
+            "{name:12} an event {:6.1} / p90 {:6.1} µs: its samples {:6.1} / {:6.1}, the prediction {:5.1} / {:5.1}, the next wait {:5.1} / {:5.1} ({} events)",
+            q(&mut events, 0.5),
+            q(&mut events, 0.9),
+            q(&mut moves, 0.5),
+            q(&mut moves, 0.9),
+            q(&mut predicts, 0.5),
+            q(&mut predicts, 0.9),
+            q(&mut deadlines, 0.5),
+            q(&mut deadlines, 0.9),
+            events.len()
+        );
     }
 }
 

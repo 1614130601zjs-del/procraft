@@ -38,6 +38,14 @@ pub struct EndedRun {
     /// The system's trace of that crash (Android 12 on: its record in binary form), or at least
     /// its start, where the threads are; none if it kept none.
     pub trace: Option<Vec<u8>>,
+    /// Why it ended, as Android numbers it (`ApplicationExitInfo`'s reasons: 3, the system short of
+    /// memory): what the layers' memory ceiling learns from (see `memory_ceiling`).
+    pub reason: i32,
+    /// How much the app mattered to the system then (`ApplicationExitInfo`'s importance: 100, in
+    /// front).
+    pub importance: i32,
+    /// The memory it held then, bytes (resident).
+    pub resident: u64,
 }
 
 /// Hands the core how the app's last runs ended (`runs`, newest first: Android keeps them from
@@ -51,6 +59,8 @@ pub fn gpu_last_runs(runs: Vec<EndedRun>, system: String) {
         return log::warn!("how the last runs ended came before the GPU record's folder: not looked at");
     };
     update_in(&dir, &build, &ended(&runs), system.trim(), Gpu::backends);
+    // and what the layers' textures may take, by the runs that ended for their memory
+    crate::memory_ceiling::update_in(&dir, &runs);
 }
 
 /// How one of the last runs ended, as far as the record goes.
@@ -566,12 +576,12 @@ mod tests {
         \x20   #02 pc 0000000000096fe4  /apex/com.android.runtime/lib64/bionic/libc.so (__pthread_start(void*)+180) (BuildId: 1c)\n";
 
     fn crash(at: i64, trace: &str) -> EndedRun {
-        EndedRun { ended: at, crashed_natively: true, trace: Some(trace.as_bytes().to_vec()) }
+        EndedRun { ended: at, crashed_natively: true, trace: Some(trace.as_bytes().to_vec()), ..EndedRun::default() }
     }
 
     /// A run that ended without a crash (the user closed it, the app was updated).
     fn closed(at: i64) -> EndedRun {
-        EndedRun { ended: at, crashed_natively: false, trace: None }
+        EndedRun { ended: at, crashed_natively: false, trace: None, ..EndedRun::default() }
     }
 
     /// A record folder of its own.
@@ -758,8 +768,13 @@ mod tests {
         for runs in [
             vec![crash(300, APP_CRASH), crash(200, APP_CRASH), crash(100, APP_CRASH)],
             // crashed in Kotlin, or natively with no trace kept
-            vec![EndedRun { ended: 300, crashed_natively: false, trace: Some(VULKAN_CRASH.into()) }],
-            vec![EndedRun { ended: 300, crashed_natively: true, trace: None }],
+            vec![EndedRun {
+                ended: 300,
+                crashed_natively: false,
+                trace: Some(VULKAN_CRASH.into()),
+                ..EndedRun::default()
+            }],
+            vec![EndedRun { ended: 300, crashed_natively: true, trace: None, ..EndedRun::default() }],
             // one crash in the driver, not the newest of the three
             vec![closed(300), crash(200, VULKAN_CRASH), closed(100)],
             // two, but older than the three looked at

@@ -432,6 +432,16 @@ pub fn tell_pipelines(tell: fn(&str, &str)) {
     let _ = PIPELINES_TOLD.set(tell);
 }
 
+/// What is told when the GPU has no memory for what it is asked (see [`tell_out_of_memory`]).
+static OUT_OF_MEMORY_TOLD: OnceLock<fn()> = OnceLock::new();
+
+/// `tell` is told each time the GPU has no memory for a texture or buffer it was asked for (as
+/// [`Gpu::checked`] finds), so that the app can ask for less from then on. Once: later calls change
+/// nothing.
+pub fn tell_out_of_memory(tell: fn()) {
+    let _ = OUT_OF_MEMORY_TOLD.set(tell);
+}
+
 /// `device`'s render pipeline made from `desc`, told first (see [`tell_pipelines`]).
 pub(crate) fn render_pipeline(
     device: &wgpu::Device,
@@ -1062,6 +1072,9 @@ impl Gpu {
             return Err(GpuError::Lost);
         }
         if let Some(e) = memory {
+            if let Some(tell) = OUT_OF_MEMORY_TOLD.get() {
+                tell();
+            }
             return Err(GpuError::OutOfMemory(e.to_string()));
         }
         if let Some(e) = invalid {

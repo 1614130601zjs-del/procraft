@@ -389,12 +389,14 @@ pub fn set_resident_budget(bytes: u64) {
     RESIDENT_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// What the layers' textures may take, bytes: the device's budget (see [`RESIDENT_BUDGET`]) under
+/// the ceiling learnt from how the app's runs ended (see `memory_ceiling`).
 pub(crate) fn resident_budget() -> u64 {
     #[cfg(test)]
     if let Some(budget) = TEST_RESIDENT_BUDGET.with(std::cell::Cell::get) {
-        return budget;
+        return crate::memory_ceiling::capped(budget);
     }
-    RESIDENT_BUDGET.load(std::sync::atomic::Ordering::Relaxed)
+    crate::memory_ceiling::capped(RESIDENT_BUDGET.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]

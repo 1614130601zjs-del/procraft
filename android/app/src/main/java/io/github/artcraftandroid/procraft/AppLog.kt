@@ -147,9 +147,10 @@ object AppLog {
 
     /**
      * Hands the core how the last runs ended, with the system's trace of each crash in native code,
-     * so that a GPU driver that crashed them is left for the other graphics backend (see the core's
-     * gpu_last_runs). Call it once the core's GPU record has its folder, before the GPU's device is
-     * made. Quick: a trace is read only for a recent crash in native code.
+     * so that a GPU driver that crashed them is left for the other graphics backend, and a run ended
+     * for its memory lowers what the layers' textures may take (see the core's gpu_last_runs). Call
+     * it once the core's GPU record has its folder, before the GPU's device is made. Quick: a trace
+     * is read only for a recent crash in native code.
      */
     fun toGpuStart(context: Context) {
         val runs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) endedRuns(context) else emptyList()
@@ -164,7 +165,11 @@ object AppLog {
             .map { exit ->
                 val native = exit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE
                 val trace = if (native) runCatching { exit.traceInputStream?.use { readAtMost(it, GPU_TRACE_READ_MOST) } }.getOrNull() else null
-                io.github.artcraftandroid.procraft.core.EndedRun(exit.timestamp, native, trace)
+                // and why, how much it mattered then and what it held: a run the system ended short of memory
+                // in front lowers what the layers' textures may take (see the core's memory_ceiling)
+                io.github.artcraftandroid.procraft.core.EndedRun(
+                    exit.timestamp, native, trace, exit.reason, exit.importance, (exit.rss.coerceAtLeast(0L) * 1024L).toULong(),
+                )
             }
     }.getOrElse {
         w(TAG, "how the last runs ended couldn't be read for the GPU", it)
