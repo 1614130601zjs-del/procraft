@@ -450,6 +450,10 @@ pub(crate) const STRIPE_SPEED_PT: f32 = 10.0;
 /// How far what is behind a frosted panel is blurred (Gaussian sigma, points).
 pub(crate) const BACKDROP_SIGMA_PT: f32 = 23.5;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// How far what is behind the thin glass of the side bar's slider tracks is softened (Gaussian
+/// sigma, points).
+pub(crate) const WINDOW_SIGMA_PT: f32 = 1.9;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 /// How dark the bands over what is not selected are, at full selection mask visibility.
 pub(crate) const STRIPE_COVERAGE: f32 = 0.25;
 /// What is selected is multiplied by this while selecting by colour, and covered by the other

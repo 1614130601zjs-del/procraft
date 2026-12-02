@@ -655,7 +655,7 @@ fn a_frosted_region_shows_what_is_behind_it_blurred() {
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0 }),
+            backdrop: Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0 }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
@@ -704,7 +704,7 @@ fn the_glass_is_blurred_again_only_when_what_it_shows_changes() {
     // a 300 square canvas a pixel to a pixel at the left of the window; the glass over its top
     // right corner (x 250 to 300, y 0 to 30) and the surround past it
     let regions = [[250.0, 0.0, 390.0, 30.0, 8.0, 1.0]];
-    let backdrop = Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0 });
+    let backdrop = Some(Backdrop { regions: &regions, windows: &[], sigma: 24.0, window_sigma: 2.0 });
     let fitted = View::centred(Vec2::new(150.0, 150.0), 1.0, 0.0, (300, 300)).unwrap().to_screen();
     let show = |canvas: &mut Canvas, doc: &mut Document, view: &wgpu::TextureView, to_screen| {
         canvas.render(
@@ -808,7 +808,7 @@ fn frosted_edge(gpu: &Gpu, regions: &[[f32; 6]], windows: &[[f32; 6]]) -> Vec<u8
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions, windows, sigma: 24.0 }),
+            backdrop: Some(Backdrop { regions, windows, sigma: 24.0, window_sigma: 2.0 }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
@@ -838,6 +838,92 @@ fn a_window_in_the_glass_only_softens_what_is_behind() {
     let alone = frosted_edge(&gpu, &[], &window);
     assert!((20..235).contains(&pixel(&alone, 400, 99, 75)[0]));
     assert_eq!(pixel(&alone, 400, 99, 25)[0], 255, "above the window: as it was");
+}
+
+/// The white canvas on black with its left edge at x = 200 of a 400 x 200 target, frost over the
+/// target's left quarter and a window across the edge, as a screen of `density` pixels a point
+/// has them (the frost blurred 23.5 points, the window `window_pt`); row 100 across the window
+/// (x 150 to 250), and where it rises from 10% to 90% of white (target pixels, between pixels).
+fn edge_through_a_window(gpu: &Gpu, density: f32, window_pt: f32) -> (Vec<u8>, f32, f32) {
+    let mut doc = Document::new(100, 100);
+    doc.background = [1.0, 1.0, 1.0];
+    let mut canvas = Canvas::new(gpu, &doc).unwrap();
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("thin glass"),
+        size: wgpu::Extent3d { width: 400, height: 200, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let regions = [[0.0, 0.0, 100.0, 200.0, 0.0, 1.0]];
+    let windows = [[150.0, 40.0, 250.0, 160.0, 0.0, 1.0]];
+    canvas.render(
+        gpu,
+        &mut doc,
+        Some(Target {
+            view: &view,
+            format,
+            size: (400, 200),
+            to_screen: procraft_engine::geom::Affine { a: 2.0, b: 0.0, c: 0.0, d: 2.0, e: 200.0, f: 0.0 },
+            surround: [0.0, 0.0, 0.0],
+            grid: None,
+            selection: None,
+            backdrop: Some(Backdrop {
+                regions: &regions,
+                windows: &windows,
+                sigma: 23.5 * density,
+                window_sigma: window_pt * density,
+            }),
+            convert: None,
+            lut: None,
+            crisp_from: f32::INFINITY,
+            look: None,
+            traced: false,
+        }),
+    );
+    let px = read(gpu, &target, 400, 200);
+    let row: Vec<u8> = (150..250).map(|x| pixel(&px, 400, x, 100)[0]).collect();
+    // where the row first reaches `v`, between the pixels either side
+    let reaches = |v: f32| {
+        let i = row.iter().position(|&p| f32::from(p) >= v).unwrap();
+        let (a, b) = (f32::from(row[i.saturating_sub(1)]), f32::from(row[i]));
+        150.0 + i as f32 - if b > a { (b - v) / (b - a) } else { 0.0 }
+    };
+    (row.clone(), reaches(0.1 * 255.0), reaches(0.9 * 255.0))
+}
+
+#[test]
+fn the_slider_tracks_thin_glass_softens_an_edge_by_its_own_blur_at_every_density() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    // a Gaussian of sigma s takes an edge from 10% to 90% over 2.563 s
+    for density in [1.0, 1.5, 2.0, 2.625, 3.0] {
+        let sigma = 1.9 * density;
+        let (row, x10, x90) = edge_through_a_window(&gpu, density, 1.9);
+        let width = x90 - x10;
+        // as the window's blur has it (and the canvas's own smoothed edge, about a pixel)
+        let (least, most) = (0.7 * 2.563 * sigma, 1.25 * 2.563 * sigma + 1.5);
+        // the panels' small scene spread over a texel, as the window showed it before (and still
+        // does over a model)
+        let (_, c10, c90) = edge_through_a_window(&gpu, density, 0.0);
+        println!(
+            "density {density}: 10-90% over {width:.2} px (sigma {sigma:.2}: {:.2}); over the panels' scene {:.2}",
+            2.563 * sigma,
+            c90 - c10
+        );
+        assert!((least..=most).contains(&width), "density {density}: {width:.2} px, not {least:.2}..{most:.2}");
+        assert!(width < c90 - c10, "density {density}: no sharper than the panels' scene");
+        // centred on the edge, at x 200 (pixel 199's middle is 199.5)
+        assert!(((x10 + x90) / 2.0 - 200.0).abs() < 1.0, "density {density}: {x10} {x90}");
+        // rising all the way, black to white, with no steps back
+        assert!(row.windows(2).all(|w| u16::from(w[1]) + 1 >= u16::from(w[0])), "density {density}: {row:?}");
+        assert_eq!((row[0], row[99]), (0, 255), "density {density}");
+    }
 }
 
 #[test]
@@ -875,7 +961,7 @@ fn a_window_in_the_glass_shows_a_slanted_edge_without_steps() {
             surround: [0.0, 0.0, 0.0],
             grid: None,
             selection: None,
-            backdrop: Some(Backdrop { regions: &[], windows: &window, sigma: 24.0 }),
+            backdrop: Some(Backdrop { regions: &[], windows: &window, sigma: 24.0, window_sigma: 2.0 }),
             convert: None,
             lut: None,
             crisp_from: f32::INFINITY,
@@ -1023,7 +1109,7 @@ fn glass_cost() {
         each.sort_by(f64::total_cmp);
         (each[each.len() / 2], each[each.len() * 9 / 10])
     };
-    let glass = Some(Backdrop { regions: &regions, windows: &windows, sigma });
+    let glass = Some(Backdrop { regions: &regions, windows: &windows, sigma, window_sigma: 3.8 });
     for round in 0..3 {
         let (none, none_90) = frames(None);
         let (with, with_90) = frames(glass);

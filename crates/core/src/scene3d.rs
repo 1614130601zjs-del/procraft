@@ -3693,6 +3693,7 @@ impl State {
                 regions: &self.backdrops,
                 windows: &self.backdrop_windows,
                 sigma: crate::BACKDROP_SIGMA_PT * self.display_scale,
+                window_sigma: crate::WINDOW_SIGMA_PT * self.display_scale,
             };
             canvas.frost_over(gpu, target, format, size, s, backdrop, &mut |encoder, small, (w, h)| match studio {
                 Some(orbit) => view.render_studio(gpu, encoder, small, w, h, clear, orbit),

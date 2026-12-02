@@ -812,10 +812,11 @@ pub struct Backdrop<'a> {
     /// Rounded rectangles in target pixels: left, top, right, bottom, corner radius, and how much
     /// the region shows (0..1, as its panel fades).
     pub regions: &'a [[f32; 6]],
-    /// Regions likewise, drawn over those, where the glass is thin: what is behind only softens
-    /// (about a tenth of `sigma`).
+    /// Regions likewise, drawn over those, where the glass is thin: what is behind only softens,
+    /// blurred `window_sigma` target pixels.
     pub windows: &'a [[f32; 6]],
     pub sigma: f32,
+    pub window_sigma: f32,
 }
 
 /// Draws a scene for [`Canvas::frost_over`] into the view given (cleared first), at the size
@@ -838,6 +839,34 @@ struct BackdropGpu {
     binds: [wgpu::BindGroup; 3],
     made: Option<FrostMade>,
 }
+
+/// The windows' own scene (see [`Canvas::windows_ready`]): drawn just where they are, fine enough
+/// for their thin glass, and blurred; and what it was drawn for.
+struct WindowsGpu {
+    small: BackdropGpu,
+    made: Option<WindowsMade>,
+}
+
+/// What the windows' scene was drawn for: the glass's (see [`FrostMade`], its `k` and `sigma` the
+/// windows'), and the target pixel at its corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowsMade {
+    frost: FrostMade,
+    origin: [f32; 2],
+}
+
+/// Where [`Canvas::frost_ready`] left the glass: `k` times smaller than the target, and the
+/// windows' own scene where there is one (the target pixel at its corner, and how many times
+/// smaller it is).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GlassReady {
+    k: f32,
+    windows: Option<([f32; 2], f32)>,
+}
+
+/// The windows' scene is worked out over a texture up to this many texels bigger each way than
+/// needed, so a bar sliding in or out doesn't make a new one each frame.
+const WINDOWS_TEXTURE_STEP: u32 = 64;
 
 /// What the glass's blurred scene was drawn for: the canvas where the target had it, its look and
 /// the blur. While these stay and the composite hasn't changed near the glass, the scene is as it
@@ -911,23 +940,31 @@ fn reaches_glass(changed: IRect, to_screen: Affine, reach: f32, backdrop: Backdr
     })
 }
 
-/// The glass [`Canvas::frost_ready`] worked out, `k` times smaller than the target of `size`, drawn
-/// into `pass`: blurred into each region, and the small scene as it is into the windows.
+/// The glass [`Canvas::frost_ready`] worked out (`ready`) drawn into `pass` over a target of `size`:
+/// the panels' blurred scene into each region, and into the windows their own blurred scene (or,
+/// without one, the panels' small scene spread over a texel).
 #[allow(clippy::too_many_arguments)]
 fn draw_glass(
     pass: &mut wgpu::RenderPass<'_>,
     frost: &wgpu::RenderPipeline,
     small: &BackdropGpu,
+    windows: Option<&WindowsGpu>,
     uniform_bind: &wgpu::BindGroup,
     uniforms: &mut UniformData,
     backdrop: Backdrop<'_>,
     size: (u32, u32),
-    k: f32,
+    ready: GlassReady,
 ) {
     let (tw, th) = (size.0.max(1) as f32, size.1.max(1) as f32);
     pass.set_pipeline(frost);
-    for (bind, regions, window) in [(&small.binds[2], backdrop.regions, 0.0), (&small.binds[0], backdrop.windows, 1.0)]
-    {
+    // each: the scene, the regions, how many times smaller it is, whether it is spread over a
+    // texel, and the target pixel at its corner
+    let panels = (&small.binds[2], backdrop.regions, ready.k, 0.0, [0.0, 0.0]);
+    let windows = match (ready.windows, windows) {
+        (Some((origin, k)), Some(w)) => (&w.small.binds[2], backdrop.windows, k, 0.0, origin),
+        _ => (&small.binds[0], backdrop.windows, ready.k, 1.0, [0.0, 0.0]),
+    };
+    for (bind, regions, k, spread, origin) in [panels, windows] {
         pass.set_bind_group(0, bind, &[]);
         for &[x0, y0, x1, y1, corner, alpha] in regions {
             let usable = [x0, y0, x1, y1, corner, alpha].iter().all(|v| v.is_finite());
@@ -937,7 +974,7 @@ fn draw_glass(
             let offset = uniforms.push(&BackdropUniform {
                 v0: [x0, y0, x1, y1],
                 v1: [corner, tw, th, k],
-                v2: [alpha.min(1.0), window, 0.0, 0.0],
+                v2: [alpha.min(1.0), spread, origin[0], origin[1]],
             });
             pass.set_bind_group(1, uniform_bind, &[offset]);
             pass.draw(0..6, 0..1);
@@ -4236,6 +4273,8 @@ pub struct Canvas {
     /// it is worked out (see [`BACKDROP_TEXELS`]).
     backdrop: Option<BackdropGpu>,
     backdrop_texels: f32,
+    /// The thin glass's own scene, where windows are (see [`Canvas::windows_ready`]).
+    windows_glass: Option<WindowsGpu>,
     /// Where the composite changed since the glass's scene was drawn (canvas pixels), and how many
     /// times it has been drawn.
     frost_stale: IRect,
@@ -4673,6 +4712,7 @@ impl Canvas {
             next_plane: 0,
             backdrop: None,
             backdrop_texels: if gpu.is_weak() { BACKDROP_TEXELS_WEAK } else { BACKDROP_TEXELS },
+            windows_glass: None,
             frost_stale: IRect::from_size(width, height),
             frosts: 0,
             shapes,
@@ -13634,7 +13674,7 @@ impl Canvas {
         uniforms: &mut UniformData,
         target: &Target<'_>,
         predicted: std::ops::Range<u32>,
-        glass: Option<(Backdrop<'_>, f32)>,
+        glass: Option<(Backdrop<'_>, GlassReady)>,
     ) {
         let srgb = target.format.is_srgb();
         let Pipelines {
@@ -13967,10 +14007,11 @@ impl Canvas {
         }
 
         // the glass, over everything
-        if let (Some((backdrop, k)), Some(small), Some(frost)) =
+        if let (Some((backdrop, ready)), Some(small), Some(frost)) =
             (glass, self.backdrop.as_ref(), frost.get(&target.format))
         {
-            draw_glass(&mut pass, frost, small, &self.uniform_bind, uniforms, backdrop, target.size, k);
+            let windows = self.windows_glass.as_ref();
+            draw_glass(&mut pass, frost, small, windows, &self.uniform_bind, uniforms, backdrop, target.size, ready);
         }
     }
 
@@ -14058,17 +14099,29 @@ impl Canvas {
             look: None,
             traced: false,
         };
-        let k = self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, backdrop, Some(scene));
+        let ready = self.frost_ready(gpu, &mut encoder, &mut uniforms, &target, backdrop, Some(scene));
         if let (Some(small), Some(frost)) = (self.backdrop.as_ref(), self.screen.frost.get(&target.format)) {
             let mut pass = render_pass(&mut encoder, "frost", target.view, wgpu::LoadOp::Load);
-            draw_glass(&mut pass, frost, small, &self.uniform_bind, &mut uniforms, backdrop, target.size, k);
+            let windows = self.windows_glass.as_ref();
+            draw_glass(
+                &mut pass,
+                frost,
+                small,
+                windows,
+                &self.uniform_bind,
+                &mut uniforms,
+                backdrop,
+                target.size,
+                ready,
+            );
         }
         self.write_uniforms(gpu, &uniforms);
         gpu.queue.submit([encoder.finish()]);
     }
 
-    /// Frosted panels: the canvas and its surround (or what `other` draws) drawn again, small, and
-    /// blurred, for [`draw_glass`]. Returns how many times smaller it is.
+    /// The glass for [`draw_glass`]: the panels' scene (see [`Canvas::panels_ready`]), and with
+    /// the canvas under them, the windows' own (see [`Canvas::windows_ready`]; over what `other`
+    /// draws they show the panels' small scene).
     fn frost_ready(
         &mut self,
         gpu: &Gpu,
@@ -14077,7 +14130,24 @@ impl Canvas {
         target: &Target<'_>,
         backdrop: Backdrop<'_>,
         other: Option<SmallScene<'_>>,
-    ) -> f32 {
+    ) -> GlassReady {
+        let own = other.is_none();
+        let (k, redrawn) = self.panels_ready(gpu, encoder, uniforms, target, backdrop, other);
+        let windows = if own { self.windows_ready(gpu, encoder, uniforms, target, backdrop, redrawn) } else { None };
+        GlassReady { k, windows }
+    }
+
+    /// Frosted panels: the canvas and its surround (or what `other` draws) drawn again, small, and
+    /// blurred. Returns how many times smaller it is, and whether it was drawn again (not kept).
+    fn panels_ready(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        target: &Target<'_>,
+        backdrop: Backdrop<'_>,
+        other: Option<SmallScene<'_>>,
+    ) -> (f32, bool) {
         let device = &gpu.device;
         let k = (backdrop.sigma / self.backdrop_texels).floor().clamp(1.0, 16.0);
         let size = ((target.size.0 as f32 / k).ceil() as u32, (target.size.1 as f32 / k).ceil() as u32);
@@ -14104,13 +14174,13 @@ impl Canvas {
             && self.backdrop.as_ref().is_some_and(|b| b.made == Some(made))
             && !reaches_glass(near, target.to_screen, reach, backdrop);
         if kept {
-            return k;
+            return (k, false);
         }
-        let Some(small) = self.backdrop.as_mut() else { return k };
+        let Some(small) = self.backdrop.as_mut() else { return (k, false) };
         small.made = other.is_none().then_some(made);
         self.frost_stale = IRect::EMPTY;
         self.frosts += 1;
-        let Some(small) = self.backdrop.as_ref() else { return k };
+        let Some(small) = self.backdrop.as_ref() else { return (k, true) };
         let srgb = target.format.is_srgb();
         let Pipelines { display_module, display_pipeline_layout, display_lut_layout, backdrop_module, .. } =
             &*self.pipelines;
@@ -14215,7 +14285,116 @@ impl Canvas {
             pass.set_bind_group(1, &self.uniform_bind, &[offset]);
             pass.draw(0..3, 0..1);
         }
-        k
+        (k, true)
+    }
+
+    /// The windows' thin glass: the canvas and its surround drawn again over just where the
+    /// windows that show are (and as far round as their blur reaches), at as many texels to their
+    /// blur as the panels' (see [`BACKDROP_TEXELS`]), and blurred `backdrop.window_sigma`. Kept
+    /// while the panels' scene is (`panels_redrawn` false: nothing near the glass changed) and the
+    /// windows lie where they did. Returns the target pixel at its corner and how many times
+    /// smaller it is; none without windows that show (or a pipeline to draw them with yet).
+    fn windows_ready(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        target: &Target<'_>,
+        backdrop: Backdrop<'_>,
+        panels_redrawn: bool,
+    ) -> Option<([f32; 2], f32)> {
+        let sigma_w = backdrop.window_sigma;
+        if !(sigma_w.is_finite() && sigma_w > 0.0) {
+            return None;
+        }
+        let k = (sigma_w / self.backdrop_texels).floor().clamp(1.0, 16.0);
+        let sigma = sigma_w / k;
+        let radius = (sigma * 3.0).ceil().min(64.0);
+        let reach = (radius + 2.0) * k;
+        // the box round the windows that show, as far as their blur reaches, within the target
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &[a, b, c, d, corner, alpha] in backdrop.windows {
+            if [a, b, c, d, corner, alpha].iter().all(|v| v.is_finite()) && c > a && d > b && alpha > 0.0 {
+                (x0, y0, x1, y1) = (x0.min(a), y0.min(b), x1.max(c), y1.max(d));
+            }
+        }
+        let (x0, y0) = ((x0 - reach).floor().max(0.0), (y0 - reach).floor().max(0.0));
+        let (x1, y1) = ((x1 + reach).ceil().min(target.size.0 as f32), (y1 + reach).ceil().min(target.size.1 as f32));
+        if !(x1 > x0 && y1 > y0) {
+            return None;
+        }
+        let step = |n: f32| ((n / k).ceil() as u32).max(1).div_ceil(WINDOWS_TEXTURE_STEP) * WINDOWS_TEXTURE_STEP;
+        let size = (step(x1 - x0), step(y1 - y0));
+        let origin = [x0, y0];
+        let made = WindowsMade {
+            frost: FrostMade {
+                to_screen: target.to_screen,
+                k,
+                sigma,
+                surround: target.surround,
+                convert: target.convert,
+                lut: target.lut.map(|l| l.id),
+                look: target.look,
+            },
+            origin,
+        };
+        if self.windows_glass.as_ref().is_none_or(|w| w.small.size != size || w.small.format != target.format) {
+            let small = BackdropGpu::new(gpu, &self.pipelines.sampled_layout, &self.sampler, size, target.format);
+            self.windows_glass = Some(WindowsGpu { small, made: None });
+        }
+        if !panels_redrawn && self.windows_glass.as_ref().is_some_and(|w| w.made == Some(made)) {
+            return Some((origin, k));
+        }
+        let (Some(display), Some(blur)) =
+            (self.screen.display.get(&target.format), self.screen.blur.get(&target.format))
+        else {
+            return None;
+        };
+        let w = self.windows_glass.as_mut()?;
+        // the scene where the windows are, drawn small as the panels' is
+        let srgb = target.format.is_srgb();
+        let (tw, th) = (size.0 as f32, size.1 as f32);
+        let to_clip = Affine { a: 2.0 / tw, b: 0.0, c: 0.0, d: -2.0 / th, e: -1.0, f: 1.0 };
+        let unit_to_canvas = Affine { a: self.width as f32, b: 0.0, c: 0.0, d: self.height as f32, e: 0.0, f: 0.0 };
+        let there = Affine { a: 1.0 / k, b: 0.0, c: 0.0, d: 1.0 / k, e: -x0 / k, f: -y0 / k };
+        let m = unit_to_canvas.then(target.to_screen).then(there).then(to_clip);
+        let offset = uniforms.push(
+            &DisplayUniform::new(
+                [m.a, m.b, m.c, m.d],
+                [m.e, m.f, if srgb { 1.0 } else { 0.0 }, 0.0],
+                target.convert,
+                target.lut.is_some(),
+            )
+            .looking(target.look)
+            .smoothed(&m, (tw, th)),
+        );
+        let surround = target.surround.map(|c| if srgb { srgb_to_linear(c) } else { c });
+        let clear =
+            wgpu::Color { r: f64::from(surround[0]), g: f64::from(surround[1]), b: f64::from(surround[2]), a: 1.0 };
+        {
+            let mut pass = render_pass(encoder, "windows scene", &w.small.views[0], wgpu::LoadOp::Clear(clear));
+            pass.set_pipeline(display);
+            let shown = self.trace.as_ref().filter(|_| target.traced);
+            pass.set_bind_group(0, shown.map_or(&self.display_bind, |t| &t.display_bind), &[]);
+            pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+            pass.set_bind_group(2, target.lut.map_or(&self.identity_lut, |l| &l.bind), &[]);
+            pass.draw(0..6, 0..1);
+        }
+        // blurred across, then down
+        for (from, to, step) in [
+            (&w.small.binds[0], &w.small.views[1], [1.0 / tw, 0.0]),
+            (&w.small.binds[1], &w.small.views[2], [0.0, 1.0 / th]),
+        ] {
+            let offset =
+                uniforms.push(&BackdropUniform { v0: [step[0], step[1], sigma, radius], v1: [0.0; 4], v2: [0.0; 4] });
+            let mut pass = render_pass(encoder, "windows blur", to, wgpu::LoadOp::Clear(clear));
+            pass.set_pipeline(blur);
+            pass.set_bind_group(0, from, &[]);
+            pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+            pass.draw(0..3, 0..1);
+        }
+        w.made = Some(made);
+        Some((origin, k))
     }
 
     /// A layer scaled to fit `max_side` pixels (premultiplied). Runs what is queued first, then
@@ -15187,6 +15366,7 @@ impl Canvas {
         all.extend(self.undo.iter().chain(&self.redo).flat_map(|s| s.pixels.iter().filter_map(Snapshot::texture)));
         all.extend(self.transforming.iter().chain(&self.transform_more).map(|t| &t.before));
         all.extend(self.backdrop.iter().flat_map(|b| b.views.iter().map(wgpu::TextureView::texture)));
+        all.extend(self.windows_glass.iter().flat_map(|w| w.small.views.iter().map(wgpu::TextureView::texture)));
         let mut out: Vec<wgpu::Texture> = Vec::with_capacity(all.len());
         for t in all {
             if !out.contains(t) {
