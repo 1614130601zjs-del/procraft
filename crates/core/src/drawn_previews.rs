@@ -7,12 +7,57 @@
 //! They are kept on disk too, in the brushes' folder (see [`ON_DISK`]), so that the library opened
 //! after a restart draws none it drew before: drawing them all took most of a minute.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use procraft_engine::brush::Brush;
+use procraft_engine::zip::ZipReader;
+
+#[cfg(stock_quick_looks)]
+const STOCK_PNGS: &[u8] = include_bytes!("../../../assets/brushes/quick-look.zip");
+#[cfg(not(stock_quick_looks))]
+const STOCK_PNGS: &[u8] = &[];
+
+static STOCK: LazyLock<Option<ZipReader<'static>>> = LazyLock::new(|| {
+    let archive = ZipReader::new(STOCK_PNGS)?;
+    (archive.read("preview-key")?.as_slice() == DRAWN_BY.as_bytes()).then_some(archive)
+});
+
+static STOCK_POSITIONS: LazyLock<HashMap<u64, (usize, usize)>> = LazyLock::new(|| {
+    let shipped = crate::stock_library::shipped();
+    crate::brush_library::LibrarySet::shipped(&shipped)
+        .iter()
+        .enumerate()
+        .flat_map(|(set, entry)| {
+            entry.brushes.iter().enumerate().map(move |(index, brush)| (look_key(brush), (set, index)))
+        })
+        .collect()
+});
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static USE_BUNDLED_PREVIEWS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn stock_archive() -> Option<&'static ZipReader<'static>> {
+    #[cfg(test)]
+    if !USE_BUNDLED_PREVIEWS.get() {
+        return None;
+    }
+    STOCK.as_ref()
+}
+
+pub(crate) fn stock_png(look: u64) -> Option<Vec<u8>> {
+    let archive = stock_archive()?;
+    let (set, index) = STOCK_POSITIONS.get(&look)?;
+    archive.read(&format!("{set}/{index}/QuickLook/Thumbnail.png"))
+}
+
+pub(crate) fn has_stock_png(look: u64) -> bool {
+    stock_archive().is_some() && STOCK_POSITIONS.contains_key(&look)
+}
 
 /// How many bytes of kept strokes are held at most (each a PNG of the sample stroke's canvas,
 /// some tens of KB; the library as it ships takes about 44 MB, the rest of it kept on disk): past

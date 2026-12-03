@@ -158,15 +158,19 @@ mod tests {
             for b in std::iter::once(brush).chain(brush.secondary.as_deref()) {
                 assert!(b.thumbnail.is_none() && b.author.is_none() && b.engine.is_none(), "{}", b.name);
                 assert_eq!(b.stock, Default::default(), "{}", b.name);
-                assert!(b.grain_file.is_none() && b.shape_file.is_none(), "{}", b.name);
+                assert!(b.shape_file.is_none(), "{}", b.name);
+                if let Some(file) = &b.grain_file {
+                    let source = b.grain.source.as_ref().unwrap();
+                    assert_eq!(crate::stock_images::width_of(source), Some(file.width), "{}", b.name);
+                    assert!(file.full.is_none(), "{}", b.name);
+                }
             }
         }
     }
 
     /// The stock brushes (and seconds) kept with the blank grain, or with none at all, draw with the
     /// blank grain, white all over, as a brush file with either is read; those whose grain was an
-    /// unknown one stood in as none when they were written draw with none, and the rest with a
-    /// grain of their own.
+    /// unknown one stood in as none when written use its recreated image if one ships now.
     #[test]
     fn stock_brushes_on_the_blank_grain_or_none_draw_with_a_white_one() {
         use procraft_engine::brush::Brush;
@@ -194,7 +198,8 @@ mod tests {
                         blank += 1;
                     }
                     Some(g) if g.pick == Pick::Ours(None) => {
-                        assert!(b.grain.image.is_none() && b.grain.source.is_none(), "{}", b.name);
+                        assert!(b.grain.image.is_none(), "{}", b.name);
+                        assert_eq!(b.grain.source, crate::stock_images::source(g.key, g.inverted), "{}", b.name);
                         none += 1;
                     }
                     Some(_) => {

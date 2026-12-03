@@ -15,6 +15,7 @@ use procraft_engine::textures::{self, TEXTURE_SIZE, grain, shape};
 use crate::brush_library::LibrarySet;
 pub use crate::plugin_brushes::BrushFileBytes;
 use crate::stand_ins::{blank_grain, drawn_grain, drawn_shape};
+use crate::stock_images;
 use crate::{CanvasSession, MobileError};
 
 /// The set brushes from single brush files go into.
@@ -2477,8 +2478,17 @@ pub(crate) fn shape_for(t: &Texture) -> (Option<u32>, Option<Source>, Option<f32
                 (Some(shape::GRAINY_DISC), None, None)
             }
         },
-        Texture::Stock { name, inverted } => drawn_shape(&shape_stand_in(name, *inverted)),
-        Texture::Drawn(s) => drawn_shape(s),
+        Texture::Stock { name, inverted } => stock_shape_for(&shape_stand_in(name, *inverted)),
+        Texture::Drawn(s) => stock_shape_for(s),
+    }
+}
+
+fn stock_shape_for(s: &StandIn) -> (Option<u32>, Option<Source>, Option<f32>) {
+    if let Some(source) = stock_images::source(s.key, s.inverted) {
+        let hardness = if let Pick::Round(h) = s.pick { Some(h) } else { None };
+        (None, Some(source), hardness)
+    } else {
+        drawn_shape(s)
     }
 }
 
@@ -2697,8 +2707,25 @@ pub(crate) fn grain_for(t: &Texture, preview: Option<&[u8]>) -> (Option<u32>, Op
                 blank_grain(*inverted)
             }
         },
-        Texture::Stock { name, inverted } => drawn_grain(&grain_stand_in(name, *inverted, preview)),
-        Texture::Drawn(s) => drawn_grain(s),
+        Texture::Stock { name, inverted } => {
+            let s = grain_stand_in(name, *inverted, preview);
+            let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            if !name.to_ascii_lowercase().contains("blank")
+                && let Some(source) = stock_images::source(s.key, s.inverted)
+            {
+                return (None, Some(source));
+            }
+            drawn_grain(&s)
+        }
+        Texture::Drawn(s) => {
+            if s.pick != Pick::Blank
+                && let Some(source) = stock_images::source(s.key, s.inverted)
+            {
+                (None, Some(source))
+            } else {
+                drawn_grain(s)
+            }
+        }
     }
 }
 
@@ -2723,6 +2750,9 @@ pub(crate) fn grain_stand_in(name: &str, inverted: bool, preview: Option<&[u8]>)
 /// to a stock image it names, or none (the amount all over) for one it can't show or names in
 /// words we don't know.
 pub(crate) fn material_for(t: &Texture) -> (Option<u32>, Option<Source>) {
+    if let Some(source) = stock_images::material(t) {
+        return (None, Some(source));
+    }
     match t {
         Texture::None => (None, None),
         Texture::Image { bytes, inverted } => (None, gray_texture(bytes, *inverted)),
@@ -2816,7 +2846,11 @@ fn gray_texture(bytes: &[u8], inverted: bool) -> Option<Source> {
 /// What the image of a brush file's grain gives it beyond `source`: its width, and the image at up
 /// to [`FULL_GRAIN_MOST`] a side if it has more than `source` holds.
 fn grain_file_for(t: &Texture, source: Option<&Source>) -> Option<GrainFile> {
-    let (Texture::Image { bytes, inverted }, Some(source)) = (t, source) else { return None };
+    let source = source?;
+    if let Some(width) = stock_images::width_of(source) {
+        return Some(GrainFile { source: source.id, width, full: None });
+    }
+    let Texture::Image { bytes, inverted } = t else { return None };
     let (w, h, channels, buf) = decode_picture(bytes)?;
     Some(GrainFile { source: source.id, width: w as u32, full: full_image((w, h, channels), &buf, *inverted) })
 }
@@ -2985,13 +3019,13 @@ mod tests {
         // light refracted through water (the stock Water brush's grain, and the water brushes
         // people make from it): our caustics, a web of bright lines on the dark. Its name said
         // nothing we knew, so it stood in as the dark speckle a faint preview takes
-        let stock = |name: &str| Texture::Stock { name: name.into(), inverted: false };
-        let (image, source) = grain_for(&stock("Brush-Artery-Refract.png"), None);
+        let stand_in = |name| drawn_grain(&grain_stand_in(name, false, None));
+        let (image, source) = stand_in("Brush-Artery-Refract.png");
         assert_eq!(image, Some(grain::CAUSTICS));
         assert!(source.is_some());
         assert_eq!(named_grain("pool-caustics.png"), Some(grain::CAUSTICS));
         // the sea's ripples running across (the stock Oceans brush's): our wood's rings, not a speckle
-        assert_eq!(grain_for(&stock("Brush-Artery-Ocean.jpg"), None).0, Some(grain::WOOD));
+        assert_eq!(stand_in("Brush-Artery-Ocean.jpg").0, Some(grain::WOOD));
         assert_eq!(named_grain("ripples.png"), Some(grain::WOOD));
         // its foam is no ripple: it goes by its preview as before
         assert_ne!(named_grain("ocean-foam.jpg"), Some(grain::WOOD));
@@ -3012,14 +3046,14 @@ mod tests {
     #[test]
     fn an_oil_painted_canvas_stands_in_as_its_own_noise_not_a_weave() {
         // painted over, its weave doesn't show: its own octaves of noise, measured, not our canvas
-        let stock = |name: &str| Texture::Stock { name: name.into(), inverted: false };
-        let (image, source) = grain_for(&stock("Oil-Canvas.jpg"), None);
+        let stand_in = |name| drawn_grain(&grain_stand_in(name, false, None));
+        let (image, source) = stand_in("Oil-Canvas.jpg");
         assert_eq!(image, Some(grain::WASH));
         assert!(textures::stock_grain_octaves("Oil-Canvas.jpg").is_some() && source.is_some());
         // one whose weave shows keeps it
-        assert_eq!(grain_for(&stock("Raw-Canvas.jpg"), None).0, Some(grain::ROUGH_CANVAS));
+        assert_eq!(stand_in("Raw-Canvas.jpg").0, Some(grain::ROUGH_CANVAS));
         // a daisy's long narrow petals, not our rounder flower's
-        assert_eq!(shape_for(&stock("Brush-Artery-Flower.jpg")).0, Some(shape::DAISY));
+        assert_eq!(drawn_shape(&shape_stand_in("Brush-Artery-Flower.jpg", false)).0, Some(shape::DAISY));
     }
 
     #[test]
@@ -3041,13 +3075,12 @@ mod tests {
     fn stock_flicks_a_spike_and_stubble_stand_in_as_drawn_to_them() {
         // splashes, one fine line, short hairs: our drawings of them, taking the pictures' tones
         // but not the marks put on a shape of ours standing in for one we know less of
-        let stock = |name: &str| Texture::Stock { name: name.into(), inverted: false };
         for (name, want) in [
             ("Brush-Artery-Water-Flicks.jpg", shape::FLICKS),
             ("Brush-Preset-Spike.png", shape::SPINDLE),
             ("Brush-Artery-Stubble.jpg", shape::STUBBLE),
         ] {
-            let (image, source, _) = shape_for(&stock(name));
+            let (image, source, _) = drawn_shape(&shape_stand_in(name, false));
             assert_eq!(image, Some(want), "{name}");
             assert!(textures::drawn_to_stock(want) && source.is_some(), "{name}");
         }
@@ -3639,8 +3672,7 @@ mod tests {
             (None, None, Some(0.5))
         );
         // the small point: our soft dot, not a square of grain
-        let (image, source, hardness) =
-            shape_for(&Texture::Stock { name: "Brush-Small-Point.png".into(), inverted: false });
+        let (image, source, hardness) = drawn_shape(&shape_stand_in("Brush-Small-Point.png", false));
         assert_eq!((image, hardness), (None, None));
         assert!(*source.unwrap().pixels == textures::point_at(TEXTURE_SIZE));
         assert_eq!(shape_for(&Texture::Stock { name: "Soft.png".into(), inverted: false }).0, Some(shape::SOFT_ROUND));
@@ -4688,8 +4720,11 @@ mod tests {
         assert!((curves.through(PressureCurve::Flow, 0.0) - 0.2).abs() < 0.01);
         assert!((curves.at(PressureCurve::OpacityJitter, 0.0) - 1.0).abs() < 0.01);
         assert!(curves.at(PressureCurve::OpacityJitter, 1.0) < 0.01);
-        // the soft tip: our soft round, not a hard one
-        assert_eq!(b.shape.image, Some(shape::SOFT_ROUND));
+        assert_eq!(b.shape.image, None);
+        let source = b.shape.source.unwrap();
+        assert_eq!(source.stand_in_for, Some(textures::stock_key("Brush-Preset-Soft.png")));
+        let n = TEXTURE_SIZE;
+        assert!(source.pixels[n / 2 * n + n / 2] > source.pixels[0]);
     }
 
     /// A stamp's opacity under a pen pressing `p` (upright, slow, nothing fallen off) as the

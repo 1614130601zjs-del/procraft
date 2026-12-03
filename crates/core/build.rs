@@ -20,6 +20,8 @@ const DRAWING: [&str; 3] = ["../engine/src/textures.rs", "../engine/src/stock_to
 /// with.
 const PREVIEW_FOLDERS: [&str; 3] = ["../engine/src", "../gpu/src", "src"];
 const LOCK: &str = "../../Cargo.lock";
+const QUICK_LOOKS: &str = "../../assets/brushes/quick-look.zip";
+const STOCK_ART: [&str; 2] = ["../../assets/stock", "../../assets/stock-sources"];
 
 fn main() {
     let drawing: Vec<PathBuf> = DRAWING.iter().map(PathBuf::from).collect();
@@ -28,6 +30,22 @@ fn main() {
     for folder in PREVIEW_FOLDERS {
         println!("cargo:rerun-if-changed={folder}");
         code_in(Path::new(folder), &mut previews);
+    }
+    for folder in STOCK_ART {
+        println!("cargo:rerun-if-changed={folder}");
+        previews.extend(
+            std::fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|f| f.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "png" || ext == "jpg")),
+        );
+    }
+    println!("cargo:rerun-if-changed={QUICK_LOOKS}");
+    println!("cargo:rustc-check-cfg=cfg(stock_quick_looks)");
+    if Path::new(QUICK_LOOKS).is_file() {
+        println!("cargo:rustc-cfg=stock_quick_looks");
     }
     println!("cargo:rerun-if-changed={LOCK}");
     previews.sort();
@@ -72,7 +90,8 @@ fn key_of(paths: &[PathBuf]) -> u64 {
         println!("cargo:rerun-if-changed={}", path.display());
         let text = std::fs::read(path).unwrap_or_default();
         let name = path.to_string_lossy().replace('\\', "/");
-        for byte in name.bytes().chain(text.into_iter().filter(|&b| b != b'\r')) {
+        let artwork = path.extension().is_some_and(|ext| ext == "png" || ext == "jpg");
+        for byte in name.bytes().chain(text.into_iter().filter(|&b| artwork || b != b'\r')) {
             key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
         }
     }

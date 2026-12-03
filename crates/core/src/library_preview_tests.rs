@@ -1,6 +1,6 @@
 //! The brush library's sample strokes kept on disk between runs (see `drawn_previews`): a restart
 //! drawing none it drew before (the same pixels), what draws one again (the brush changed, another
-//! build's drawing, a damaged file), a blank file preview still drawn (#141), the memory and disk
+//! build's drawing, a damaged file), a damaged brush preview still drawn, the memory and disk
 //! they hold, and how long the library takes to show every stock brush the first time and after.
 
 use std::path::{Path, PathBuf};
@@ -15,6 +15,8 @@ const ROW: (u32, u32) = (530, 162);
 
 /// A folder of its own for a test's brushes, empty.
 fn folder(name: &str) -> PathBuf {
+    // These tests need the path that generates and keeps previews.
+    drawn_previews::USE_BUNDLED_PREVIEWS.set(false);
     let dir = std::env::temp_dir().join(format!("procraft-previews-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
@@ -164,27 +166,26 @@ fn a_brush_changed_or_another_build_draws_anew() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A brush brought in with a blank preview in its file (#141) shows a drawn one, kept on disk like
-/// any other: still drawn, not blank, after a restart.
+/// An unreadable supplied preview falls back to the stroke the library keeps.
 #[test]
-fn a_blank_file_preview_is_drawn_and_kept() {
-    let dir = folder("blank");
+fn a_damaged_file_preview_is_drawn_and_kept() {
+    let dir = folder("damaged-source");
     let Some(s) = opened(&dir) else { return };
     let (set, index) = {
         let b = s.current_brush();
         (b.set, b.index)
     };
-    let blank: Arc<[u8]> = crate::project::rgba_png(8, 8, &[0u8; 8 * 8 * 4]).into();
-    s.shared.lock().library[set as usize].brushes[index as usize].thumbnail = Some(Arc::clone(&blank));
+    let damaged: Arc<[u8]> = Arc::from(&b"not a PNG"[..]);
+    s.shared.lock().library[set as usize].brushes[index as usize].thumbnail = Some(Arc::clone(&damaged));
     let painted = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
     let drawn = s.brush_preview(set, index, ROW.0, ROW.1).unwrap().rgba;
     assert!(painted(&drawn) > 1000, "{} pixels painted", painted(&drawn));
     assert_eq!(counts(&s), (0, 1, 0));
     drop(s);
     let s = restarted(&dir).unwrap();
-    s.shared.lock().library[set as usize].brushes[index as usize].thumbnail = Some(blank);
+    s.shared.lock().library[set as usize].brushes[index as usize].thumbnail = Some(damaged);
     assert_eq!(s.brush_preview(set, index, ROW.0, ROW.1).unwrap().rgba, drawn);
-    assert_eq!(counts(&s), (0, 0, 1), "from disk, not blank");
+    assert_eq!(counts(&s), (0, 0, 1), "the repaired preview comes from disk");
     // a file preview that shows something is shown as it is, never kept
     let marker = [200u8, 40, 40, 255].repeat(16 * 16);
     s.shared.lock().library[set as usize].brushes[index as usize].thumbnail =

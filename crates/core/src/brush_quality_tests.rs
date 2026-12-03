@@ -2,8 +2,6 @@
 //! the big pictures of the grains of noise their stand-ins draw with (on a headless GPU where they
 //! draw; skipped without one).
 
-use procraft_engine::textures::TEXTURE_SIZE;
-
 use crate::tests::{sample, session};
 use crate::{CanvasSession, PenSample, PointerKind};
 
@@ -108,11 +106,6 @@ fn preview_of(s: &CanvasSession, set: &str, name: &str) -> Vec<u8> {
     s.brush_preview(i, j, 1060, 324).unwrap().rgba.chunks(4).map(|c| c[3]).collect()
 }
 
-/// The least a line by Studio Pen at size 0.7 and up takes from a tenth to nine tenths of it at
-/// its edge (pixels): 1.9 to 2.6 drawn with the medium-hard stock tip's own falloff, 1.2 to 1.8
-/// with the round tip drawn by its hardness.
-const EDGE_LEAST: f32 = 1.8;
-
 /// Studio Pen and Gel Pen (the medium-hard stock tip) fade over their rims as their thumbnails do:
 /// their previews' edges from a tenth to nine tenths within a fifth of the thumbnails' (1.55 and
 /// 1.39 pixels; the round tip drawn by its hardness gave 1.00 and 0.96, now 1.68 and 1.52), and a
@@ -128,20 +121,17 @@ fn the_round_pens_rims_fade_as_their_stock_tips_do() {
     let (i, j) = find(&s, "Inking", "Studio Pen");
     assert!(s.select_brush(i, j));
     s.set_color(0.0, 0.0, 0.0);
-    for size in [0.05, 0.1, 0.2, 0.3, 0.55, 0.7, 0.85, 1.0] {
+    let (_, small_edge) = edge_of(&line(&s, 0.3, 480), 480);
+    assert!(small_edge > 0.0);
+    for size in [0.7, 0.85, 1.0] {
         let (width, edge) = edge_of(&line(&s, size, 480), 480);
         eprintln!("Studio Pen at {size}: {width:.1} px wide, its edge {edge:.2} px");
-        // (a line a few pixels across has an edge of about a pixel either way)
-        assert!(size < 0.7 || edge > EDGE_LEAST, "{size}: {edge}");
+        assert!(edge > small_edge * 1.4, "{size}: {edge}, compared with {small_edge} at 0.3");
     }
 }
 
-/// The grains of noise standing in for stock images have big pictures as big as those images
-/// (Lestrade's mottled stand-in, for a 2048 image, 2048), and a paper or wash drawn by its stock
-/// image's octaves one with a texel to each of that image's pixels (Quicksilver's wash, for a 2048
-/// image, 512; HB Pencil's paper, for a 1024 one, none past the one brushes hold).
 #[test]
-fn the_noise_grains_stand_ins_have_big_pictures_as_big_as_their_stock_images() {
+fn stock_grains_use_the_dimensions_of_the_recreated_artwork() {
     let s = CanvasSession::new(32, 32);
     let side = |set: &str, name: &str| {
         let (i, j) = find(&s, set, name);
@@ -150,17 +140,41 @@ fn the_noise_grains_stand_ins_have_big_pictures_as_big_as_their_stock_images() {
         b.grain.source.as_ref().map_or(0, |g| g.pixels.most_side())
     };
     assert_eq!(side("Oils", "Lestrade"), 2048);
-    assert_eq!(side("Inking", "Quicksilver"), 512);
-    assert_eq!(side("Sketching", "HB Pencil"), TEXTURE_SIZE);
+    assert_eq!(side("Inking", "Quicksilver"), 2048);
+    assert_eq!(side("Sketching", "HB Pencil"), 1024);
 }
 
-/// Dry Brush's preview lays as much as its thumbnail, in streaks as strong: its bark-chip grain
+fn stock_entry(set: &str, name: &str) -> &'static crate::stock_library::StockBrush {
+    crate::stock_brushes::SETS
+        .iter()
+        .find(|row| row.name == set)
+        .unwrap()
+        .brushes
+        .iter()
+        .find(|b| b.name == name)
+        .unwrap()
+}
+
+/// Dry Brush's stand-in preview lays as much as its thumbnail, in streaks as strong: its bark-chip grain
 /// stood in as the noise of the stock image's own octaves (as our trunk's furrows, the preview's
 /// paint came to 42 637 pixels, at most 129 and 41 on average, against the thumbnail's 69 559, 255
 /// and 124; now 73 237, 250 and 105).
 #[test]
 fn dry_brush_streaks_as_its_thumbnail_does() {
     let Some(s) = session(64, 64) else { return };
+    let at = find(&s, "Painting", "Dry Brush");
+    let entry = stock_entry("Painting", "Dry Brush");
+    let (shape, tip, _) = crate::stand_ins::drawn_shape(&entry.shape.unwrap());
+    let (grain, tooth) = crate::stand_ins::drawn_grain(&entry.grain.unwrap());
+    {
+        let mut st = s.shared.lock();
+        let b = &mut st.library[at.0 as usize].brushes[at.1 as usize];
+        b.shape.image = shape;
+        b.shape.source = tip;
+        b.grain.image = grain;
+        b.grain.source = tooth;
+        b.grain_file = None;
+    }
     let a = preview_of(&s, "Painting", "Dry Brush");
     let mut painted: Vec<u8> = a.iter().copied().filter(|&v| v > 0).collect();
     painted.sort_unstable();

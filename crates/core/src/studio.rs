@@ -817,11 +817,28 @@ impl CanvasSession {
         let st = &mut *guard;
         st.studio_second = false;
         let Some(((set, index), before)) = st.studio.take() else { return };
-        if !keep && let Some(brush) = st.library.get_mut(set).and_then(|s| s.brushes.get_mut(index)) {
+        let Some(brush) = st.library.get_mut(set).and_then(|s| s.brushes.get_mut(index)) else { return };
+        if keep {
+            keep_studio_thumbnail(brush, before);
+        } else {
             // a reset point made meanwhile stays
             let reset = brush.reset_point.take();
             *brush = Brush { reset_point: reset, ..before };
         }
+    }
+}
+
+fn keep_studio_thumbnail(brush: &mut Brush, before: Brush) {
+    if before.thumbnail.is_some() {
+        let same = crate::drawn_previews::look_key(brush) == crate::drawn_previews::look_key(&before);
+        if same {
+            brush.thumbnail = before.thumbnail;
+        } else if brush.thumbnail == before.thumbnail {
+            brush.thumbnail = None;
+        }
+    }
+    if let (Some(second), Some(was)) = (brush.secondary.as_deref_mut(), before.secondary) {
+        keep_studio_thumbnail(second, *was);
     }
 }
 

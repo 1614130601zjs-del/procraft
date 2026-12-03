@@ -823,10 +823,30 @@ impl CanvasSession {
 impl CanvasSession {
     /// Brush `index` of `set`, to draw its sample stroke with (see [`preview_twins`]).
     fn library_brush_to_preview(&self, set: u32, index: u32) -> Option<procraft_engine::brush::Brush> {
-        let mut st = self.shared.lock();
-        let mut brush = st.library.get(set as usize)?.brushes.get(index as usize)?.clone();
-        preview_twins(&mut st, &mut brush);
+        let at = (set as usize, index as usize);
+        let mut brush = {
+            let mut st = self.shared.lock();
+            let saved = st.studio.as_ref().filter(|(editing, _)| *editing == at).map(|(_, before)| before);
+            let mut brush = saved.unwrap_or(st.library.get(at.0)?.brushes.get(at.1)?).clone();
+            preview_twins(&mut st, &mut brush);
+            brush
+        };
+        if brush.thumbnail.is_none() && brush.engine.is_none() {
+            brush.thumbnail = crate::drawn_previews::stock_png(crate::drawn_previews::look_key(&brush)).map(Into::into);
+        }
         Some(brush)
+    }
+
+    /// The stock brush's Quick Look PNG for the release archive.
+    #[doc(hidden)]
+    pub fn stock_quick_look_png(&self, set: u32, index: u32) -> Option<Vec<u8>> {
+        let brush = self.library_brush_to_preview(set, index)?;
+        if let Some(png) = brush.thumbnail.as_deref().filter(|png| png.starts_with(b"\x89PNG")) {
+            return Some(png.to_vec());
+        }
+        let (w, h) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
+        let shown = self.sample_stroke(brush, w, h, false, None)?;
+        Some(crate::project::rgba_png(w, h, &shown.rgba))
     }
 
     /// What the canvas the sample strokes are drawn on holds, while it is kept: its textures, the
@@ -969,6 +989,10 @@ impl CanvasSession {
 
         let (w, h) = (width.clamp(16, 2048), height.clamp(16, 1024));
         let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
+        if let Some((tw, th, rgba)) = brush.thumbnail.as_deref().and_then(crate::brush_files::thumbnail_pixels) {
+            let rgba = if (tw, th) == (w, h) { rgba } else { preview::fit_image(&rgba, (tw, th), w, h) };
+            return Some(ThumbnailImage { width: w, height: h, rgba });
+        }
         // a brush a plugin's brush engine draws, while that is on, is drawn by it; the brushes'
         // folder keeps the strokes drawn between runs, and the GPU draws them
         let (hooks, brushes, gpu) = {
@@ -977,31 +1001,26 @@ impl CanvasSession {
                 st.hooks.clone().filter(|h| brush.engine.as_ref().is_some_and(|e| h.engine(&e.engine).is_some()));
             (hooks, st.brushes_dir.clone(), st.gpu.clone())
         };
-        // the preview it came with, while it is as it came: a blank file preview (some imported
-        // brushes ship one) is no preview, so the brush draws its own
-        if let Some((tw, th, rgba)) =
-            brush.thumbnail.as_deref().filter(|_| hooks.is_none()).and_then(crate::brush_files::thumbnail_pixels)
-        {
-            let (pixels, _) = rgba.as_chunks::<4>();
-            if pixels.iter().any(|p| p[3] > 0) {
-                return Some(ThumbnailImage { width: w, height: h, rgba: preview::fit_image(&rgba, (tw, th), w, h) });
-            }
-        }
-        // drawn already from a brush looking as this one does: that stroke (one a plugin's brush
-        // engine draws is drawn again, as the plugin may have changed)
-        let key = hooks.is_none().then(|| look_key(&brush));
-        let kept_stroke = |key: Option<u64>| {
-            let png = self.shared.lock().drawn_previews.find(key?)?;
+        let look = look_key(&brush);
+        // Keep plugin previews for the current plugin state. That state only identifies this run.
+        let key = hooks.as_ref().map_or(look, |hooks| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hash = DefaultHasher::new();
+            (look, Arc::as_ptr(hooks), hooks.generation()).hash(&mut hash);
+            hash.finish()
+        });
+        let kept_stroke = || {
+            let png = self.shared.lock().drawn_previews.find(key)?;
             let rgba = unpacked(cw, ch, &png)?;
             Some(ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) })
         };
-        if let Some(kept) = kept_stroke(key) {
+        if let Some(kept) = kept_stroke() {
             return Some(kept);
         }
         // drawn in an earlier run (or by another session) on this GPU: kept on disk, and from now
         // on in memory too (one that can't be unpacked is drawn again)
-        let on_disk = key.zip(brushes).zip(gpu.as_ref()).map(|((look, dir), gpu)| (dir, disk_key(look, gpu)));
-        if let (Some(look), Some((dir, disk))) = (key, &on_disk)
+        let on_disk = brushes.filter(|_| hooks.is_none()).zip(gpu.as_ref()).map(|(dir, gpu)| (dir, disk_key(key, gpu)));
+        if let Some((dir, disk)) = &on_disk
             && let Some(png) = kept_on_disk(dir, *disk)
         {
             match unpacked(cw, ch, &png) {
@@ -1009,7 +1028,7 @@ impl CanvasSession {
                     let mut st = self.shared.lock();
                     st.drawn_previews.from_disk += 1;
                     if keep {
-                        st.drawn_previews.keep(look, png);
+                        st.drawn_previews.keep(key, png);
                     }
                     drop(st);
                     return Some(ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) });
@@ -1023,12 +1042,10 @@ impl CanvasSession {
         let _pending = PreviewPending::new(&self.shared);
         let _drawing = PREVIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // (drawn meanwhile, by an ask for it made before this one)
-        if let Some(kept) = kept_stroke(key) {
+        if let Some(kept) = kept_stroke() {
             return Some(kept);
         }
-        if key.is_some() {
-            self.shared.lock().drawn_previews.missed += 1;
-        }
+        self.shared.lock().drawn_previews.missed += 1;
         if let Some(at) = at {
             self.warm_after(at, on_disk.as_ref().map(|(dir, _)| dir.as_path()));
         }
@@ -1108,7 +1125,7 @@ impl CanvasSession {
         // and on disk for the next run; kept before the next is drawn, so an ask for it that waited
         // its turn finds it rather than drawing it again (the GPU can lay the same work a level
         // apart here and there when other programs work it hard: one brush, two strokes)
-        if let Some(key) = key.filter(|_| keep) {
+        if keep {
             let (png, shown) = packed(cw, ch, rgba);
             rgba = shown;
             if let Some(png) = png {
@@ -1152,12 +1169,9 @@ impl CanvasSession {
             let mut st = self.shared.lock();
             let mut pictures = Vec::new();
             for ((mut brush, look), waiting) in next.into_iter().zip(looks).zip(waiting) {
-                let shows_own = brush
-                    .thumbnail
-                    .as_deref()
-                    .and_then(crate::brush_files::thumbnail_pixels)
-                    .is_some_and(|(_, _, rgba)| rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
-                if !waiting || shows_own || st.drawn_previews.holds(look) {
+                let shows_own = brush.thumbnail.as_deref().and_then(crate::brush_files::thumbnail_pixels).is_some();
+                if !waiting || shows_own || st.drawn_previews.holds(look) || crate::drawn_previews::has_stock_png(look)
+                {
                     continue;
                 }
                 preview_twins(&mut st, &mut brush);
@@ -1475,20 +1489,75 @@ mod tests {
         );
     }
 
-    /// A brush file whose own preview is blank (a brush imported from another app can bring one):
-    /// the library draws the brush instead of showing nothing.
     #[test]
-    fn a_blank_brush_file_preview_is_drawn_from_the_brush() {
+    fn a_supplied_quick_look_is_kept_until_a_studio_edit_is_saved() {
         let s = CanvasSession::new(64, 64);
-        if !s.prepare_offscreen() {
-            return;
+        let rgba = [10, 50, 90, 255].repeat(16 * 16);
+        use procraft_engine::brushfile::{Pictures, write_set};
+        let brush = Brush::round_pen();
+        let original = crate::project::rgba_png(16, 16, &rgba);
+        let pictures = Pictures {
+            shape_png: &[],
+            grain_png: None,
+            metallic_png: None,
+            roughness_png: None,
+            thumbnail_png: &original,
+            author_png: None,
+            signature_png: None,
+            secondary: None,
+        };
+        let bytes = write_set("Quick Look test", &[(&brush, "Sample", pictures)], |i| format!("brush-{i}"));
+        let set = s.import_brushes(bytes).unwrap();
+        let index = 0;
+        assert!(s.select_brush(set, index));
+        let png = || s.brush_preview(set, index, 16, 16).map(|preview| preview.rgba);
+        let size = || s.set_studio_setting("preview_size".into(), 0.81);
+        assert_eq!(png().as_ref(), Some(&rgba));
+
+        s.studio_begin();
+        size();
+        assert_eq!(png().as_ref(), Some(&rgba));
+        s.studio_end(false);
+        assert_eq!(png().as_ref(), Some(&rgba));
+
+        s.studio_begin();
+        size();
+        s.studio_reset();
+        s.studio_end(true);
+        assert_eq!(png().as_ref(), Some(&rgba));
+
+        s.studio_begin();
+        size();
+        s.studio_end(true);
+        assert!(s.shared.lock().library[set as usize].brushes[index as usize].thumbnail.is_none());
+        assert_ne!(png().as_ref(), Some(&rgba));
+        if s.prepare_offscreen() {
+            assert!(png().is_some(), "saving a change draws a new preview");
         }
+    }
+
+    #[cfg(stock_quick_looks)]
+    #[test]
+    fn bundled_quick_looks_open_without_drawing() {
+        let s = CanvasSession::new(64, 64);
+        let mut count = 0;
+        for set in s.brush_library() {
+            for brush in set.brushes {
+                assert!(s.brush_preview(brush.set, brush.index, 16, 16).is_some(), "{}", brush.name);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 598);
+        assert_eq!(s.shared.lock().drawn_previews.missed, 0);
+    }
+
+    #[test]
+    fn a_transparent_quick_look_is_used_as_supplied() {
+        let s = CanvasSession::new(64, 64);
         let mut brush = Brush::round_pen();
-        let blank = crate::project::rgba_png(8, 8, &[0u8; 8 * 8 * 4]);
-        brush.thumbnail = Some(Arc::from(blank));
-        let preview = s.drawn_preview(brush, 240, 60).expect("a preview");
-        let painted = preview.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
-        assert!(painted > 100, "{painted} pixels");
+        let transparent = vec![0; 16 * 16 * 4];
+        brush.thumbnail = Some(Arc::from(crate::project::rgba_png(16, 16, &transparent)));
+        assert_eq!(s.drawn_preview(brush, 16, 16).unwrap().rgba, transparent);
     }
 
     /// The canvas the sample strokes are drawn on stays while a stroke waits for its turn behind

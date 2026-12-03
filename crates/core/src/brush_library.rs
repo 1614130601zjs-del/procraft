@@ -1030,8 +1030,18 @@ impl State {
                 .map(|r| SavedReset { made: r.made, brush: Box::new(self.saved_brush(&r.brush, from, images)) }),
             shape_stock: brush.stock.shape.as_ref().map(|s| (s.name.clone(), s.inverted)),
             grain_stock: brush.stock.grain.as_ref().map(|s| (s.name.clone(), s.inverted)),
-            metallic_source: brush.metallic.source.as_ref().map(source),
-            roughness_source: brush.roughness.source.as_ref().map(source),
+            metallic_source: brush
+                .stock
+                .metallic
+                .is_none()
+                .then(|| own(&brush.metallic.source, &base.metallic.source))
+                .flatten(),
+            roughness_source: brush
+                .stock
+                .roughness
+                .is_none()
+                .then(|| own(&brush.roughness.source, &base.roughness.source))
+                .flatten(),
             metallic_image: image(brush.metallic.image, base.metallic.image),
             roughness_image: image(brush.roughness.image, base.roughness.image),
             metallic_stock: brush.stock.metallic.as_ref().map(|s| (s.name.clone(), s.inverted)),
@@ -1102,14 +1112,17 @@ impl State {
             brush.name = b.name.chars().take(256).collect();
         }
         // the images first: a brush's own shape sets the unit its sizes are kept in
-        for (kept, image) in [
-            (b.shape_image, &mut brush.shape.image),
-            (b.grain_image, &mut brush.grain.image),
-            (b.metallic_image, &mut brush.metallic.image),
-            (b.roughness_image, &mut brush.roughness.image),
+        for (kept, image, source) in [
+            (b.shape_image, &mut brush.shape.image, &mut brush.shape.source),
+            (b.grain_image, &mut brush.grain.image, &mut brush.grain.source),
+            (b.metallic_image, &mut brush.metallic.image, &mut brush.metallic.source),
+            (b.roughness_image, &mut brush.roughness.image, &mut brush.roughness.source),
         ] {
             if let Some(k) = kept {
                 *image = u32::try_from(k).ok();
+                if source.as_ref().and_then(crate::stock_images::width_of).is_some() {
+                    *source = None;
+                }
             }
         }
         if let Some(text) = &b.shape_source {
@@ -1172,8 +1185,21 @@ impl State {
         {
             if let Some(s) = stock {
                 let texture = Texture::Stock { name: s.name.clone(), inverted: s.inverted };
-                material.image = crate::brush_files::material_for(&texture).0;
+                let (image, source) = crate::brush_files::material_for(&texture);
+                material.image = image;
+                if source.is_some() {
+                    material.source = source;
+                }
             }
+        }
+        // Saved full-image ids from older libraries can refer to their stand-ins.
+        if brush.shape.source.as_ref().and_then(crate::stock_images::width_of).is_some() {
+            brush.shape_file = None;
+        }
+        if let Some(source) = &brush.grain.source
+            && let Some(width) = crate::stock_images::width_of(source)
+        {
+            brush.grain_file = Some(GrainFile { source: source.id, width, full: None });
         }
         brush.set_settings(b.settings.iter().map(|(k, v)| (k.as_str(), *v)));
         // a size left out sits where its origin's did: with a shape of its own (another unit) or

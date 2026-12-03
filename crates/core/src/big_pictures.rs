@@ -1564,8 +1564,7 @@ mod tests {
     fn stand_in_brush(key: u64) -> Option<(procraft_engine::brushfile::StandIn, Brush)> {
         let stand_in =
             crate::stock_brushes::SETS.iter().flat_map(|s| s.brushes).find_map(|b| b.shape.filter(|s| s.key == key))?;
-        let (image, source, hardness) =
-            crate::brush_files::shape_for(&procraft_engine::brushfile::Texture::Drawn(stand_in));
+        let (image, source, hardness) = crate::stand_ins::drawn_shape(&stand_in);
         let mut brush = Brush { name: "Ramp".to_owned(), ..Brush::round_pen() };
         brush.shape.image = image;
         brush.shape.source = source;
