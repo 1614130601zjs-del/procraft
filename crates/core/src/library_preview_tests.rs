@@ -15,8 +15,6 @@ const ROW: (u32, u32) = (530, 162);
 
 /// A folder of its own for a test's brushes, empty.
 fn folder(name: &str) -> PathBuf {
-    // These tests need the path that generates and keeps previews.
-    drawn_previews::USE_BUNDLED_PREVIEWS.set(false);
     let dir = std::env::temp_dir().join(format!("procraft-previews-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir

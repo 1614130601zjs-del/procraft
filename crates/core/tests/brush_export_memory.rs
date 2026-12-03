@@ -196,8 +196,20 @@ fn writing_a_set_takes_little_more_than_making_its_pictures() {
     assert!(written <= pictures * 3 / 2 + Duration::from_millis(250), "{written:?} against {pictures:?}");
 }
 
+/// The heap at its fullest reading the biggest picture a stock brush draws with (a 2048 × 2048
+/// colour JPEG), as a brush's grain is read to be written (the core decodes it so).
+fn biggest_stock_picture_read() -> usize {
+    let bytes = include_bytes!("../../../assets/stock-sources/Wildgrass.jpg");
+    counted(|| {
+        let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Jpeg);
+        std::hint::black_box(reader.decode().expect("the picture").into_rgb8());
+    })
+    .held
+}
+
 /// The whole library shared (the big set in it, and the sets the app comes with) is written a
-/// brush at a time too: the heap at its fullest stays far below the file's size.
+/// brush at a time too: the heap at its fullest stays far below the file's size, beyond the
+/// biggest picture a brush is read from.
 #[test]
 fn a_library_is_written_a_brush_at_a_time() {
     let _alone = alone();
@@ -227,9 +239,19 @@ fn a_library_is_written_a_brush_at_a_time() {
     );
     assert_eq!(brushes, library, "each brush in it");
     assert_eq!(writing.progress(), 1.0, "all the way once written");
-    // a brush at a time (the big set's of 2 MB the biggest): an eighth of the file at the most,
-    // where putting it together in memory held four times the file (354 MB for 88 MB)
-    assert!(took.held < file_bytes / 8, "held {} KB writing a file of {} KB", took.held >> 10, file_bytes >> 10);
+    // a brush at a time: an eighth of the file at the most, where putting it together in memory
+    // held four times the file (354 MB for 88 MB), beside the one picture being read. The stock
+    // brushes draw with the recreated stock pictures, each read whole (up to 2048 × 2048 in
+    // colour) to make the grain its file carries, and let go once written
+    let picture = biggest_stock_picture_read();
+    eprintln!("the biggest stock picture read: heap at its fullest {} KB", picture >> 10);
+    assert!(
+        took.held < file_bytes / 8 + picture,
+        "held {} KB writing a file of {} KB, reading pictures of {} KB at the most",
+        took.held >> 10,
+        file_bytes >> 10,
+        picture >> 10
+    );
 }
 
 /// An export stopped (the card's Cancel) writes no more brushes and leaves no file behind.

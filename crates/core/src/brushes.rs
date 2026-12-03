@@ -1564,19 +1564,69 @@ mod tests {
         assert_eq!(png(), before, "cancelled, as it was");
     }
 
-    #[cfg(stock_quick_looks)]
-    #[test]
-    fn bundled_quick_looks_open_without_drawing() {
-        let s = CanvasSession::new(64, 64);
+    /// Bundled pictures for every brush of the library as it ships, in an archive put together as
+    /// the release's (the `stock_quick_looks` example) is, by each brush's place: each a colour of
+    /// its own (its place in the library), drawn by `drawn_by`.
+    fn quick_look_archive(s: &CanvasSession, drawn_by: &str) -> (&'static [u8], usize) {
+        use procraft_engine::zip::{Ready, ZipWriter};
+        let mut archive = ZipWriter::new();
+        archive.add("preview-key", drawn_by.as_bytes());
         let mut count = 0;
         for set in s.brush_library() {
             for brush in set.brushes {
-                assert!(s.brush_preview(brush.set, brush.index, 16, 16).is_some(), "{}", brush.name);
+                let png = crate::project::rgba_png(16, 16, &quick_look_colour(count).repeat(16 * 16));
+                let name = format!("{}/{}/QuickLook/Thumbnail.png", brush.set, brush.index);
+                archive.add_ready(&name, Ready::of(&png, false));
                 count += 1;
             }
         }
-        assert_eq!(count, 598);
+        let bytes: &'static [u8] = Vec::leak(archive.finish());
+        (bytes, count)
+    }
+
+    /// The colour of the `n`th brush's picture in [`quick_look_archive`].
+    fn quick_look_colour(n: usize) -> [u8; 4] {
+        [(n % 251) as u8, (n / 251) as u8, 77, 255]
+    }
+
+    /// The library's stock brushes open with the pictures bundled for them, none drawn, each its
+    /// own: an archive put together as the release's is (drawn by the release's own code just
+    /// before it is built, so by this build). Tests never use the archive kept beside the code:
+    /// that is the build's it was drawn by, and stops being this build's at any change to the code
+    /// (see `drawn_previews::drawn_here`).
+    #[test]
+    fn bundled_quick_looks_open_without_drawing() {
+        let s = CanvasSession::new(64, 64);
+        let (bytes, count) = quick_look_archive(&s, env!("PROCRAFT_PREVIEW_KEY"));
+        let archive = crate::drawn_previews::drawn_here(bytes).expect("this build's archive");
+        crate::drawn_previews::TEST_ARCHIVE.set(Some(Box::leak(Box::new(archive))));
+        let mut n = 0;
+        for set in s.brush_library() {
+            for brush in set.brushes {
+                let shown = s.brush_preview(brush.set, brush.index, 16, 16).map(|p| p.rgba);
+                assert_eq!(shown, Some(quick_look_colour(n).repeat(16 * 16)), "{}", brush.name);
+                n += 1;
+            }
+        }
+        crate::drawn_previews::TEST_ARCHIVE.set(None);
+        assert_eq!((n, count), (598, 598), "the library as it ships");
         assert_eq!(s.shared.lock().drawn_previews.missed, 0);
+    }
+
+    /// Pictures another build drew (the archive kept beside the code, once that code has changed)
+    /// aren't shown: the brushes draw their own, as this build draws them.
+    #[test]
+    fn quick_looks_drawn_by_another_build_are_drawn_anew() {
+        let s = CanvasSession::new(64, 64);
+        let (bytes, _) = quick_look_archive(&s, "0123456789abcdef");
+        assert!(crate::drawn_previews::drawn_here(bytes).is_none(), "another build's archive");
+        assert!(crate::drawn_previews::drawn_here(b"not an archive").is_none());
+        assert!(crate::drawn_previews::drawn_here(&[]).is_none());
+        let b = s.current_brush();
+        if s.prepare_offscreen() {
+            assert!(s.brush_preview(b.set, b.index, 16, 16).is_some());
+            assert_eq!(s.shared.lock().drawn_previews.missed, 1, "drawn");
+        }
     }
 
     #[test]

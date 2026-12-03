@@ -352,7 +352,9 @@ fn on_a_slow_gpu_the_interface_and_touches_never_wait_on_its_backlog() {
 /// samples are laid by fewer, fuller renders on a slow GPU than on a fast one. Wet, dual wet, dry
 /// laid in place (Uniform Blending) and dual built up by its rule: the same samples handed over a
 /// few at a time with a frame after each, a sixtieth of a second's at a time, and all at once before
-/// a frame, come out bit for bit alike.
+/// a frame, come out bit for bit alike. (Uniform Blending is tried on the library's first plain
+/// dry brush: no grain at all, neither ours nor a stock picture, as the stock brushes have drawn
+/// with the recreated pictures since.)
 #[test]
 fn a_stroke_comes_out_alike_however_its_input_falls_into_frames() {
     let brushes: [(&str, f32, Option<f32>); 4] =
@@ -374,7 +376,11 @@ fn a_stroke_comes_out_alike_however_its_input_falls_into_frames() {
                 st.library.iter().enumerate().find_map(|(i, entry)| {
                     let j = entry.brushes.iter().position(|b| match rendering {
                         Some(_) => {
-                            b.secondary.is_none() && !b.mixes_wet() && b.grain.image.is_none() && !b.laid_in_place()
+                            b.secondary.is_none()
+                                && !b.mixes_wet()
+                                && b.grain.image.is_none()
+                                && b.grain.source.is_none()
+                                && !b.laid_in_place()
                         }
                         None => b.name == brush,
                     })?;
@@ -382,6 +388,9 @@ fn a_stroke_comes_out_alike_however_its_input_falls_into_frames() {
                 })
             };
             let (set, index) = found.unwrap_or_else(|| panic!("no brush {brush}"));
+            if batch == 1 && rendering.is_some() {
+                eprintln!("{brush}: {}", s.shared.lock().library[set as usize].brushes[index as usize].name);
+            }
             assert!(s.select_brush(set, index));
             crate::big_pictures::wait_for_big_pictures(Duration::from_secs(60));
             {

@@ -15,15 +15,25 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use procraft_engine::brush::Brush;
 use procraft_engine::zip::ZipReader;
 
-#[cfg(stock_quick_looks)]
-const STOCK_PNGS: &[u8] = include_bytes!("../../../assets/brushes/quick-look.zip");
-#[cfg(not(stock_quick_looks))]
-const STOCK_PNGS: &[u8] = &[];
-
+/// The stock brushes' pictures bundled with the build: a release draws them from its own code
+/// before it is built (the `stock_quick_looks` example), so they are this build's. The archive kept
+/// beside the code is the build's it was drawn by: once the code they are drawn by changes (see
+/// `build.rs`), they are another build's, and the brushes draw their own instead.
+#[cfg(not(test))]
 static STOCK: LazyLock<Option<ZipReader<'static>>> = LazyLock::new(|| {
-    let archive = ZipReader::new(STOCK_PNGS)?;
-    (archive.read("preview-key")?.as_slice() == DRAWN_BY.as_bytes()).then_some(archive)
+    #[cfg(stock_quick_looks)]
+    let bytes: &'static [u8] = include_bytes!("../../../assets/brushes/quick-look.zip");
+    #[cfg(not(stock_quick_looks))]
+    let bytes: &'static [u8] = &[];
+    drawn_here(bytes)
 });
+
+/// The pictures archived in `bytes`, if this build's code drew them (the archive names the key of
+/// the code that drew them, `preview-key`); none if another build's, or not an archive.
+pub(crate) fn drawn_here(bytes: &'static [u8]) -> Option<ZipReader<'static>> {
+    let archive = ZipReader::new(bytes)?;
+    (archive.read("preview-key")?.as_slice() == DRAWN_BY.as_bytes()).then_some(archive)
+}
 
 static STOCK_POSITIONS: LazyLock<HashMap<u64, (usize, usize)>> = LazyLock::new(|| {
     let shipped = crate::stock_library::shipped();
@@ -38,15 +48,21 @@ static STOCK_POSITIONS: LazyLock<HashMap<u64, (usize, usize)>> = LazyLock::new(|
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static USE_BUNDLED_PREVIEWS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The bundled pictures a test's stock brushes show, if it hands any in. Tests use none of the
+    /// build's: whether the archive kept beside the code is this build's changes with every edit
+    /// of the code, and what they test would change with it.
+    pub(crate) static TEST_ARCHIVE: std::cell::Cell<Option<&'static ZipReader<'static>>> =
+        const { std::cell::Cell::new(None) };
 }
 
+#[cfg(not(test))]
 fn stock_archive() -> Option<&'static ZipReader<'static>> {
-    #[cfg(test)]
-    if !USE_BUNDLED_PREVIEWS.get() {
-        return None;
-    }
     STOCK.as_ref()
+}
+
+#[cfg(test)]
+fn stock_archive() -> Option<&'static ZipReader<'static>> {
+    TEST_ARCHIVE.get()
 }
 
 pub(crate) fn stock_png(look: u64) -> Option<Vec<u8>> {

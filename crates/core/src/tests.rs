@@ -23780,7 +23780,8 @@ fn strokes_undo_and_pictures_come_out_alike_where_new_textures_start_stale() {
 /// the canvas draws alike through Vulkan and Direct3D 12 on the same GPU, square by square: its
 /// paint was packed into half floats as each API rounds, and Direct3D's rounding, carried on frame
 /// by frame, came out as specks under the grain and a sharp edge. Nothing is compared where the
-/// two aren't both there (`WGPU_POWER_PREF=low` compares a laptop's integrated GPU).
+/// two aren't both there (`WGPU_POWER_PREF=low` compares a laptop's integrated GPU). A grain is
+/// one of ours or a picture (the stock brushes' are the recreated stock pictures, `stock_images`).
 #[test]
 fn strokes_laid_by_their_rule_draw_alike_through_vulkan_and_direct3d() {
     use procraft_engine::brush::{Brush, GrainMode, Rendering};
@@ -23797,7 +23798,7 @@ fn strokes_laid_by_their_rule_draw_alike_through_vulkan_and_direct3d() {
     }
     let by_rule = |b: &Brush| {
         matches!(b.rendering, Rendering::Gradual | Rendering::Capped)
-            && b.grain.image.is_some()
+            && (b.grain.image.is_some() || b.grain.source.is_some())
             && b.grain.mode == GrainMode::Texturized
             && !b.mixes_wet()
     };

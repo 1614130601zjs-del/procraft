@@ -387,12 +387,30 @@ mod tests {
     /// times the file's scale over root two (as a brush file's own image is); moving, read as the
     /// image is, stamp by stamp. Its big picture is as big as the image (as far as its spectrum was
     /// measured), and it is the grain the engine draws, inverted for a brush that inverts it.
+    ///
+    /// The stock brushes draw with the recreated stock picture where one ships (`stock_images`),
+    /// so each is given its stand-in here, as a brush file naming its picture got it before: the
+    /// stand-in is what a file naming a stock picture we don't ship draws with.
     #[test]
     fn a_grain_with_measured_spectrum_or_marks_stands_in_at_the_stock_image_s_proportions() {
         use procraft_engine::brush::GrainMode;
         let sets = crate::stock_library::shipped();
+        let stood_in: Vec<procraft_engine::brush::Brush> = sets[crate::stock_library::LEGACY_SETS..]
+            .iter()
+            .zip(crate::stock_brushes::SETS)
+            .flat_map(|(set, kept)| set.brushes.iter().zip(kept.brushes))
+            .map(|(b, entry)| {
+                assert_eq!(b.name, entry.name);
+                let mut b = b.clone();
+                if let Some(slot) = entry.grain.filter(|slot| slot.pick != Pick::Blank) {
+                    (b.grain.image, b.grain.source) = drawn_grain(&slot);
+                    b.grain_file = None;
+                }
+                b
+            })
+            .collect();
         let (mut fixed, mut moving, mut marked) = (0, 0, 0);
-        for b in sets[crate::stock_library::LEGACY_SETS..].iter().flat_map(|s| &s.brushes) {
+        for b in &stood_in {
             let Some(source) = &b.grain.source else { continue };
             let Some(key) = source.stand_in_for else { continue };
             let Some(width) = textures::measured_stand_in_width(key) else { continue };
