@@ -432,7 +432,7 @@ extension CanvasModel {
         let fps = min(max(animationAssist.settings?.fps ?? firstFps, 1), 60)
         let p3 = CanvasSpace.shared.p3
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let read = Self.videoFrames(url, fps: fps, p3: p3) { session.insertImage(image: $0, private: isPrivate) != nil }
+            let read = Self.videoFrames(url, fps: fps, p3: p3) { session.insertFrame(image: $0, private: isPrivate) != nil }
             DispatchQueue.main.async {
                 guard let self else {
                     done(false)

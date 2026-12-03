@@ -2050,9 +2050,9 @@ final class CanvasModel {
         }
     }
 
-    /// What was cut or copied last, here or in another app, on a new layer; a private one is left
-    /// out of the gallery's thumbnail. Another app's picture comes in as an inserted one does,
-    /// ready to transform.
+    /// What was cut or copied last, here or in another app, on a new layer ready to transform; a
+    /// private one is left out of the gallery's thumbnail. Another app's picture comes in as an
+    /// inserted one does.
     func paste(isPrivate: Bool = false) {
         // a picture copied after the last copy here goes first (only then is the clipboard read)
         if systemPictureNewer {
@@ -2092,8 +2092,10 @@ final class CanvasModel {
         insertPicture(bytes, name: nil, isPrivate: isPrivate)
     }
 
-    /// A copy (`image`) on a new layer; a private one is left out of the gallery's thumbnail.
-    private func paste(_ image: ThumbnailImage, isPrivate: Bool) {
+    /// A copy (`image`) on a new layer, ready to move (Transform on) as a picture brought in is; a
+    /// private one is left out of the gallery's thumbnail. A copy of what is selected put back at
+    /// once (`fromSelection`: Cut & Paste, Duplicate) is named for it and just placed.
+    private func paste(_ image: ThumbnailImage, isPrivate: Bool, fromSelection: Bool = false) {
         // on a model it is placed on the surface, not in the texture
         if scene.shown {
             scene.beginPicture(image, straight: false)
@@ -2114,18 +2116,27 @@ final class CanvasModel {
             }
             return
         }
-        if (isPrivate ? session.pastePrivate(image: image) : session.paste(image: image)) == nil {
+        // a move under way is kept first: the new layer is what moves next
+        if !fromSelection, transforming {
+            endTransform(commit: true)
+        }
+        let pasted = fromSelection ? session.pasteFromSelection(image: image)
+            : isPrivate ? session.pastePrivate(image: image) : session.paste(image: image)
+        if pasted == nil {
             noRoomForLayers()
         }
         closePanels()
         refresh()
+        if pasted != nil, !fromSelection {
+            toggleTransform()
+        }
     }
 
     /// Cut & Paste: what is selected (or the layer) cut out and put back as a new layer; what is
     /// on the clipboard stays there.
     func cutAndPaste() {
         if let cut = layerCut() {
-            paste(cut, isPrivate: false)
+            paste(cut, isPrivate: false, fromSelection: true)
         }
     }
 
@@ -2134,7 +2145,7 @@ final class CanvasModel {
     func duplicateCurrent() {
         if session.hasSelection() {
             if let copied = layerCopied() {
-                paste(copied, isPrivate: false)
+                paste(copied, isPrivate: false, fromSelection: true)
             }
         } else if let l = layers.first(where: { $0.current }) {
             duplicate(l)

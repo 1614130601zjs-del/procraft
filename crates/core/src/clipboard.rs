@@ -121,6 +121,21 @@ pub fn write_copy_png(image: ThumbnailImage, icc: Vec<u8>, path: String) -> bool
     written.is_ok()
 }
 
+/// What a layer made of a picture is called, and the undo step that made it.
+#[derive(Clone, Copy, Debug)]
+struct Named {
+    layer: &'static str,
+    step: &'static str,
+    /// An empty current layer takes the picture rather than a new layer (keeping its name).
+    fills_empty: bool,
+}
+
+/// A picture brought in: pasted, a photo or a file inserted. On a layer of its own, unless the
+/// current one is empty.
+const BROUGHT_IN: Named = Named { layer: "Inserted Image", step: "Imported Image", fills_empty: true };
+/// A copy of what is selected put back on a layer of its own.
+const FROM_SELECTION: Named = Named { layer: "From selection", step: "new layer", fills_empty: false };
+
 /// `image` placed on a `width` × `height` canvas: centred, and scaled down to fit when `fit` and
 /// it is larger (premultiplied RGBA8; anything outside is cut off).
 fn placed(image: ThumbnailImage, width: u32, height: u32, fit: bool) -> Option<Vec<u8>> {
@@ -235,14 +250,26 @@ impl CanvasSession {
     }
 
     /// A new layer above the current one holding `image` where it was copied from (from a canvas
-    /// of another size, what is painted of it centred and scaled down to fit), or the current mask
-    /// holding it, if a plugin says to and it can; returns the layer's id.
+    /// of another size, what is painted of it centred and scaled down to fit), named as a picture
+    /// brought in is; or the current layer holding it, if that is an empty one to paint on (it
+    /// keeps its name); or the current mask, if a plugin says to and it can. Returns the layer's
+    /// id.
     pub fn paste(&self, image: ThumbnailImage) -> Option<u64> {
         let (image, fit) = self.to_paste(image);
         if let Some(pasted) = self.mask_to_paste_into().and_then(|mask| self.paste_into(mask, image.clone(), fit)) {
             return Some(pasted);
         }
-        self.add_picture(image, fit, false)
+        self.add_picture(image, fit, false, Some(BROUGHT_IN))
+    }
+
+    /// As [`paste`](Self::paste), for a copy of what is selected put back at once (Copy & Paste,
+    /// Cut & Paste, Duplicate): its layer is named for where it came from.
+    pub fn paste_from_selection(&self, image: ThumbnailImage) -> Option<u64> {
+        let (image, fit) = self.to_paste(image);
+        if let Some(pasted) = self.mask_to_paste_into().and_then(|mask| self.paste_into(mask, image.clone(), fit)) {
+            return Some(pasted);
+        }
+        self.add_picture(image, fit, false, Some(FROM_SELECTION))
     }
 
     /// Whether what is pasted now goes into the current mask: through a plugin a row at a time, which
@@ -254,14 +281,21 @@ impl CanvasSession {
     /// As [`paste`](Self::paste), on a private layer: one the gallery's thumbnail leaves out.
     pub fn paste_private(&self, image: ThumbnailImage) -> Option<u64> {
         let (image, fit) = self.to_paste(image);
-        self.add_picture(image, fit, true)
+        self.add_picture(image, fit, true, Some(BROUGHT_IN))
     }
 
     /// A new layer above the current one holding `image` (a photo or file, straight RGBA8),
     /// centred and scaled down to fit (on a private layer, one the gallery's thumbnail leaves
-    /// out, if `private`); returns its id.
+    /// out, if `private`), named as a picture brought in is, or the current layer holding it if
+    /// that is an empty one to paint on (and private, for a private one); returns its id.
     pub fn insert_image(&self, image: ThumbnailImage, private: bool) -> Option<u64> {
-        self.add_picture(premultiplied(image), true, private)
+        self.add_picture(premultiplied(image), true, private, Some(BROUGHT_IN))
+    }
+
+    /// As [`insert_image`](Self::insert_image), for one of a video's frames: a layer named as a
+    /// new one is.
+    pub fn insert_frame(&self, image: ThumbnailImage, private: bool) -> Option<u64> {
+        self.add_picture(premultiplied(image), true, private, None)
     }
 
     /// The current mask holding `image` (from another app, straight RGBA8), centred and scaled
@@ -291,7 +325,7 @@ impl CanvasSession {
                     *c = ((u16::from(*c) * a + 127) / 255) as u8;
                 }
             }
-            let Some(id) = self.add_picture(image, true, private) else {
+            let Some(id) = self.add_picture(image, true, private, None) else {
                 full = true;
                 return false;
             };
@@ -407,17 +441,28 @@ impl CanvasSession {
         Some(mask.0)
     }
 
-    fn add_picture(&self, image: ThumbnailImage, fit: bool, private: bool) -> Option<u64> {
+    /// `image` on a new layer above the current one, `named` (its layer's name and its undo step's;
+    /// none: as a new layer is), or in the current layer if it is empty and `named` says so.
+    fn add_picture(&self, image: ThumbnailImage, fit: bool, private: bool, named: Option<Named>) -> Option<u64> {
         let (w, h) = {
             let st = self.shared.lock();
             (st.doc.width(), st.doc.height())
         };
         let pixels = placed(image, w, h, fit)?;
+        let (name, step) = named.map_or((None, "new layer"), |n| (Some(n.layer), n.step));
+        if named.is_some_and(|n| n.fills_empty)
+            && let Some(id) = self.fill_empty_current(&pixels, private, step)
+        {
+            return Some(id);
+        }
         // none if there is no room for it (the new layer may take the last)
-        let id = self.change("new layer", |d| {
+        let id = self.change(step, |d| {
             d.has_room(1).then(|| {
                 let id = d.add_layer();
                 d.set_private(id, private);
+                if let Some(name) = name {
+                    d.rename(id, name);
+                }
                 id.0
             })
         })?;
@@ -443,6 +488,53 @@ impl CanvasSession {
         st.revision += 1;
         self.shared.frame(st);
         Some(id)
+    }
+
+    /// The current layer holding `pixels` (the canvas's size, premultiplied) as the undo step
+    /// `step`, if it is an empty layer to paint on: not a group, mask, text, filter or plugin's
+    /// layer, not locked, and private if the picture is (a picture brought in may go on a private
+    /// layer only privately). It keeps its name, and is shown at full opacity, as a new layer
+    /// would be. Returns its id; none if it isn't such a layer.
+    fn fill_empty_current(&self, pixels: &[u8], private: bool, step: &str) -> Option<u64> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        st.finish_stroke();
+        st.settle();
+        let id = st.doc.current();
+        let takes = st.doc.layer(id).is_some_and(|l| {
+            l.kind == LayerKind::Paint
+                && l.text.is_none()
+                && l.plugin.is_none()
+                && l.filter.is_none()
+                && (l.private || !private)
+        });
+        if !takes || st.doc.is_locked(id) || st.canvas.is_none() || st.gpu.is_none() {
+            return None;
+        }
+        // (painted_box flushes what is queued and asks the GPU: the whole canvas if it can't tell)
+        if st.painted_box(id).is_some() {
+            return None;
+        }
+        let w = st.doc.width();
+        // only what is painted is written (the layer is clear elsewhere)
+        let part = crate::layer_ops::painted_rect(pixels, w).map(|rect| {
+            let (row, x0, x1) = (w as usize * 4, rect.x0 as usize * 4, rect.x1 as usize * 4);
+            let mut part = Vec::with_capacity((x1 - x0) * rect.height() as usize);
+            for line in pixels.chunks_exact(row.max(1)).skip(rect.y0 as usize).take(rect.height() as usize) {
+                part.extend_from_slice(line.get(x0..x1).unwrap_or_default());
+            }
+            (id, rect, part)
+        });
+        let before = st.doc.clone();
+        st.doc.set_visible(id, true);
+        st.doc.set_opacity(id, 1.0);
+        crate::layers::note_layers(step, before.layers().len(), &st.doc);
+        let canvas = st.canvas.as_mut()?;
+        canvas.name_next_step(step);
+        canvas.write_layer_parts_and_document(part.into_iter().collect(), before);
+        st.revision += 1;
+        self.shared.frame(st);
+        Some(id.0)
     }
 }
 

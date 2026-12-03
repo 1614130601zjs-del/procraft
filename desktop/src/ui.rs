@@ -2373,7 +2373,7 @@ impl Interface {
             // straight back as a new layer: what is on the clipboard stays there
             Choice::CutAndPaste => {
                 if let Some(cut) = self.layer_cut(session) {
-                    self.paste_image(session, cut, false);
+                    self.paste_selection(session, cut);
                 }
             }
             Choice::Paste => self.paste(ctx, false),
@@ -2474,15 +2474,35 @@ impl Interface {
         self.system_clipboard.busy()
     }
 
-    /// What was copied or cut here, pasted as a new layer (a private one, if `private`).
+    /// What was copied or cut here, pasted as a new layer (a private one, if `private`), ready to
+    /// move as a picture brought in is (Transform on).
     fn paste_own(&mut self, session: &CanvasSession, private: bool) {
         self.open = None;
         let Some(image) = self.clipboard.clone() else { return };
-        self.paste_image(session, image, private);
+        if self.model && !session.model_flat() {
+            if !session.model_picture_begin(image, false) {
+                crate::files::no_room(session);
+            }
+            return;
+        }
+        // a move under way is kept first: the new layer is what moves next
+        if self.transform.on {
+            self.transform.end(session, true);
+            self.selection.changed(session);
+        }
+        // (pasted into the current mask by a plugin: nothing new to move)
+        let into_mask = !private && session.pastes_into_mask();
+        let pasted = if private { session.paste_private(image) } else { session.paste(image) };
+        match pasted {
+            Some(_) if !into_mask => self.toggle_transform(session),
+            Some(_) => {}
+            None => crate::files::no_room(session),
+        }
     }
 
-    /// A copy (`image`) pasted as a new layer (a private one, if `private`).
-    fn paste_image(&mut self, session: &CanvasSession, image: procraft_core::ThumbnailImage, private: bool) {
+    /// A copy of what is selected (`image`) put back at once as a new layer named for it (Cut &
+    /// Paste, Duplicate), placed where it was.
+    fn paste_selection(&mut self, session: &CanvasSession, image: procraft_core::ThumbnailImage) {
         self.open = None;
         if self.model && !session.model_flat() {
             if !session.model_picture_begin(image, false) {
@@ -2490,8 +2510,7 @@ impl Interface {
             }
             return;
         }
-        let pasted = if private { session.paste_private(image) } else { session.paste(image) };
-        if pasted.is_none() {
+        if session.paste_from_selection(image).is_none() {
             crate::files::no_room(session);
         }
     }
@@ -2501,7 +2520,7 @@ impl Interface {
     fn duplicate_current(&mut self, session: &CanvasSession) {
         if session.has_selection() {
             if let Some(copied) = self.layer_copied(session) {
-                self.paste_image(session, copied, false);
+                self.paste_selection(session, copied);
             }
         } else if let Some(current) = session.layers().into_iter().find(|l| l.current)
             && session.duplicate_layer(current.id).is_none()
@@ -4133,7 +4152,7 @@ fn read_insert(session: &CanvasSession, path: &std::path::Path, private: bool) -
             let at = at - *start.get_or_insert(at);
             while !full && added < MOST_VIDEO_FRAMES && at + 0.5 / fps + 1e-3 >= f64::from(added) / fps {
                 let image = procraft_core::ThumbnailImage { width, height, rgba: rgba.to_vec() };
-                if session.insert_image(image, private).is_some() {
+                if session.insert_frame(image, private).is_some() {
                     added += 1;
                 } else {
                     full = true;
@@ -5247,5 +5266,36 @@ mod tests {
         assert_eq!(w.session.layers().len(), before + 3);
         assert!(!w.ui.transform.on, "several land as they are");
         assert!(w.ui.export_card.busy());
+    }
+
+    /// Paste lands ready to move (Transform on), as a picture brought in does, its layer named
+    /// "Inserted Image"; a copy of what is selected put back (Duplicate) is named "From selection"
+    /// and just placed.
+    #[test]
+    fn a_paste_comes_ready_to_move_and_a_duplicated_selection_just_lands() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        w.stroke();
+        let painted = w.session.layers().into_iter().find(|l| l.current).unwrap().id;
+        w.ui.clipboard = w.session.copy_layer();
+        assert!(w.ui.clipboard.is_some());
+        let before = w.session.layers().len();
+        w.ui.paste_own(&w.session, false);
+        w.frame();
+        let top = w.session.layers().into_iter().find(|l| l.current).unwrap();
+        assert_eq!(w.session.layers().len(), before + 1);
+        assert_eq!(top.name, "Inserted Image");
+        assert!(w.ui.transform.on, "the paste is ready to move");
+        // a second paste keeps the first move and moves the new layer
+        w.ui.paste_own(&w.session, false);
+        assert!(w.ui.transform.on);
+        assert_eq!(w.session.layers().len(), before + 2);
+        w.ui.transform.end(&w.session, true);
+        // Duplicate of a selection: named for it, no Transform
+        assert!(w.session.select_layer(painted));
+        assert!(w.session.select_layer_contents(painted));
+        w.ui.duplicate_current(&w.session);
+        let copy = w.session.layers().into_iter().find(|l| l.current).unwrap();
+        assert_eq!(copy.name, "From selection");
+        assert!(!w.ui.transform.on);
     }
 }

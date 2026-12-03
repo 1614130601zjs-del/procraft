@@ -4669,8 +4669,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** A copy ([image]) on a new layer; a [private] one is left out of the gallery's thumbnail. */
-    private fun paste(image: io.github.artcraftandroid.procraft.core.ThumbnailImage, private: Boolean) {
+    /**
+     * A copy ([image]) on a new layer, ready to move (Transform on) as a picture brought in is; a
+     * [private] one is left out of the gallery's thumbnail. A copy of what is selected put back at
+     * once ([fromSelection]: Cut & Paste, Duplicate) is named for it and just placed.
+     */
+    private fun paste(image: io.github.artcraftandroid.procraft.core.ThumbnailImage, private: Boolean, fromSelection: Boolean = false) {
         val s = session
         // on a model it is placed on the surface, not in the texture
         if (s != null && modelOpen && !modelFlat) {
@@ -4688,10 +4692,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             return
         }
-        if ((if (private) s?.pastePrivate(image) else s?.paste(image)) == null) message = noRoom()
+        // a move under way is kept first: the new layer is what moves next
+        if (!fromSelection && transforming) endTransform(true)
+        val pasted = when {
+            fromSelection -> s?.pasteFromSelection(image)
+            private -> s?.pastePrivate(image)
+            else -> s?.paste(image)
+        }
+        if (pasted == null) message = noRoom()
         closePanels()
         refresh()
         if (layersShown) refreshThumbnails()
+        if (pasted != null && !fromSelection) toggleTransform()
     }
 
     /** Layer Select: the layers drawn under a point (top first), listed there to choose from. */
@@ -5157,13 +5169,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Cut & Paste: what is selected (or the layer) cut out and put back as a new layer; what is on the clipboard stays there. */
     fun cutAndPaste() {
-        layerCut()?.let { paste(it, private = false) }
+        layerCut()?.let { paste(it, private = false, fromSelection = true) }
     }
 
     /** Duplicate: the selection copied to a new layer (what is on the clipboard stays there), or without one the current layer. */
     fun duplicateCurrent() {
         if (hasSelection) {
-            layerCopied()?.let { paste(it, private = false) }
+            layerCopied()?.let { paste(it, private = false, fromSelection = true) }
         } else {
             layers.firstOrNull { it.current }?.let(::duplicate)
         }
@@ -5316,7 +5328,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                     val frame = retriever.getFrameAtTime(us, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: continue
                     val image = frameImage(frame)
                     frame.recycle()
-                    if (s.insertImage(image, private) == null) {
+                    if (s.insertFrame(image, private) == null) {
                         full = true
                         break
                     }

@@ -279,7 +279,7 @@ impl CanvasSession {
             })
             .collect();
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step(if bundle.item_ids().len() > 1 { "insert layers" } else { "insert layer" });
+            canvas.name_next_step("Imported Image");
             canvas.write_layer_parts_and_document(parts, before);
         }
         st.revision += 1;

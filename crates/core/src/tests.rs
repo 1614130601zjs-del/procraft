@@ -26870,6 +26870,94 @@ fn block(size: u32, rect: (u32, u32, u32, u32), px: [u8; 4]) -> crate::Thumbnail
     crate::ThumbnailImage { width: size, height: size, rgba }
 }
 
+/// Pictures brought in on layers of their own are named and stepped as the reference names them:
+/// pasted, inserted (a photo or file) "Inserted Image" in the step "Imported Image"; a copy of
+/// what is selected put back "From selection"; a video's frame as a new layer is.
+#[test]
+fn pictures_brought_in_are_named_as_inserted_and_copies_of_a_selection_from_selection() {
+    let Some(s) = session(100, 100) else { return };
+    let named = |id: u64| s.layers().into_iter().find(|l| l.id == id).map(|l| l.name).unwrap_or_default();
+    let red = block(100, (10, 10, 40, 40), [255, 0, 0, 255]);
+    // (something on the first layer: an empty one takes the picture itself)
+    let first = s.layers().iter().find(|l| l.current).unwrap().id;
+    assert!(s.fill_layer(first));
+    let pasted = s.paste(red.clone()).unwrap();
+    assert_eq!(named(pasted), "Inserted Image");
+    assert_eq!(s.undo().as_deref(), Some("Imported Image"));
+    assert!(s.redo().is_some());
+    let private = s.paste_private(red.clone()).unwrap();
+    assert_eq!(named(private), "Inserted Image");
+    let inserted = s.insert_image(red.clone(), false).unwrap();
+    assert_eq!(named(inserted), "Inserted Image");
+    assert_eq!(s.undo().as_deref(), Some("Imported Image"));
+    let copy = s.paste_from_selection(red.clone()).unwrap();
+    assert_eq!(named(copy), "From selection");
+    let frame = s.insert_frame(red, false).unwrap();
+    assert!(named(frame).starts_with("Layer "), "{}", named(frame));
+    assert_eq!(s.undo().as_deref(), Some("new layer"));
+}
+
+/// A picture pasted or inserted while the current layer is empty goes into that layer rather than
+/// onto a new one: the layer keeps its name and comes out shown at full opacity, as one "Imported
+/// Image" step undone back to the empty layer. A layer with something on it, a locked one, a group,
+/// or a public one for a private picture gets a new layer as before.
+#[test]
+fn a_picture_brought_in_fills_an_empty_current_layer() {
+    let Some(s) = session(100, 100) else { return };
+    let current = |s: &CanvasSession| s.layers().into_iter().find(|l| l.current).unwrap();
+    let red = block(100, (10, 10, 40, 40), [255, 0, 0, 255]);
+    let blue = block(100, (60, 60, 90, 90), [0, 0, 255, 255]);
+    let first = current(&s);
+    let layers = s.layers().len();
+    // hidden and at half opacity, it still takes the picture, shown and at full opacity
+    assert!(s.set_layer_visible(first.id, false));
+    assert!(s.set_layer_opacity(first.id, 0.5, true));
+    assert_eq!(s.paste(red.clone()), Some(first.id));
+    assert_eq!(s.layers().len(), layers);
+    let filled = current(&s);
+    assert_eq!((filled.id, filled.name.as_str()), (first.id, first.name.as_str()));
+    assert!(filled.visible);
+    assert_eq!(filled.opacity, 1.0);
+    assert_eq!(pixel(&s, 20, 20), [255, 0, 0, 255]);
+    // one step back to the empty layer as it was
+    assert_eq!(s.undo().as_deref(), Some("Imported Image"));
+    let back = current(&s);
+    assert!(!back.visible);
+    assert_eq!(back.opacity, 0.5);
+    assert_eq!(s.copy_layer_contents(first.id).unwrap().rgba.iter().max(), Some(&0));
+    assert!(s.redo().is_some());
+    // now it holds something: the next picture gets a layer of its own
+    let second = s.insert_image(blue.clone(), false).unwrap();
+    assert_ne!(second, first.id);
+    assert_eq!(s.layers().len(), layers + 1);
+    assert_eq!(current(&s).name, "Inserted Image");
+    // an inserted photo fills an empty layer as a paste does
+    let empty = s.add_layer();
+    let before = s.layers().len();
+    assert_eq!(s.insert_image(blue.clone(), false), Some(empty));
+    assert_eq!(s.layers().len(), before);
+    // a private picture fills only a private layer; a public one fills a private layer too
+    let empty = s.add_layer();
+    let private = s.paste_private(red.clone()).unwrap();
+    assert_ne!(private, empty);
+    assert!(current(&s).private);
+    s.undo();
+    s.select_layer(empty);
+    let cleared = s.paste_private(red.clone()).unwrap();
+    s.clear_layer();
+    assert_eq!(cleared, s.paste_private(blue.clone()).unwrap());
+    s.undo();
+    assert_eq!(s.paste(blue.clone()), Some(cleared));
+    assert!(current(&s).private);
+    // a locked empty layer stays as it is
+    let locked = s.add_layer();
+    assert!(s.set_layer_locked(locked, true));
+    assert_ne!(s.paste(red.clone()), Some(locked));
+    // a copy of what is selected put back always gets a layer of its own
+    let empty = s.add_layer();
+    assert_ne!(s.paste_from_selection(red), Some(empty));
+}
+
 /// Layers lifted out of one artwork drop into another with their settings, masks, clipping and
 /// groups, and their pixels as they were.
 #[test]
@@ -26936,7 +27024,7 @@ fn layers_dropped_into_another_artwork_come_as_they_were() {
     assert_eq!(pixel(&b, 90, 10), [0, 255, 0, 255]);
 
     // one undo step takes them all out; redone they are back with their pixels
-    assert_eq!(b.undo().as_deref(), Some("insert layers"));
+    assert_eq!(b.undo().as_deref(), Some("Imported Image"));
     assert_eq!(b.layers(), before);
     assert_eq!(pixel(&b, 90, 10), [255, 255, 255, 255]);
     assert!(b.redo().is_some());
