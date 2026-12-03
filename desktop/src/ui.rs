@@ -2153,7 +2153,8 @@ impl Interface {
     /// `held` let go at window point `at`: over a row of the layers panel next to it (back among
     /// their own rows, moved there); over another artwork's canvas above its current layer, one
     /// ready to transform as a picture brought in is; over the canvas they came from, copied to
-    /// the top.
+    /// the top. Brought into another artwork, the import card shows the top one's name with its
+    /// check as they land.
     fn drop_held(&mut self, session: &CanvasSession, held: &crate::held_layers::Held, at: egui::Pos2) {
         let same = held.from.is_some() && held.from == self.artwork_dir;
         if same && let Some(place) = self.layers.drop_at(session, Some(held.layer), at) {
@@ -2172,6 +2173,12 @@ impl Interface {
         if session.drop_layers(Arc::clone(&held.bundle), place).is_none() {
             crate::files::no_room(session);
             return;
+        }
+        if !same && !self.export_card.busy() {
+            // in already: the pie full with its check at once
+            let name = held.bundle.name();
+            let card = self.export_card.start_importing(|| 1.0, Box::new(move || Some(("Importing", name.clone()))));
+            card.ended(true);
         }
         if place == procraft_core::LayerDrop::AboveCurrent && held.items == 1 {
             self.toggle_transform(session);
@@ -5185,5 +5192,60 @@ mod tests {
             assert!(left.upgrade().is_none(), "round {round}: the artwork left is still held");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Layers held from another artwork and let go over this one's canvas land above its current
+    /// layer with the import card up, its name the top one's; one comes ready to move (Transform
+    /// on), several don't, as several pictures brought in at once don't.
+    #[test]
+    fn layers_brought_in_from_another_artwork_show_the_import_card_and_one_comes_ready_to_move() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else { return };
+        let other = CanvasSession::new(400, 300);
+        other.set_display_scale(1.0);
+        other.use_gpu(w.gpu.clone());
+        other.show_in(w.size.x as u32, w.size.y as u32);
+        let mut rgba = vec![0u8; 400 * 300 * 4];
+        for y in 100..150 {
+            for x in 50..120 {
+                rgba[(y * 400 + x) * 4..][..4].copy_from_slice(&[200, 0, 0, 255]);
+            }
+        }
+        let red = other.paste(procraft_core::ThumbnailImage { width: 400, height: 300, rgba }).unwrap();
+        assert!(other.rename_layer(red, "Red block".to_owned()));
+        let mid = w.ui.canvas_rect.center();
+        let held = |id| {
+            crate::held_layers::Held::new(
+                other.lift_layers(id).unwrap(),
+                id,
+                Some("elsewhere".to_owned()),
+                None,
+                vec2(10.0, 10.0),
+            )
+        };
+        let one = held(red);
+        let before = w.session.layers().len();
+        w.ui.drop_held(&w.session, &one, mid);
+        assert_eq!(w.session.layers().len(), before + 1);
+        assert_eq!(w.session.layers()[0].name, "Red block");
+        assert!(w.ui.export_card.busy(), "the import card is up");
+        assert!(w.ui.transform.on, "one layer comes ready to move");
+        // the card shows its check and goes
+        let since = std::time::Instant::now();
+        while w.ui.export_card.busy() && since.elapsed() < std::time::Duration::from_secs(5) {
+            w.frame();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!w.ui.export_card.busy(), "the import card went");
+        // two layers at once: the move under way is kept, and they land without Transform
+        let blue = other
+            .paste(procraft_core::ThumbnailImage { width: 400, height: 300, rgba: [0, 0, 200, 255].repeat(400 * 300) })
+            .unwrap();
+        assert!(other.select_layer(blue) && other.pick_layer(red));
+        let two = held(blue);
+        assert_eq!(two.items, 2);
+        w.ui.drop_held(&w.session, &two, mid);
+        assert_eq!(w.session.layers().len(), before + 3);
+        assert!(!w.ui.transform.on, "several land as they are");
+        assert!(w.ui.export_card.busy());
     }
 }

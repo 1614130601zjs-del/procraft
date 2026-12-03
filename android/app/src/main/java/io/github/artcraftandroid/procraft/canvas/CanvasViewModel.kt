@@ -10473,7 +10473,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * The layers held let go at [at] in the window. Over a row of the layers panel they go next to
      * it (back among their own rows, moved there); over another artwork's canvas, above its current
      * layer, one ready to transform as a picture brought in is; over the canvas they came from,
-     * copied to the top. Anywhere else (the gallery) they go nowhere.
+     * copied to the top. Anywhere else (the gallery) they go nowhere. Brought into another artwork,
+     * the import card shows the top one's name with its check as they land.
      */
     fun dropHeld(at: Offset) {
         val h = heldLayers ?: return
@@ -10500,8 +10501,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
             refresh()
             if (layersShown) refreshThumbnails()
+            if (!same) showBroughtIn(h.name)
             if (place == io.github.artcraftandroid.procraft.core.LayerDrop.AboveCurrent && h.items == 1) toggleTransform()
         }
+    }
+
+    /**
+     * The import card over layers brought in from another artwork: [name] under "Importing", the
+     * pie full with its check at once (they are in already), gone after a moment as an import's is.
+     */
+    private fun showBroughtIn(name: String) {
+        if (importBusy || exportShown != null) return
+        viewModelScope.launch { withImportCard(name) {} }
     }
 
     /** The layers held let go of where they can't land (the finger taken away by the system). */

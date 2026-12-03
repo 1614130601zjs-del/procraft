@@ -994,6 +994,17 @@ final class CanvasModel {
         }
     }
 
+    /// The import card over layers brought in from another artwork: `name` under "Importing", the
+    /// pie full with its check at once (they are in already), gone after a moment as an import's is.
+    func showBroughtIn(_ name: String) {
+        guard importShown == nil, exportShown == nil else { return }
+        importCancelled = false
+        importShown = ProgressShown(progress: 1, done: true, detail: name)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            self?.importShown = nil
+        }
+    }
+
     /// A brush or set file from elsewhere: read off the main thread, it joins the library and its
     /// set is shown.
     func importBrushes(from url: URL, then: (() -> Void)? = nil) {

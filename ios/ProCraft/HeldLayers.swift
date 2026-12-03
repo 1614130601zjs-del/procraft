@@ -151,6 +151,9 @@ final class HeldLayers: NSObject, UIGestureRecognizerDelegate {
         }
         canvas.refresh()
         canvas.refreshThumbnails()
+        if !same {
+            canvas.showBroughtIn(held.bundle.name())
+        }
         if place == .aboveCurrent, held.items == 1 {
             canvas.toggleTransform()
         }

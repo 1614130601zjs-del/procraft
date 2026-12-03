@@ -26948,29 +26948,31 @@ fn layers_dropped_into_another_artwork_come_as_they_were() {
     assert_eq!(pixels(&a, blue), theirs[1]);
 }
 
-/// Layers from a canvas of another size: what is painted of them, together, centred and scaled down
-/// to fit if larger; a layer dropped on a row goes next to it.
+/// Layers from a canvas of another size: the canvas they came from centred and scaled down to fit
+/// if larger, what is painted keeping its place on it; a layer dropped on a row goes next to it.
 #[test]
 fn layers_from_a_canvas_of_another_size_are_centred_and_fitted_together() {
     use crate::LayerDrop;
     let Some(a) = session(200, 200) else { return };
-    // a red block at the top left and a blue one at the bottom right: together 180 × 180
+    // a red block at the top left and a blue one at the bottom right
     let red = a.paste(block(200, (10, 10, 30, 30), [255, 0, 0, 255])).unwrap();
     let blue = a.paste(block(200, (170, 170, 190, 190), [0, 0, 255, 255])).unwrap();
     assert!(a.pick_layer(red));
     let bundle = a.lift_layers(blue).unwrap();
     let Some(b) = session(90, 90) else { return };
     b.drop_layers(bundle.clone(), LayerDrop::AboveCurrent).unwrap();
-    // halved: the red block at 0..10, the blue at 80..90, the two still apart as they were
+    // the 200 × 200 canvas at × 0.45: the red block at 4..13, the blue at 76..85 (each pixel the
+    // nearest of the 200's), each as far in from the canvas's corner as it was
     let layers = b.layers();
     let (b_blue, b_red) = (layers[0].id, layers[1].id);
     let painted = |id: u64| {
         let px = b.copy_layer_contents(id).unwrap();
         crate::layer_ops::painted_rect(&px.rgba, 90).map(|r| (r.x0, r.y0, r.x1, r.y1))
     };
-    assert_eq!(painted(b_red), Some((0, 0, 10, 10)));
-    assert_eq!(painted(b_blue), Some((80, 80, 90, 90)));
-    assert_eq!(pixel(&b, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(painted(b_red), Some((4, 4, 13, 13)));
+    assert_eq!(painted(b_blue), Some((76, 76, 85, 85)));
+    assert_eq!(pixel(&b, 8, 8), [255, 0, 0, 255]);
+    assert_eq!(pixel(&b, 2, 2), [255, 255, 255, 255]);
     // onto a bigger canvas they keep their size, in the middle
     let Some(c) = session(400, 400) else { return };
     let first = c.layers()[0].id;

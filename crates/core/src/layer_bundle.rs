@@ -89,9 +89,9 @@ impl LayerBundle {
     }
 }
 
-/// How a bundle's pixels go on a canvas: as they were on one the same size; from another size,
-/// what is painted of its layers (all of them together, so they stay in place on each other)
-/// centred, scaled down to fit if it is larger.
+/// How a bundle's pixels go on a canvas: as they were on one the same size; from another size, as
+/// a picture of the whole canvas they came from would be brought in: centred, scaled down to fit
+/// if it is larger, so what is painted keeps its place on it (and the layers theirs on each other).
 #[derive(Clone, Copy, Debug)]
 struct Fit {
     /// The canvas it goes on.
@@ -107,20 +107,12 @@ impl Fit {
         if (bundle.width, bundle.height) == (width, height) {
             return Fit { width, height, moved: None };
         }
-        // a mask shows all of its layer but where it is painted dark: what is painted of the
-        // layers is what places them
-        let painted = bundle
-            .layers
-            .iter()
-            .filter(|l| l.kind == LayerKind::Paint)
-            .filter_map(|l| bundle.pixels.get(&l.id).map(|p| p.rect))
-            .reduce(IRect::union)
-            .unwrap_or_else(|| IRect::from_size(bundle.width, bundle.height));
-        let (w, h) = (painted.width().max(1) as f32, painted.height().max(1) as f32);
+        let whole = IRect::from_size(bundle.width, bundle.height);
+        let (w, h) = (whole.width().max(1) as f32, whole.height().max(1) as f32);
         let scale = (width as f32 / w).min(height as f32 / h).min(1.0);
         let (sw, sh) = ((w * scale).round().max(1.0) as i32, (h * scale).round().max(1.0) as i32);
         let at = ((width as i32 - sw) / 2, (height as i32 - sh) / 2);
-        Fit { width, height, moved: Some((painted, at, scale)) }
+        Fit { width, height, moved: Some((whole, at, scale)) }
     }
 
     /// Whether the layers are put somewhere else than they were (text and plugins' items, laid out
@@ -249,9 +241,10 @@ impl CanvasSession {
 
     /// `bundle`'s layers dropped here at `place` as one undo step: copies with their settings
     /// (blend mode, opacity, masks, clipping, names, a group with what is in it) and pixels. From a
-    /// canvas of another size, what is painted of them is centred, scaled down to fit if it is
-    /// larger, all of them alike (text and plugins' layers then come as ordinary ones). They become
-    /// what is chosen, the top one current; returns its id. None if there is no room for them.
+    /// canvas of another size, the canvas they came from is centred, scaled down to fit if it is
+    /// larger, and what is painted of them keeps its place on it (text and plugins' layers then
+    /// come as ordinary ones). They become what is chosen, the top one current; returns its id.
+    /// None if there is no room for them.
     pub fn drop_layers(&self, bundle: Arc<LayerBundle>, place: LayerDrop) -> Option<u64> {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -335,36 +328,54 @@ mod tests {
     }
 
     #[test]
-    fn from_a_bigger_canvas_what_is_painted_is_centred_and_fitted_for_all_alike() {
+    fn from_a_bigger_canvas_the_whole_canvas_is_fitted_and_what_is_painted_keeps_its_place() {
         let [a, b, mask]: [Layer; 3] = layers(3).try_into().unwrap();
         let mask = Layer { kind: LayerKind::Mask, parent: Some(b.id), ..mask };
-        // two layers painted in opposite corners of a 400 × 200 canvas: together 300 × 100
+        // two layers painted on a 400 × 200 canvas, one near its left, one near its bottom right;
+        // the mask dark on the canvas's left half
         let left = part(IRect::new(50, 50, 100, 100), [255, 0, 0, 255]);
         let right = part(IRect::new(300, 100, 350, 150), [0, 0, 255, 255]);
-        let dark = part(IRect::new(0, 0, 400, 200), [0, 0, 0, 255]);
+        let dark = part(IRect::new(0, 0, 200, 200), [0, 0, 0, 255]);
         let bundle = bundle(400, 200, vec![(a, Some(left)), (b, Some(right)), (mask, Some(dark))]);
         let fit = Fit::new(&bundle, 150, 150);
         assert!(fit.moves());
-        // halved to 150 × 50, centred: rows 50 to 100
+        // the 400 × 200 canvas fitted into 150 × 150: × 0.375, 150 × 75 from row 37
         let parts: Vec<&Part> = bundle.layers.iter().filter_map(|l| bundle.pixels.get(&l.id)).collect();
         let (r, _) = fit.place(Some(parts[0]), false).unwrap();
-        assert_eq!(r, IRect::new(0, 50, 25, 75));
+        assert_eq!(r, IRect::new(18, 55, 38, 75));
         let (r, _) = fit.place(Some(parts[1]), false).unwrap();
-        assert_eq!(r, IRect::new(125, 75, 150, 100));
-        // the mask: dark where its layers were placed, white around
+        assert_eq!(r, IRect::new(112, 74, 132, 94));
+        // the mask: dark where the canvas's left half was placed, white around and to its right
         let (r, m) = fit.place(Some(parts[2]), true).unwrap();
         assert_eq!(r, IRect::from_size(150, 150));
         assert_eq!(&m[(10 * 150 + 10) * 4..][..4], &[255; 4]);
         assert_eq!(&m[(60 * 150 + 10) * 4..][..4], &[0, 0, 0, 255]);
+        assert_eq!(&m[(60 * 150 + 120) * 4..][..4], &[255; 4]);
     }
 
     #[test]
-    fn from_a_smaller_canvas_it_keeps_its_size_in_the_middle() {
+    fn from_a_tall_canvas_onto_a_square_one_the_picture_is_scaled_as_a_whole() {
+        // a layer of a 2160 × 3840 canvas, painted across its lower middle, onto 2048 × 2048: the
+        // canvas fits at 2048 / 3840 (1152 wide, 448 in from each side), so what is painted is
+        // scaled by that much and stays low and in the middle
+        let l = layers(1).remove(0);
+        let b = bundle(2160, 3840, vec![(l, Some(part(IRect::new(350, 1700, 1730, 2900), [9, 9, 9, 9])))]);
+        let fit = Fit::new(&b, 2048, 2048);
+        let (r, _) = fit.place(b.pixels.values().next(), false).unwrap();
+        let k = 2048.0 / 3840.0;
+        let near = |got: i32, want: f32| (got as f32 - want).abs() <= 1.0;
+        assert!(near(r.x0, 448.0 + 350.0 * k) && near(r.x1, 448.0 + 1730.0 * k), "{r:?}");
+        assert!(near(r.y0, 1700.0 * k) && near(r.y1, 2900.0 * k), "{r:?}");
+    }
+
+    #[test]
+    fn from_a_smaller_canvas_it_keeps_its_size_and_its_place_on_the_canvas_in_the_middle() {
         let l = layers(1).remove(0);
         let b = bundle(10, 10, vec![(l, Some(part(IRect::new(2, 2, 6, 4), [1, 2, 3, 4])))]);
         let fit = Fit::new(&b, 100, 100);
         let (r, rgba) = fit.place(b.pixels.values().next(), false).unwrap();
-        assert_eq!(r, IRect::new(48, 49, 52, 51));
+        // the 10 × 10 canvas at 45..55, its painted part 2 in from its corner
+        assert_eq!(r, IRect::new(47, 47, 51, 49));
         assert!(rgba.chunks(4).all(|p| p == [1, 2, 3, 4]));
     }
 
