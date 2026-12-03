@@ -265,20 +265,25 @@ impl Default for WindowWatch {
     }
 }
 
+/// Whether a window filling its screen keeps its drawing a pixel short of it (Windows: see
+/// `pen::system::full_screen_client`), so that no graphics driver takes the screen for it alone.
+const KEPT_SHORT: bool = cfg!(windows);
+
 impl WindowWatch {
-    /// The window is `full_screen` or not, `size` pixels: a line for the log if that changed. (The
-    /// window starts as a window.)
-    pub fn full_screen(&mut self, full_screen: bool, size: (u32, u32)) -> Option<String> {
+    /// The window is `full_screen` or not, its drawing `size` pixels, on a screen as many pixels as
+    /// `screen` says (asked only if that changed; none if the system doesn't say): a line for the
+    /// log if that changed, and whether it is a warning. (The window starts as a window.)
+    pub fn full_screen(
+        &mut self,
+        full_screen: bool,
+        size: (u32, u32),
+        screen: impl FnOnce() -> Option<(u32, u32)>,
+    ) -> Option<(String, bool)> {
         if full_screen == self.full_screen {
             return None;
         }
         self.full_screen = full_screen;
-        let (width, height) = size;
-        Some(if full_screen {
-            format!("the window went full screen ({width}×{height})")
-        } else {
-            format!("the window left full screen ({width}×{height})")
-        })
+        Some(full_screen_said(full_screen, size, screen(), KEPT_SHORT))
     }
 
     /// The system counts the window as `occluded` (hidden) or as shown again, at `now`: whether a
@@ -293,6 +298,70 @@ impl WindowWatch {
             format!("{what}{end}")
         });
         (!occluded, line)
+    }
+}
+
+/// The log's line for the window gone `full_screen` or back, its drawing `size` pixels on a screen
+/// `screen` pixels, and whether it is a warning: filling its screen where its drawing is to be kept
+/// a pixel short of it (`kept_short`) but covers all of it, a graphics driver may take the screen for
+/// it alone (exclusive full screen, as AMD's Vulkan driver does on its own), and screenshots come
+/// out black and dialogs open unseen behind it, the window waiting on them.
+fn full_screen_said(
+    full_screen: bool,
+    size: (u32, u32),
+    screen: Option<(u32, u32)>,
+    kept_short: bool,
+) -> (String, bool) {
+    let (width, height) = size;
+    if !full_screen {
+        return (format!("the window left full screen ({width}×{height})"), false);
+    }
+    let Some((screen_width, screen_height)) = screen else {
+        return (format!("the window went full screen ({width}×{height})"), false);
+    };
+    let line = format!("the window went full screen ({width}×{height} of its screen's {screen_width}×{screen_height})");
+    if kept_short && size == (screen_width, screen_height) {
+        let why = "its drawing covers the whole screen, which a graphics driver may take for it alone \
+                   (screenshots black, dialogs unseen behind it)";
+        return (format!("{line}: {why}"), true);
+    }
+    (line, false)
+}
+
+/// A dialog the window owns (a file dialog, a message) open over it: the window waits on it,
+/// disabled (as Windows leaves a dialog's owner) until it closes. Noted for the log, as one that
+/// opens unseen (behind a window filling its screen) keeps the window waiting with nothing to say
+/// why but a long frame.
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct DialogWatch {
+    /// When the one open opened, and whether the window filled its screen then.
+    open: Option<(Instant, bool)>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl DialogWatch {
+    pub const fn new() -> DialogWatch {
+        DialogWatch { open: None }
+    }
+
+    /// The window is `enabled` again or disabled at `now`, `full_screen` or not: a line for the log
+    /// if a dialog opened or closed.
+    pub fn enabled(&mut self, enabled: bool, now: Instant, full_screen: bool) -> Option<String> {
+        match (enabled, self.open) {
+            (false, None) => {
+                self.open = Some((now, full_screen));
+                let over = if full_screen { "the window filling its screen" } else { "the window" };
+                Some(format!("a dialog opened over {over}: the window waits on it"))
+            }
+            (true, Some((opened, full_screen))) => {
+                self.open = None;
+                let took = now.saturating_duration_since(opened).as_secs_f32();
+                let over = if full_screen { " (the window filling its screen)" } else { "" };
+                Some(format!("the dialog closed after {took:.1} s{over}"))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -465,13 +534,70 @@ mod tests {
         assert!(watch.occluded(true, start + Duration::from_secs(61)).1.is_some());
     }
 
-    /// Full screen entered and left are logged once each, with the window's size.
+    /// Full screen entered and left are logged once each, with the window's size and its screen's.
     #[test]
     fn full_screen_entered_and_left_are_logged_once_each() {
         let mut watch = WindowWatch::default();
-        assert_eq!(watch.full_screen(false, (1440, 900)), None);
-        assert_eq!(watch.full_screen(true, (2560, 1440)).as_deref(), Some("the window went full screen (2560×1440)"));
-        assert_eq!(watch.full_screen(true, (2560, 1440)), None);
-        assert_eq!(watch.full_screen(false, (1440, 900)).as_deref(), Some("the window left full screen (1440×900)"));
+        let screen = || Some((2560, 1440));
+        // the screen asked only as the window goes full screen or back
+        let unasked = || -> Option<(u32, u32)> { panic!("the screen asked with nothing changed") };
+        assert_eq!(watch.full_screen(false, (1440, 900), unasked), None);
+        let (line, _) = watch.full_screen(true, (2560, 1439), screen).expect("entered");
+        assert_eq!(line, "the window went full screen (2560×1439 of its screen's 2560×1440)");
+        assert_eq!(watch.full_screen(true, (2560, 1439), unasked), None);
+        let left = watch.full_screen(false, (1440, 900), screen);
+        assert_eq!(left, Some(("the window left full screen (1440×900)".to_owned(), false)));
+        // a screen the system doesn't say: the window's size alone
+        let mut watch = WindowWatch::default();
+        let entered = watch.full_screen(true, (1920, 1080), || None);
+        assert_eq!(entered, Some(("the window went full screen (1920×1080)".to_owned(), false)));
+    }
+
+    /// Filling its screen on Windows, a window whose drawing covers all of the screen (a pixel short
+    /// of it, as `pen::system` keeps it, is not) is warned of: a graphics driver may take the screen
+    /// for it alone, as AMD's Vulkan driver did (a 1920×1080 drawing on a 1920×1080 screen: the export
+    /// dialog never showed, the window waiting on it two minutes). Where the drawing isn't kept short
+    /// (a Mac's own full screen covers its screen) nothing is.
+    #[test]
+    fn a_full_screen_drawing_covering_its_whole_screen_is_warned_of_where_it_is_kept_short() {
+        let screen = Some((1920, 1080));
+        let (line, warned) = full_screen_said(true, (1920, 1080), screen, true);
+        assert!(warned, "{line}");
+        assert!(line.starts_with("the window went full screen (1920×1080 of its screen's 1920×1080): "), "{line}");
+        assert!(line.contains("dialogs unseen"), "{line}");
+        // a pixel short: as it is to be
+        assert!(!full_screen_said(true, (1920, 1079), screen, true).1);
+        // a scaled screen whose size the window's doesn't match either way
+        assert!(!full_screen_said(true, (2560, 1439), Some((2560, 1440)), true).1);
+        // not kept short (a Mac), or leaving, or no screen said: never warned
+        assert!(!full_screen_said(true, (1920, 1080), screen, false).1);
+        assert!(!full_screen_said(false, (1920, 1080), screen, true).1);
+        assert!(!full_screen_said(true, (1920, 1080), None, true).1);
+        // the window as it runs on Windows keeps it short
+        assert_eq!(KEPT_SHORT, cfg!(windows));
+    }
+
+    /// A dialog over the window is logged as it opens, with whether the window filled its screen,
+    /// and as it closes, with how long the window waited on it; the window enabled or disabled again
+    /// as it was says nothing.
+    #[test]
+    fn a_dialog_over_the_window_is_logged_as_it_opens_and_closes_with_its_wait() {
+        let start = Instant::now();
+        let mut watch = DialogWatch::default();
+        assert_eq!(watch.enabled(true, start, false), None);
+        let opened = watch.enabled(false, start, true);
+        assert_eq!(
+            opened.as_deref(),
+            Some("a dialog opened over the window filling its screen: the window waits on it")
+        );
+        assert_eq!(watch.enabled(false, start + Duration::from_secs(1), true), None);
+        let closed = watch.enabled(true, start + Duration::from_millis(123_520), false);
+        assert_eq!(closed.as_deref(), Some("the dialog closed after 123.5 s (the window filling its screen)"));
+        assert_eq!(watch.enabled(true, start, false), None);
+        // as a window
+        let opened = watch.enabled(false, start, false);
+        assert_eq!(opened.as_deref(), Some("a dialog opened over the window: the window waits on it"));
+        let closed = watch.enabled(true, start + Duration::from_millis(5240), false);
+        assert_eq!(closed.as_deref(), Some("the dialog closed after 5.2 s"));
     }
 }

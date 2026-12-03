@@ -800,7 +800,10 @@ mod system {
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, FillRect, GetMonitorInfoW, GetStockObject, GetWindowDC, HBRUSH, MONITOR_DEFAULTTONEAREST,
+        MONITORINFO, MonitorFromWindow, ReleaseDC,
+    };
     use windows::Win32::UI::Controls::{
         FEEDBACK_PEN_BARRELVISUALIZATION, FEEDBACK_PEN_DOUBLETAP, FEEDBACK_PEN_PRESSANDHOLD, FEEDBACK_PEN_RIGHTTAP,
         FEEDBACK_PEN_TAP, POINTER_DEVICE_INFO, POINTER_DEVICE_TYPE, POINTER_DEVICE_TYPE_INTEGRATED_PEN,
@@ -811,9 +814,10 @@ mod system {
         POINTER_PEN_INFO,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, MINMAXINFO, POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, RemovePropW,
-        SetPropW, SetWindowLongPtrW, WM_ACTIVATE, WM_DESTROY, WM_ENDSESSION, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
+        CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetWindowRect, MINMAXINFO, NCCALCSIZE_PARAMS,
+        POINTER_INPUT_TYPE, PT_PEN, PT_TOUCH, RemovePropW, SetPropW, SetWindowLongPtrW, WM_ACTIVATE, WM_DESTROY,
+        WM_ENABLE, WM_ENDSESSION, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE,
+        WM_NCPAINT, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WNDPROC,
     };
     use windows::core::{PCWSTR, w};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -854,8 +858,43 @@ mod system {
     /// The window fills its screen (F11).
     static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
 
+    /// The dialog open over the window, if one is, for the log.
+    static DIALOG: Mutex<crate::window_watch::DialogWatch> = Mutex::new(crate::window_watch::DialogWatch::new());
+
     pub fn set_full_screen(on: bool) {
         FULL_SCREEN.store(on, Ordering::Relaxed);
+    }
+
+    /// The client area (what the GPU draws into) of a window filling its screen whose client would
+    /// be `client`: a pixel short of its bottom. A window whose drawing covers its whole screen is
+    /// handed the screen itself, by the graphics driver (exclusive full screen, as Vulkan and
+    /// OpenGL drivers do on their own) or by Windows (independent flip): screenshots of it come out
+    /// black, and the file dialogs, which take the screen back from it, flicker or don't show. A
+    /// pixel short, it stays a window the desktop composes, as the window does unmaximised.
+    pub(super) fn full_screen_client(client: RECT) -> RECT {
+        RECT { bottom: (client.bottom - 1).max(client.top), ..client }
+    }
+
+    /// The strip of a pixel at the bottom of a window filling its screen, outside its client area:
+    /// painted black, as nothing else paints it.
+    fn paint_strip(hwnd: HWND) {
+        let mut window = RECT::default();
+        // SAFETY: the window is this thread's own; `window` is a rectangle to fill
+        if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() {
+            return;
+        }
+        let (width, height) = (window.right - window.left, window.bottom - window.top);
+        // SAFETY: the window's own device context, given back below
+        let dc = unsafe { GetWindowDC(Some(hwnd)) };
+        if dc.0.is_null() {
+            return;
+        }
+        let strip = RECT { left: 0, top: height - 1, right: width, bottom: height };
+        // SAFETY: a stock brush (never freed) over a rectangle of the window's own context
+        unsafe {
+            FillRect(dc, &strip, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+            ReleaseDC(Some(hwnd), dc);
+        }
     }
 
     /// The whole of the screen `hwnd` is on (most of it, if it spans more than one), the task bar's
@@ -969,6 +1008,16 @@ mod system {
         if msg == WM_ENDSESSION && wparam.0 != 0 {
             crate::startup::gpu_ended();
         }
+        // a dialog of the window's (a file dialog, a message) opening over it disables it until it
+        // closes: logged, as one opened unseen (behind the window filling its screen) keeps the
+        // window waiting with nothing but a long frame to say why
+        if msg == WM_ENABLE {
+            let (enabled, now, full_screen) =
+                (wparam.0 != 0, std::time::Instant::now(), FULL_SCREEN.load(Ordering::Relaxed));
+            if let Some(line) = DIALOG.lock().ok().and_then(|mut d| d.enabled(enabled, now, full_screen)) {
+                log::info!("{line}");
+            }
+        }
         // filling its screen, the window may be as big as all of it, maximised too: Windows would
         // keep it to the screen less the task bar, and the task bar's strip would show black
         if msg == WM_GETMINMAXINFO && FULL_SCREEN.load(Ordering::Relaxed) {
@@ -981,6 +1030,29 @@ mod system {
                 sizes.ptMaxTrackSize = size;
                 return LRESULT(0);
             }
+        }
+        // filling its screen, its client area stops a pixel short of the screen's bottom (see
+        // `full_screen_client`), what winit worked out for it a pixel shorter
+        if msg == WM_NCCALCSIZE && FULL_SCREEN.load(Ordering::Relaxed) {
+            let result = to_winit(hwnd, msg, wparam, lparam);
+            // SAFETY: with `wparam` set the message's `lparam` is the sizes being worked out, the
+            // client's first; without, the window's rectangle to make its client's
+            let client = unsafe {
+                if wparam.0 != 0 {
+                    (lparam.0 as *mut NCCALCSIZE_PARAMS).as_mut().and_then(|p| p.rgrc.first_mut())
+                } else {
+                    (lparam.0 as *mut RECT).as_mut()
+                }
+            };
+            if let Some(client) = client {
+                *client = full_screen_client(*client);
+            }
+            return result;
+        }
+        if msg == WM_NCPAINT && FULL_SCREEN.load(Ordering::Relaxed) {
+            let result = to_winit(hwnd, msg, wparam, lparam);
+            paint_strip(hwnd);
+            return result;
         }
         // the pen's gestures, as the window's property has them (a system that asks)
         if msg == WM_TABLET_QUERYSYSTEMGESTURESTATUS {
@@ -1080,6 +1152,20 @@ mod system {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Filling its screen, the window's client (the GPU's surface) stops a pixel short of the
+    /// screen's bottom, so it is never handed the screen as its own (screenshots black, dialogs
+    /// unseen); a client no taller than that keeps no height below nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_full_screen_window_draws_a_pixel_short_of_its_screens_bottom() {
+        use windows::Win32::Foundation::RECT;
+        let screen = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let client = system::full_screen_client(screen);
+        assert_eq!((client.left, client.top, client.right, client.bottom), (-1920, 0, 0, 1079));
+        let flat = system::full_screen_client(RECT { left: 0, top: 5, right: 10, bottom: 5 });
+        assert_eq!((flat.top, flat.bottom), (5, 5));
+    }
 
     #[test]
     fn a_barrel_button_counts_once_each_time_it_goes_down() {

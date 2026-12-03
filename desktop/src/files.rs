@@ -794,7 +794,13 @@ pub fn dialogs_over(window: &Arc<winit::window::Window>) {
 /// thread could wait on that thread while it waits on the dialog.
 #[cfg(windows)]
 fn dialog_parent() -> Option<&'static winit::window::Window> {
-    DIALOG_PARENT.get().filter(|(_, thread)| *thread == std::thread::current().id()).map(|(window, _)| &**window)
+    let (window, thread) = DIALOG_PARENT.get()?;
+    if *thread != std::thread::current().id() {
+        // unowned, it may open behind the window (full screen most of all): said, to be found
+        log::warn!("a dialog opened off the window's thread belongs to no window");
+        return None;
+    }
+    Some(&**window)
 }
 
 /// A file dialog. On Windows it belongs to the app's window, so it opens in front of it (full
@@ -1256,6 +1262,51 @@ fn seed() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every file dialog and message box the app opens is made by `dialog()` or `message()`, so
+    /// each belongs to the app's window: opened from anywhere else (an export's Save dialog in
+    /// full screen above all), one could open behind the window, unseen, the app waiting on it.
+    #[test]
+    fn every_dialog_is_made_where_it_is_given_the_window() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src];
+        let mut made = Vec::new();
+        while let Some(at) = files.pop() {
+            for entry in std::fs::read_dir(&at).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    files.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                // the app's code, not its tests (this one names them)
+                let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or("");
+                for (n, line) in code.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    let names = ["FileDialog::new", "MessageDialog::new", "AsyncFileDialog", "AsyncMessageDialog"];
+                    if names.iter().any(|name| code.contains(name)) {
+                        made.push(format!("{}:{}", path.file_name().unwrap().to_string_lossy(), n + 1));
+                    }
+                }
+            }
+        }
+        made.sort();
+        // the two in this file: `dialog()`'s and `message()`'s
+        assert_eq!(made.len(), 2, "{made:?}");
+        assert!(made.iter().all(|m| m.starts_with("files.rs:")), "{made:?}");
+        let here = include_str!("files.rs").replace("\r\n", "\n");
+        for (made_by, name) in [
+            ("pub fn dialog() -> FileDialog {", "FileDialog::new()"),
+            ("fn message() -> MessageDialog {", "MessageDialog::new()"),
+        ] {
+            let body = here.split(made_by).nth(1).expect(made_by);
+            let body = &body[..body.find("\n}").expect("its end")];
+            assert!(body.contains(name) && body.contains(".set_parent(window)"), "{made_by}");
+        }
+    }
 
     /// A file made copied where the person picks is there whole, or not at all: a copy that can't
     /// be put in place leaves nothing begun beside it (it wrote straight over the place before,

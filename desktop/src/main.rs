@@ -596,7 +596,15 @@ fn toggle_full_screen(window: &Window, maximised_before: &mut bool) {
         window.set_maximized(false);
     }
     pen::set_full_screen(true);
-    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+    window.set_fullscreen(Some(full_screen_mode()));
+}
+
+/// How the window fills its screen: borderless, a window over the desktop on the screen it is on,
+/// never exclusive (which changes the screen's mode, takes it from the desktop, and leaves
+/// screenshots black and dialogs unseen). On Windows its client area also stops a pixel short of
+/// the screen's bottom, so no driver makes it exclusive of its own accord (`pen::system`).
+fn full_screen_mode() -> winit::window::Fullscreen {
+    winit::window::Fullscreen::Borderless(None)
 }
 
 /// Tap Assistance holds a finger's touch where it landed this long.
@@ -865,11 +873,18 @@ impl ApplicationHandler for App {
             return;
         }
         // the window gone full screen or back, by its key or the system's own (a Mac's green
-        // button): logged
+        // button): logged with its screen's size, a drawing that covers all of it on Windows warned
+        // of (see `window_watch::full_screen_said`)
         if let Some(screen) = &self.screen {
             let size = screen.window.inner_size();
-            if let Some(line) = self.window_watch.full_screen(screen.window.fullscreen().is_some(), size.into()) {
-                log::info!("{line}");
+            let full_screen = screen.window.fullscreen().is_some();
+            let screen_size = || screen.window.current_monitor().map(|m| m.size().into());
+            if let Some((line, warned)) = self.window_watch.full_screen(full_screen, size.into(), screen_size) {
+                if warned {
+                    log::warn!("{line}");
+                } else {
+                    log::info!("{line}");
+                }
             }
         }
         // the window's close went on with once the artwork was left without saving
@@ -1977,6 +1992,13 @@ mod tests {
         // the gallery: its title once, nothing to look at again
         assert_eq!(title.gallery(), Some("ProCraft"));
         assert_eq!(title.gallery(), None);
+    }
+
+    /// F11 (and Alt+Enter) fill the screen borderless on the screen the window is on, never in
+    /// exclusive full screen.
+    #[test]
+    fn full_screen_is_borderless_never_exclusive() {
+        assert!(matches!(super::full_screen_mode(), winit::window::Fullscreen::Borderless(None)));
     }
 
     #[test]
