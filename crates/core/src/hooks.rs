@@ -137,6 +137,10 @@ pub(crate) struct Hooks {
     canvases: Mutex<Vec<(String, std::sync::Weak<crate::PluginCanvas>)>>,
     /// Counts the plugins coming on and off and their controls changing.
     generation: std::sync::atomic::AtomicU64,
+    /// The version 2 plugins running (`plugin_host.rs`), each on a thread of its own.
+    v2: Mutex<Vec<Arc<crate::plugin_host::HostShared>>>,
+    /// The events any of them subscribed to, as bits: all a change with none listening pays for.
+    v2_events: AtomicU64,
 }
 
 impl std::fmt::Debug for Hooks {
@@ -316,19 +320,24 @@ impl Hooks {
         }
     }
 
-    /// Whether a plugin is on `hook`, an event's (see [`Hooks::tell`]).
+    /// Whether a plugin is on `hook`, an event's (see [`Hooks::tell`]): a version 2 plugin
+    /// subscribed to it too.
     pub(crate) fn listens(&self, hook: Hook) -> bool {
-        self.has(hook)
+        self.has(hook) || v2_event(hook).is_some_and(|event| self.v2_listens(event))
     }
 
     /// Tells the plugins on `hook` (`stroke_kept` or `layer_added`) that it happened, on the artwork
     /// `session`: each acts as an action does, briefly. One that goes wrong comes off and says why.
+    /// The version 2 plugins subscribed to it are sent it, to take in turn.
     pub(crate) fn tell(&self, hook: Hook, session: Arc<CanvasSession>) {
         let kind = match hook {
             Hook::StrokeKept => 1,
             Hook::LayerAdded => 2,
             _ => return,
         };
+        if let Some(event) = v2_event(hook) {
+            self.post_v2(event, &serde_json::json!({}));
+        }
         if !self.has(hook) {
             return;
         }
@@ -1245,6 +1254,106 @@ impl Hooks {
     /// What stopped since this was last asked.
     pub(crate) fn take_stopped(&self) -> Vec<(String, Stop)> {
         std::mem::take(&mut self.working().stopped)
+    }
+
+    fn v2_list(&self) -> MutexGuard<'_, Vec<Arc<crate::plugin_host::HostShared>>> {
+        self.v2.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Something about the plugins changed: what they answered before may not be what they answer now.
+    pub(crate) fn bump(&self) {
+        self.changed();
+    }
+
+    /// The plugins whose code runs, of either version, by id, each once, in id order.
+    pub(crate) fn running_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.working().on.iter().map(|p| p.id.clone()).collect();
+        ids.extend(self.v2_list().iter().map(|h| h.id.clone()));
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// The version 2 plugins running.
+    pub(crate) fn v2_hosts(&self) -> Vec<Arc<crate::plugin_host::HostShared>> {
+        self.v2_list().clone()
+    }
+
+    /// Version 2 plugin `id`, if it runs.
+    pub(crate) fn v2_host(&self, id: &str) -> Option<Arc<crate::plugin_host::HostShared>> {
+        self.v2_list().iter().find(|h| h.id == id).cloned()
+    }
+
+    /// `host` is running, in place of any it was before.
+    pub(crate) fn put_on_v2(&self, host: Arc<crate::plugin_host::HostShared>) {
+        let mut list = self.v2_list();
+        for old in list.iter().filter(|h| h.id == host.id) {
+            old.stop();
+        }
+        list.retain(|h| h.id != host.id);
+        list.push(host);
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        drop(list);
+        self.v2_rehook();
+        self.changed();
+    }
+
+    /// Version 2 plugin `id` asked to stop and taken off; whether it ran.
+    pub(crate) fn take_off_v2(&self, id: &str) -> bool {
+        let mut list = self.v2_list();
+        let before = list.len();
+        for host in list.iter().filter(|h| h.id == id) {
+            host.stop();
+        }
+        list.retain(|h| h.id != id);
+        let ran = list.len() != before;
+        drop(list);
+        self.v2_rehook();
+        self.changed();
+        ran
+    }
+
+    /// `host` ended by itself (it stopped, `stop` saying why): off, if it is still the one running.
+    pub(crate) fn v2_ended(&self, host: &Arc<crate::plugin_host::HostShared>, stop: Option<Stop>) {
+        let mut list = self.v2_list();
+        let was = list.len();
+        list.retain(|h| !Arc::ptr_eq(h, host));
+        let ran = list.len() != was;
+        drop(list);
+        self.v2_rehook();
+        if let (true, Some(stop)) = (ran, stop) {
+            self.note_stop(&mut self.working(), host.id.clone(), stop);
+        }
+    }
+
+    /// The events the version 2 plugins subscribed to, gathered again.
+    pub(crate) fn v2_rehook(&self) {
+        let bits = self.v2_list().iter().fold(0, |bits, h| bits | h.events());
+        self.v2_events.store(bits, Ordering::Relaxed);
+    }
+
+    /// Whether a version 2 plugin subscribed to `event`.
+    pub(crate) fn v2_listens(&self, event: crate::plugin_host::PluginEvent) -> bool {
+        self.v2_events.load(Ordering::Relaxed) & event.bit() != 0
+    }
+
+    /// `event` happened, with `fields`: sent to each version 2 plugin subscribed to it.
+    pub(crate) fn post_v2(&self, event: crate::plugin_host::PluginEvent, fields: &serde_json::Value) {
+        if !self.v2_listens(event) {
+            return;
+        }
+        for host in self.v2_hosts() {
+            host.post_event(event, fields);
+        }
+    }
+}
+
+/// The version 2 event a version 1 event hook is.
+fn v2_event(hook: Hook) -> Option<crate::plugin_host::PluginEvent> {
+    match hook {
+        Hook::StrokeKept => Some(crate::plugin_host::PluginEvent::StrokeEnd),
+        Hook::LayerAdded => Some(crate::plugin_host::PluginEvent::LayerAdd),
+        _ => None,
     }
 }
 

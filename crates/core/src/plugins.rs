@@ -16,6 +16,13 @@ use crate::hooks::Hooks;
 use crate::plugin_file::{self, Added, Manifest, Refusal, Replaced, Shape, Taken};
 use crate::plugin_run::{Hook, Running, Stop};
 
+#[cfg(test)]
+mod migrate_tests;
+mod v2;
+#[cfg(test)]
+mod v2_tests;
+pub use v2::{FULL_ACCESS_WARNING, PluginHeader, PluginPlatform, PluginRequest, PluginResponse, SafeModeOffer};
+
 /// A setting the app used to have and a plugin now brings: what it was kept under, as it started
 /// (a switch off is 0), and its name. Its value stays there for the plugin, whose control says so.
 struct Moved {
@@ -298,6 +305,11 @@ pub struct PluginInfo {
     /// controls), shown at the top of its card while it is on, before its features; none for a
     /// plugin written without features.
     pub top: Vec<PluginControl>,
+    /// The plugin interface its code is built against, version 2's (1: `procraft@1`, see
+    /// `docs/plugins/v2.md`); 0 for a version 1 plugin. A version 2 plugin's controls are its
+    /// settings and its actions its menu items, as it has them while it runs.
+    #[uniffi(default = 0)]
+    pub api: u32,
 }
 
 /// One of the features of a plugin made of several (interface 16), as its card shows it: its
@@ -627,6 +639,7 @@ fn from_file(manifest: Manifest) -> (PluginInfo, Shape) {
         permissions: manifest.permissions,
         features: Vec::new(),
         top: Vec::new(),
+        api: manifest.api,
     };
     (info, manifest.shape)
 }
@@ -866,6 +879,10 @@ fn move_chosen(store: &std::path::Path, to: &PluginInfo, replaced: &Replaced, fr
 
 /// What the offer says `manifest` can do.
 fn can_do(manifest: &Manifest) -> String {
+    // version 2: full trust
+    if manifest.api > 0 {
+        return v2::FULL_ACCESS_SENTENCE.to_owned();
+    }
     let filter = manifest.holds.contains(&PluginPart::Filter);
     let adds = filter.then_some(if manifest.shape.filters.len() > 1 {
         "This plugin adds filters to Adjustments, which change only the layer you use them on."
@@ -929,6 +946,11 @@ struct Listed {
     order: Vec<String>,
     /// That the order couldn't be kept has been said, since it last could be.
     order_unkept_said: bool,
+    /// The plugins from outside the app someone has on, held off while Restricted mode is on.
+    restricted_on: HashSet<String>,
+    /// The plugins the app comes with that someone imported a file of their own over: from outside
+    /// the app, for Restricted mode, until the app's own file is back.
+    imported_over: HashSet<String>,
 }
 
 impl Listed {
@@ -1030,6 +1052,18 @@ pub struct Plugins {
     controls_set: Mutex<Vec<PluginControl>>,
     /// The folders plugins name, and the work for them (interface 22).
     folders: Arc<crate::folders::Folders>,
+    /// Itself, for the version 2 plugins running to reach the app by.
+    me: std::sync::Weak<Plugins>,
+    /// The app's commands version 2 plugins ran, for the app to do on its next turn.
+    commands_queue: Mutex<Vec<crate::commands::AppCommand>>,
+    /// The app's way to do what only it can for plugins.
+    platform: Mutex<Option<v2::Platform>>,
+    /// The version 2 plugin whose panel shows, if one does.
+    v2_panel: Mutex<Option<Arc<crate::plugin_host::HostShared>>>,
+    /// Restricted mode: plugins from outside the app don't run.
+    restricted: std::sync::atomic::AtomicBool,
+    /// Safe mode's state.
+    safe: Mutex<v2::SafeMode>,
 }
 
 /// A plugin's panel open: whose, what it shows, and the copy of its code its touches go to (under a
@@ -1096,13 +1130,20 @@ impl Plugins {
             taken_on: HashSet::new(),
             order,
             order_unkept_said: false,
+            restricted_on: HashSet::new(),
+            imported_over: store.as_deref().map(v2::read_imported_over).unwrap_or_default(),
         };
         // what one here takes the place of goes, once, if it is still here
         if let Some(store) = &store {
             list.give_way(store);
         }
         let hooks = Arc::new(Hooks::kept_in(store.clone()));
-        Arc::new_cyclic(|me| Plugins {
+        let restricted = store.as_deref().and_then(v2::read_restricted).unwrap_or(false);
+        // the plugins running in the foreground when the app last ended, held until it asks
+        let live = store.as_deref().map(v2::read_live).unwrap_or_default();
+        let held: Vec<String> = live.iter().filter(|id| list.files.iter().any(|p| p.id == **id)).cloned().collect();
+        let safe = v2::SafeMode { offer: (!held.is_empty()).then_some(held), foreground: false, noted: live };
+        let plugins = Arc::new_cyclic(|me| Plugins {
             list: Mutex::new(list),
             folders: crate::folders::Folders::new(me.clone(), Arc::clone(&hooks)),
             hooks,
@@ -1110,7 +1151,18 @@ impl Plugins {
             panel: Mutex::new(None),
             artwork: Mutex::new(std::sync::Weak::new()),
             controls_set: Mutex::new(Vec::new()),
-        })
+            me: me.clone(),
+            commands_queue: Mutex::new(Vec::new()),
+            platform: Mutex::new(None),
+            v2_panel: Mutex::new(None),
+            restricted: std::sync::atomic::AtomicBool::new(restricted),
+            safe: Mutex::new(safe),
+        });
+        {
+            let mut list = plugins.listed();
+            plugins.hold_community(&mut list);
+        }
+        plugins
     }
 
     /// The folders plugins name (interface 22).
@@ -1173,8 +1225,13 @@ impl Plugins {
         }
         let mut failed = Vec::new();
         for (name, bytes, id, new) in taking {
+            // the app's own file: the app's again, if someone had imported another over it
+            let noted = self.note_import(bytes);
             if let Err(refusal) = self.take_in(bytes) {
                 log::warn!("{name}, which comes with the app, couldn't be added: {refusal:?}");
+                if let Some(noted) = noted {
+                    self.unnote_import(noted);
+                }
                 if new {
                     failed.push(id);
                 }
@@ -1198,6 +1255,13 @@ impl Plugins {
         if panel.as_ref().is_some_and(|open| open.id == id) {
             *panel = None;
         }
+        drop(panel);
+        // a version 2 plugin's thread asked to end, and its panel gone
+        if let Some(host) = self.hooks.v2_host(id) {
+            self.hooks.take_off_v2(id);
+            self.release_panel(&host);
+        }
+        self.note_live();
     }
 
     fn open_panel(&self) -> MutexGuard<'_, Option<OpenPanel>> {
@@ -1208,6 +1272,15 @@ impl Plugins {
     /// goes off, and says why.
     fn start(&self, plugin: &mut PluginInfo, shape: Option<&Shape>) {
         if !plugin.holds(PluginPart::Hooks) || !plugin.on {
+            return;
+        }
+        // held until the app asks whether to start with it off (safe mode)
+        if self.held_by_safe_mode(&plugin.id) {
+            return;
+        }
+        // version 2: on a thread of its own
+        if plugin.api > 0 {
+            self.start_v2(plugin);
             return;
         }
         // a plugin of features: each that is on, in a copy of its own
@@ -1280,6 +1353,7 @@ impl Plugins {
                         self.hooks.give_file(&plugin.id, None, at, Some(&bytes));
                     }
                 }
+                self.note_live();
             }
             Err(stop) => {
                 self.hooks.failed(&plugin.id, stop);
@@ -1544,6 +1618,7 @@ impl Plugins {
             }
             *artwork = Arc::downgrade(session);
         }
+        self.tell_opened(session);
         let kept = session.plugin_values();
         let mut list = self.listed();
         let Listed { files, shapes, .. } = &mut *list;
@@ -1595,7 +1670,8 @@ impl Plugins {
             .flat_map(|p| &p.controls)
             .filter(|c| !matches!(c, PluginControl::File { .. } | PluginControl::Folder { .. }));
         let values = values.map(|c| format!("{} {}", c.key(), c.kept()));
-        let flags = list.files.iter().map(|p| format!("{} {}", p.on_key, p.on));
+        // one Restricted mode holds off is kept as on, as it was, to start once it's turned off
+        let flags = list.files.iter().map(|p| format!("{} {}", p.on_key, p.on || list.restricted_on.contains(&p.id)));
         values.chain(flags).chain(list.moved.iter().map(|(key, value)| format!("{key} {value}"))).collect()
     }
 
@@ -1667,6 +1743,7 @@ impl Plugins {
         for gone in list.give_way(store) {
             self.take_off(&gone);
         }
+        self.hold_community(&mut list);
         Ok(())
     }
 
@@ -1814,6 +1891,7 @@ impl Plugins {
     #[uniffi::constructor]
     pub fn with_bundled(dir: String) -> Arc<Plugins> {
         let plugins = Plugins::kept_in(Some(PathBuf::from(dir)));
+        plugins.settle_restricted_default();
         plugins.add_bundled(crate::bundled::BUNDLED);
         plugins
     }
@@ -1821,8 +1899,12 @@ impl Plugins {
     /// What the Plugins page shows: every plugin imported, each as its card shows it (what comes
     /// under a switch that is off left out).
     pub fn plugins(&self) -> Vec<PluginInfo> {
-        let list = self.listed();
-        list.in_order().into_iter().map(|p| list.shown(p)).collect()
+        let mut shown: Vec<PluginInfo> = {
+            let list = self.listed();
+            list.in_order().into_iter().map(|p| list.shown(p)).collect()
+        };
+        self.overlay_v2(&mut shown);
+        shown
     }
 
     /// Moves plugin `id` to place `to` on the Plugins page (past the end: the last), the order
@@ -1850,9 +1932,13 @@ impl Plugins {
 
     /// The actions listed in `place` now, of the plugins that are on.
     pub fn actions_in(&self, place: PluginPlace) -> Vec<PluginAction> {
-        let list = self.listed();
-        let on = list.files.iter().filter(|p| p.on && p.problem.is_none()).map(|p| list.shown(p));
-        on.flat_map(|p| p.actions.into_iter().filter(|a| a.place == place)).collect()
+        let mut actions: Vec<PluginAction> = {
+            let list = self.listed();
+            let on = list.files.iter().filter(|p| p.on && p.problem.is_none()).map(|p| list.shown(p));
+            on.flat_map(|p| p.actions.into_iter().filter(|a| a.place == place)).collect()
+        };
+        actions.extend(self.v2_actions_in(place));
+        actions
     }
 
     /// The controls shown in `place` now besides their cards (interface 8), of the plugins that are
@@ -1950,6 +2036,29 @@ impl Plugins {
     /// controls that took them, and that one on while the plugin and the feature both were; unless
     /// its own are read back, in whatever order.
     pub fn read_kept(&self, key: String, value: String) {
+        // a plugin from outside the app read back on, while Restricted mode is on: held off,
+        // remembered as on
+        if self.is_restricted() {
+            let mut list = self.listed();
+            let held = list.files.iter().find(|p| p.on_key == key && v2::community(&list, &p.id)).map(|p| p.id.clone());
+            if let Some(id) = held {
+                if value.parse::<bool>() == Ok(true) {
+                    list.restricted_on.insert(id.clone());
+                } else {
+                    list.restricted_on.remove(&id);
+                }
+                list.flagged.insert(id);
+                self.hold_community(&mut list);
+                return;
+            }
+        }
+        self.read_kept_one(key, value);
+        // a plugin from outside the app read back on stays off while Restricted mode is on
+        let mut list = self.listed();
+        self.hold_community(&mut list);
+    }
+
+    fn read_kept_one(&self, key: String, value: String) {
         let mut list = self.listed();
         let Listed { files, moved: unheld, flagged, added, shapes, carried, read, flag_switched, taken_on, .. } =
             &mut *list;
@@ -2093,6 +2202,10 @@ impl Plugins {
 
     /// Sets the switch kept under `key`; false if there is none.
     pub fn set_switch(&self, key: String, on: bool) -> bool {
+        // a version 2 plugin's setting: kept with it, and it told
+        if let Some(host) = self.v2_setting_host(&key) {
+            return crate::plugin_api::set_setting(&host, &key, serde_json::Value::Bool(on)).is_some();
+        }
         self.change(&key, |control| match control {
             PluginControl::Switch { control } => {
                 control.on = on;
@@ -2105,6 +2218,11 @@ impl Plugins {
 
     /// Sets the slider kept under `key`; what it landed on, to keep, if there is one.
     pub fn set_slider(&self, key: String, value: f32) -> Option<f32> {
+        if let Some(host) = self.v2_setting_host(&key) {
+            let number = serde_json::Number::from_f64(f64::from(value))?;
+            let set = crate::plugin_api::set_setting(&host, &key, serde_json::Value::Number(number))?;
+            return set.as_f64().map(|v| v as f32);
+        }
         self.change(&key, |control| match control {
             PluginControl::Slider { control } if value.is_finite() => {
                 control.value = control.stepped(value);
@@ -2323,6 +2441,10 @@ impl Plugins {
     }
 
     fn run_action_from(&self, key: String, session: Arc<crate::CanvasSession>, at: Option<crate::PanelPoint>) -> bool {
+        // a version 2 plugin's menu item: what it runs goes to it, to take in turn
+        if self.run_v2_action(&key, at) {
+            return true;
+        }
         let found = {
             let list = self.listed();
             list.files.iter().filter(|p| p.on && p.problem.is_none()).find_map(|p| {
@@ -2345,6 +2467,7 @@ impl Plugins {
         };
         // another action closes a panel open
         *self.open_panel() = None;
+        self.close_v2_panel();
         let started = self.start_code(&id, &version, &values, &permissions, None, &marks);
         let ran = started.and_then(|(mut running, _)| {
             let step = session.plugin_step();
@@ -2449,7 +2572,8 @@ impl Plugins {
 
     /// The panel a plugin's action showed, while it is open.
     pub fn panel(&self) -> Option<crate::PluginPanel> {
-        self.open_panel().as_ref().map(|open| crate::PluginPanel { at: open.at, ..open.shows.clone() })
+        let v1 = self.open_panel().as_ref().map(|open| crate::PluginPanel { at: open.at, ..open.shows.clone() });
+        v1.or_else(|| self.v2_panel())
     }
 
     /// Row `row` of the panel open touched with `value` (a slider's, a switch's 1 or 0, a choice's
@@ -2458,6 +2582,12 @@ impl Plugins {
     /// main thread. False once the panel is closed (by the plugin, or as it stopped).
     pub fn panel_touched(&self, row: u32, value: f32, session: Arc<crate::CanvasSession>) -> bool {
         let row = row as usize;
+        // a version 2 plugin's panel: shown at once, its plugin told, to take in turn
+        if self.open_panel().is_none()
+            && let Some(told) = self.v2_panel_touched(row, value)
+        {
+            return told;
+        }
         // the touch shows at once, and the code is fetched to be told
         let (id, running, value) = {
             let mut open = self.open_panel();
@@ -2511,6 +2641,7 @@ impl Plugins {
     /// The panel open closed (its close button, or a tap away from it).
     pub fn close_panel(&self) {
         *self.open_panel() = None;
+        self.close_v2_panel();
     }
 
     /// Turns a plugin on or off; false if no file is `id`. It goes on its hooks or off them at once,
@@ -2518,6 +2649,15 @@ impl Plugins {
     /// stays off, and says why.
     pub fn set_on(&self, id: String, on: bool) -> bool {
         let mut list = self.listed();
+        // one from outside the app doesn't run while Restricted mode is on: turned off meanwhile,
+        // it stays off once Restricted mode is
+        if self.is_restricted() && v2::community(&list, &id) {
+            if on {
+                return false;
+            }
+            list.restricted_on.remove(&id);
+            return list.files.iter().any(|p| p.id == id);
+        }
         let Listed { files, shapes, .. } = &mut *list;
         let Some(plugin) = files.iter_mut().find(|p| p.id == id) else { return false };
         plugin.on = on;
@@ -2541,6 +2681,9 @@ impl Plugins {
             Ok(manifest) => {
                 let publisher = if manifest.publisher.is_empty() { "none given" } else { &manifest.publisher };
                 let mut sentence = can_do(&manifest);
+                if let Some(restricted) = self.restricted_offer(&manifest.id) {
+                    sentence.push_str(restricted);
+                }
                 // what it takes the place of, by name, if it is here
                 let names: Vec<String> = {
                     let list = self.listed();
@@ -2568,7 +2711,15 @@ impl Plugins {
     /// why not, if it wasn't. It shows at once, no restart. A file of a plugin already here
     /// replaces it, keeping what was set, unless it is older.
     pub fn install(&self, bytes: Vec<u8>) -> Option<String> {
+        // a file of the id of a plugin the app comes with: from outside the app from now on unless
+        // it is the app's own file, decided before it can start
+        let noted = self.note_import(&bytes);
         let taken = self.take_in(&bytes);
+        if taken.is_err()
+            && let Some(noted) = noted
+        {
+            self.unnote_import(noted);
+        }
         taken.err().map(|refusal| {
             log::warn!("a plugin file wasn't imported: {refusal:?}");
             refusal.text().to_owned()
@@ -2986,6 +3137,7 @@ mod tests {
     /// One from elsewhere: nothing in the app asks about it.
     fn stranger() -> PluginInfo {
         PluginInfo {
+            api: 0,
             features: Vec::new(),
             top: Vec::new(),
             brush_controls: Vec::new(),
@@ -4379,7 +4531,9 @@ mod tests {
         newer.retain(|(name, _)| *name != "layer-toolbox");
         newer.push(("layer-toolbox", bundled_file("layer-toolbox", "9.0.0")));
         assert!(!has(&app_with(&dir, &newer), EFFECTS));
-        // imported again, it is as any import: off until turned on, and on once it is
+        // imported again, it is as any import: off until turned on, and on once it is (a file other
+        // than the app's own is from outside the app, which runs once Restricted mode is off)
+        assert!(next.set_restricted(false));
         assert_eq!(next.install(bundled_file("layer-toolbox", "1.0.0")), None);
         assert!(!card(&next, EFFECTS).on);
         assert!(next.set_on(EFFECTS.to_owned(), true));

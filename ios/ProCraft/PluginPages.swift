@@ -31,6 +31,7 @@ struct PluginsPage: View {
             }
             ScrollView {
                 VStack(spacing: 20) {
+                    RestrictedModeCard(plugins: plugins)
                     if shown.isEmpty {
                         Text(verbatim: "Nothing imported yet. Import a .procraft-plugin file to add one.")
                             .font(.system(size: 15))
@@ -63,6 +64,36 @@ struct PluginsPage: View {
             }
         }
         .onAppear { plugins.read() }
+    }
+}
+
+/// Restricted mode at the top of the Plugins page: while it's on, plugins from outside the app
+/// don't run. Turning it off asks first (`PluginAlerts`).
+private struct RestrictedModeCard: View {
+    let plugins: PluginsModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 0) {
+                Text(verbatim: "Restricted mode")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Pc.panelTitle)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(get: { plugins.restricted }, set: { plugins.setRestricted($0) }))
+                    .labelsHidden()
+                    .tint(Pc.accent)
+            }
+            Text(verbatim: plugins.restricted
+                ? "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else."
+                : "Plugins from anywhere else can run. They can do anything ProCraft can do.")
+                .font(.system(size: 14))
+                .foregroundStyle(Pc.actionsRow)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Pc.actionsGroup, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 }
 
@@ -350,6 +381,26 @@ struct PluginAlerts: View {
                 onAction: { plugins.movedNoticeRead() }
             )
             AlertView(
+                content: plugins.safeModeOffer.map {
+                    AlertContent(
+                        title: "Start with plugins off?",
+                        message: $0.message,
+                        action: "Turn Them Off",
+                        destructive: false,
+                        cancel: "Keep Them On"
+                    )
+                },
+                onCancel: { plugins.answerSafeMode(false) },
+                onAction: { plugins.answerSafeMode(true) }
+            )
+            AlertView(
+                content: plugins.askingRestrictedOff
+                    ? AlertContent(title: "Turn off Restricted mode?", message: plugins.store.fullAccessWarning(), action: "Turn Off")
+                    : nil,
+                onCancel: { plugins.askingRestrictedOff = false },
+                onAction: { plugins.setRestricted(false, sure: true) }
+            )
+            AlertView(
                 content: plugins.offer.map {
                     AlertContent(title: $0.name, message: $0.message, action: "Import", destructive: false)
                 },
@@ -440,6 +491,20 @@ extension CanvasModel {
                 self?.afterPlugin(session)
                 // an action may turn the view, settling into place
                 self?.followView()
+            }
+        }
+    }
+
+    /// What version 2 plugins changed off the main thread, read again, and the app's commands they
+    /// ran done as the QuickMenu's buttons and the keyboard's shortcuts do them.
+    func pluginsWoke() {
+        afterPlugin(session)
+        for command in PluginsModel.shared.store.takeCommands() {
+            switch command {
+            case let .quick(action, x, y):
+                runQuickAction(action, at: CGPoint(x: CGFloat(x), y: CGFloat(y)))
+            case let .key(shortcut):
+                runKeyShortcut(shortcut)
             }
         }
     }

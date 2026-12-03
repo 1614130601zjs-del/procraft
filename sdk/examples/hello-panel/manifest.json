@@ -1,0 +1,10 @@
+{
+  "id": "example.hello-panel",
+  "name": "Hello panel",
+  "version": "1.0.0",
+  "minAppVersion": "0.0.8",
+  "api": 1,
+  "author": "ProCraft",
+  "repo": "artcraft-android/procraft",
+  "description": "An example: adds a framed Hello layer, a panel to set its frame, and counts your strokes."
+}

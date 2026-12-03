@@ -290,7 +290,7 @@ fn read_text(caller: &Caller<'_, Host>, at: i32, len: i32) -> Option<String> {
 
 /// The rectangle (`x`, `y`, `w` × `h`) if it is wholly on a canvas `size` big and not too many
 /// pixels; with its size in bytes.
-fn rect_on(size: (u32, u32), x: i32, y: i32, w: i32, h: i32) -> Option<(IRect, usize)> {
+pub(crate) fn rect_on(size: (u32, u32), x: i32, y: i32, w: i32, h: i32) -> Option<(IRect, usize)> {
     let (w, h) = (u32::try_from(w).ok().filter(|&w| w > 0)?, u32::try_from(h).ok().filter(|&h| h > 0)?);
     if u64::from(w) * u64::from(h) > MOST_PIXELS {
         return None;
@@ -320,11 +320,56 @@ impl Drop for PluginStep<'_> {
     }
 }
 
+/// [`PluginStep`] holding its artwork, for a version 2 plugin's message (see `plugin_host.rs`): begun
+/// as the message first changes the artwork, and one step once the message is done.
+pub(crate) struct OwnedPluginStep(Arc<CanvasSession>);
+
+impl OwnedPluginStep {
+    /// Begun once no stroke is being drawn (waiting at most `most`, or until `stop` says to stop
+    /// waiting), so it never ends a stroke before the pen lifts; and how long it waited. From the
+    /// plugin's own thread, never the interface's.
+    pub(crate) fn begin_after_pen(
+        session: Arc<CanvasSession>,
+        most: std::time::Duration,
+        stop: impl Fn() -> bool,
+    ) -> (OwnedPluginStep, std::time::Duration) {
+        let started = std::time::Instant::now();
+        loop {
+            let mut st = session.shared.lock();
+            // (looked at and marked under one hold of the canvas: no stroke begins in between)
+            if st.stroke.is_none() || stop() || started.elapsed() >= most {
+                session.mark_plugin_step(&mut st);
+                drop(st);
+                return (OwnedPluginStep(session), started.elapsed());
+            }
+            drop(st);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    pub(crate) fn session(&self) -> &Arc<CanvasSession> {
+        &self.0
+    }
+}
+
+impl Drop for OwnedPluginStep {
+    fn drop(&mut self) {
+        self.0.end_plugin_step();
+    }
+}
+
 impl CanvasSession {
     /// Marks the history before a plugin's action or panel touch: until what this gives goes, no
     /// stroke begins and undo and redo wait (they would join the plugin's step).
     pub(crate) fn plugin_step(&self) -> PluginStep<'_> {
         let mut st = self.shared.lock();
+        self.mark_plugin_step(&mut st);
+        drop(st);
+        PluginStep(self)
+    }
+
+    /// [`CanvasSession::plugin_step`]'s mark, the canvas held.
+    fn mark_plugin_step(&self, st: &mut crate::State) {
         st.finish_stroke();
         // (one inside another, an event told during an action, joins its step)
         if st.plugin_stepping == 0
@@ -333,8 +378,6 @@ impl CanvasSession {
             canvas.mark_steps();
         }
         st.plugin_stepping += 1;
-        drop(st);
-        PluginStep(self)
     }
 
     /// What a plugin's action changed becomes one step undo takes back.
@@ -347,11 +390,15 @@ impl CanvasSession {
         {
             canvas.collapse_steps();
         }
+        // what a plugin changed tells no plugin (version 2's `layer.change`), so none sets another off
+        if st.plugin_stepping == 0 {
+            st.v2_told_revision = st.revision;
+        }
         self.shared.frame(st);
     }
 
     /// `part` (premultiplied RGBA8, its rows) written over layer `id` inside `rect`.
-    fn plugin_write(&self, id: u64, rect: IRect, part: Vec<u8>) -> bool {
+    pub(crate) fn plugin_write(&self, id: u64, rect: IRect, part: Vec<u8>) -> bool {
         if !paintable(self, id) {
             return false;
         }

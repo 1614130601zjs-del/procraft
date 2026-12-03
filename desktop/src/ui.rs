@@ -226,6 +226,12 @@ pub struct Interface {
     pdf_for: Option<Format>,
     /// A plugin file's one screen, and the file while it asks.
     plugin_alert: Alert,
+    /// Safe mode's question on this start, while it is up: the app ended in the foreground with
+    /// plugins running last time.
+    safe_alert: Alert,
+    safe_asked: bool,
+    /// The plugins were handed the app's platform (and told it is in the foreground).
+    plugins_platform: bool,
     plugin_file: Option<Vec<u8>>,
     /// An export under way, as its card shows it.
     pub export_card: crate::export_card::ExportCard,
@@ -361,6 +367,9 @@ impl Interface {
             pdf_alert: Alert::default(),
             pdf_for: None,
             plugin_alert: Alert::default(),
+            safe_alert: Alert::default(),
+            safe_asked: false,
+            plugins_platform: false,
             plugin_file: None,
             export_card: crate::export_card::ExportCard::default(),
             keep_brushes: false,
@@ -581,6 +590,8 @@ impl Interface {
         let typing = self.typing;
         self.gallery_button = None;
         self.show_frame(ui, session, input);
+        let ctx = ui.ctx().clone();
+        self.plugin_commands(&ctx, session);
         // the colour as it now is kept (written only as it changes)
         self.colours.keep();
         // the library closed this frame lets go of what draws its strokes
@@ -2660,6 +2671,12 @@ impl Interface {
     /// A plugin file's screen, while it shows: answered, the file is imported, or it was only
     /// being told something.
     pub fn plugin_alert(&mut self, ctx: &egui::Context) {
+        // version 2 plugins run on threads of their own: a repaint reads what they changed
+        if !std::mem::replace(&mut self.plugins_platform, true) {
+            self.prefs.plugins.use_platform(Arc::new(crate::plugin_platform::DesktopPlatform(ctx.clone())));
+            self.prefs.plugins.set_foreground(true);
+        }
+        self.safe_mode_alert(ctx);
         if let Some(said) = self.prefs.plugins.take_moved_notice() {
             self.plugin_alert.tell("Now a plugin", &said, None);
         }
@@ -2669,6 +2686,55 @@ impl Interface {
             Some(why) => self.plugin_alert.tell("Can't import this plugin", &why, None),
             None => self.prefs.keep(),
         }
+    }
+
+    /// Safe mode's question, once on this start if the app last ended in the foreground with plugins
+    /// running: Turn Them Off keeps those off (written down as their cards keep it), Keep Them On
+    /// (or a tap beside it) starts them.
+    fn safe_mode_alert(&mut self, ctx: &egui::Context) {
+        if !std::mem::replace(&mut self.safe_asked, true)
+            && let Some(offer) = self.prefs.plugins.safe_mode_offer()
+        {
+            self.safe_alert.ask(Asking {
+                title: "Start with plugins off?".to_owned(),
+                message: offer.message,
+                action: "Turn Them Off".to_owned(),
+                icon: None,
+                destructive: false,
+                extra: None,
+                first: Some("Keep Them On".to_owned()),
+                alone: false,
+            });
+        }
+        match self.safe_alert.show(ctx, &mut self.look) {
+            Some(Answer::Action) => {
+                self.prefs.plugins.answer_safe_mode(true);
+                self.prefs.keep();
+            }
+            Some(_) => {
+                self.prefs.plugins.answer_safe_mode(false);
+            }
+            None => {}
+        }
+    }
+
+    /// The app's commands version 2 plugins ran, done as the QuickMenu's buttons and the keyboard's
+    /// shortcuts do them.
+    fn plugin_commands(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        let commands = self.prefs.plugins.take_commands();
+        if commands.is_empty() {
+            return;
+        }
+        let info = session.info();
+        for command in commands {
+            match command {
+                procraft_core::AppCommand::Quick { action, x, y } => {
+                    self.run_quick(ctx, session, action, egui::pos2(x, y))
+                }
+                procraft_core::AppCommand::Key { shortcut } => self.key_shortcut(ctx, session, &info, shortcut),
+            }
+        }
+        ctx.request_repaint();
     }
 
     /// Says what a model newly opened may not paint well with.

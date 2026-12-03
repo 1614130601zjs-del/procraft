@@ -8,6 +8,10 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- Plugins' HTTP requests (docs/plugins/v2.md): only a plugin someone turned on, with
+         Restricted mode off, makes one; the app itself goes online for nothing -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"

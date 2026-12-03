@@ -51,6 +51,7 @@ mod overlays;
 mod panel;
 mod pdf;
 mod pen;
+mod plugin_platform;
 mod prefs;
 mod projection;
 mod questions;
@@ -842,6 +843,7 @@ impl ApplicationHandler for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // the backend did its run: the next starts on it again
         startup::gpu_ended();
+        self.ui.plugins().set_foreground(false);
         // before winit closes the connection the pen is read on
         pen::stop();
         if std::mem::replace(&mut self.closed, true) {
@@ -1185,6 +1187,8 @@ impl App {
 
     /// The window goes and the app ends, the files still being written finished first.
     fn close_window(&mut self, event_loop: &ActiveEventLoop) {
+        // closing as it should: nothing for safe mode to ask on the next start
+        self.ui.plugins().set_foreground(false);
         // the last actions, odd strokes and the drawing's pace into the log before it ends
         procraft_core::log_action_trail("as the app closes".to_owned());
         files::finish_writing();

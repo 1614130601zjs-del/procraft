@@ -696,6 +696,7 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
             Modifier.kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 13.dp),
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(20.dp),
         ) {
+            RestrictedModeCard(vm)
             if (shown.isEmpty()) Text("Nothing imported yet. Import a .procraft-plugin file to add one.", color = Pc.ActionsRow, fontSize = 15.sp, modifier = Modifier.padding(16.dp))
             for (plugin in shown) androidx.compose.runtime.key(plugin.id) {
                 val id = plugin.id
@@ -770,6 +771,34 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
             removing = null
             vm.removePlugin(it)
         },
+    )
+}
+
+/** Restricted mode at the top of the Plugins page: while it's on, plugins from outside the app don't run. Turning it off asks first. */
+@Composable
+private fun RestrictedModeCard(vm: CanvasViewModel) {
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Pc.ActionsGroup)) {
+        Row(
+            Modifier.fillMaxWidth().clickable { vm.changePluginsRestricted(!vm.pluginsRestricted) }.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Restricted mode", color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.weight(1f))
+            Switch(vm.pluginsRestricted, true)
+        }
+        Text(
+            if (vm.pluginsRestricted) "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else." else "Plugins from anywhere else can run. They can do anything ProCraft can do.",
+            color = Pc.ActionsRow,
+            fontSize = 14.sp,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+        )
+    }
+    Alert(
+        if (vm.askingRestrictedOff) Unit else null,
+        title = { "Turn off Restricted mode?" },
+        message = { vm.plugins.fullAccessWarning() },
+        action = "Turn Off",
+        onCancel = vm::cancelRestrictedOff,
+        onAction = { vm.changePluginsRestricted(false, sure = true) },
     )
 }
 
@@ -1147,6 +1176,16 @@ fun PluginOfferAlert(vm: CanvasViewModel) {
         onAction = { vm.movedNoticeRead() },
         destructive = false,
         alone = true,
+    )
+    Alert(
+        vm.safeModeOffer,
+        title = { "Start with plugins off?" },
+        message = { it.message },
+        action = "Turn Them Off",
+        cancel = "Keep Them On",
+        onCancel = { vm.answerSafeMode(false) },
+        onAction = { vm.answerSafeMode(true) },
+        destructive = false,
     )
     Alert(
         vm.pluginOffer,

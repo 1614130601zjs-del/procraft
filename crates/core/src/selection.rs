@@ -753,3 +753,57 @@ impl CanvasSession {
 fn to_byte(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
+
+/// The selection for version 2 plugins (`plugin_host.rs`): read and set a rectangle of it at a time,
+/// in canvas pixels, a byte a pixel (0 out, 255 in).
+impl CanvasSession {
+    /// The selection's bytes inside `rect` (wholly on the canvas), row by row; all 0 with none.
+    pub(crate) fn plugin_selection_part(&self, rect: procraft_engine::geom::IRect) -> Vec<u8> {
+        let st = self.shared.lock();
+        match &st.selection {
+            Some(mask) => crate::layer_ops::mask_part(mask, rect),
+            None => vec![0; rect.width() as usize * rect.height() as usize],
+        }
+    }
+
+    /// Sets the selection inside `rect` to `part` (its bytes, row by row), the rest as it was: one
+    /// step undo takes back. False if `part` isn't the rectangle's size.
+    pub(crate) fn plugin_write_selection(&self, rect: procraft_engine::geom::IRect, part: &[u8]) -> bool {
+        let (w, h) = (rect.width() as usize, rect.height() as usize);
+        if part.len() != w * h || rect.x0 < 0 || rect.y0 < 0 {
+            return false;
+        }
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let (width, height) = (st.doc.width(), st.doc.height());
+        let mut mask = st.selection.clone().unwrap_or_else(|| Mask::empty(width, height));
+        let (x0, y0, across) = (rect.x0 as usize, rect.y0 as usize, width as usize);
+        for (row, from) in part.chunks_exact(w.max(1)).enumerate() {
+            let at = (y0 + row) * across + x0;
+            let Some(to) = mask.data.get_mut(at..at + w) else { return false };
+            to.copy_from_slice(from);
+        }
+        let before = st.selection.take();
+        st.feather_base = None;
+        st.selection = Some(mask);
+        st.record_selection(before, "plugin selection");
+        self.shared.frame(st);
+        true
+    }
+
+    /// The selection is `mask` (canvas sized; none: nothing selected): one step undo takes back.
+    pub(crate) fn plugin_set_selection(&self, mask: Option<Mask>) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let before = st.selection.take();
+        st.feather_base = None;
+        st.selection = mask;
+        st.record_selection(before, "plugin selection");
+        self.shared.frame(st);
+    }
+
+    /// The box round what is selected, canvas pixels (x, y, width, height); none with nothing.
+    pub(crate) fn plugin_selection_bounds(&self) -> Option<[u32; 4]> {
+        self.shared.lock().selection.as_ref().and_then(Mask::bounds)
+    }
+}

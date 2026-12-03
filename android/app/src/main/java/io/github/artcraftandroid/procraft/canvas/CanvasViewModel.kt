@@ -710,6 +710,65 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var pluginList by mutableStateOf(plugins.plugins())
         private set
 
+    init {
+        // version 2 plugins run on threads of their own: woken here to read what they changed
+        plugins.usePlatform(AndroidPluginPlatform { viewModelScope.launch { afterPlugins() } })
+    }
+
+    /** Restricted mode (Prefs › Plugins): while it's on, plugins from outside the app don't run. */
+    var pluginsRestricted by mutableStateOf(plugins.restricted())
+        private set
+
+    /** Restricted mode being turned off, while its warning asks first. */
+    var askingRestrictedOff by mutableStateOf(false)
+        private set
+
+    /** Restricted mode turned [on] or off; off asks first ([askingRestrictedOff]) unless [sure]. */
+    fun changePluginsRestricted(on: Boolean, sure: Boolean = false) {
+        if (!on && !sure) {
+            askingRestrictedOff = true
+            return
+        }
+        askingRestrictedOff = false
+        plugins.setRestricted(on)
+        pluginsRestricted = plugins.restricted()
+        pluginsChanged()
+    }
+
+    fun cancelRestrictedOff() {
+        askingRestrictedOff = false
+    }
+
+    /** What to ask on this start, if the app last ended in the foreground with plugins running: whether to start with them off. */
+    var safeModeOffer by mutableStateOf(plugins.safeModeOffer())
+        private set
+
+    /** The answer to [safeModeOffer]: [turnOff] switches those plugins off (kept off), else they start as usual. */
+    fun answerSafeMode(turnOff: Boolean) {
+        val keys = plugins.answerSafeMode(turnOff)
+        if (keys.isNotEmpty()) interfacePrefs.edit().apply { keys.forEach { putBoolean(it, false) } }.apply()
+        safeModeOffer = null
+        pluginsChanged()
+    }
+
+    /** What version 2 plugins changed off this thread, read again: their panel, their cards, what they said, and the app's commands they ran, done as the QuickMenu and keyboard do them. */
+    private fun afterPlugins() {
+        pluginPanel = plugins.panel()
+        keepPluginControls(plugins.takeControlsSet())
+        session?.let { s ->
+            followPluginBrush(s)
+            s.takeFailure()?.let { showNotice(it) }
+        }
+        readPlugins()
+        for (command in plugins.takeCommands()) {
+            when (command) {
+                is io.github.artcraftandroid.procraft.core.AppCommand.Quick -> runQuickAction(command.action, Offset(command.x, command.y))
+                is io.github.artcraftandroid.procraft.core.AppCommand.Key -> if (screen == Screen.CANVAS) runKeyShortcut(command.shortcut)
+            }
+        }
+        refresh()
+    }
+
     /** Whether a plugin draws in-betweens (the frame options then offer In-between). */
     var tweensOn by mutableStateOf(false)
         private set
@@ -824,6 +883,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun appInFront(front: Boolean) {
         if (front == inFront) return
         inFront = front
+        // what safe mode reads on the next start: plugins running while the app is in front
+        plugins.setForeground(front)
         followStrokeSound()
         session?.setShown(front)
         pad?.setShown(front)
@@ -4970,6 +5031,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val nudges = transforming || takenBox.isNotEmpty()
         val shortcut = plugins.keyShortcut(name, command, shift, alt, nudges) ?: return pluginPress(press, repeat)
         if (repeat && !movesView(shortcut)) return false
+        runKeyShortcut(shortcut)
+        return true
+    }
+
+    /** Does what keyboard shortcut [shortcut] says: a key pressed, or a plugin running its command. */
+    private fun runKeyShortcut(shortcut: KeyShortcut) {
         when (shortcut) {
             KeyShortcut.Undo -> undo()
             KeyShortcut.Redo -> redo()
@@ -5011,7 +5078,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 followView()
             }
         }
-        return true
     }
 
     /** A press none of the app's shortcuts take, as a plugin gives it one of its switches (flipped, kept as the card keeps it) or actions (run as its row runs it); false if no plugin's. */

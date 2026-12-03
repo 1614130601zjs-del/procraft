@@ -142,6 +142,12 @@ extension CanvasModel {
         guard let shortcut = plugins.store.keyShortcut(key: name, command: command, shift: shift, alt: alt, transforming: nudges) else {
             return pluginPress(press)
         }
+        runKeyShortcut(shortcut)
+        return true
+    }
+
+    /// Does what keyboard shortcut `shortcut` says: a key pressed, or a plugin running its command.
+    func runKeyShortcut(_ shortcut: KeyShortcut) {
         switch shortcut {
         case .undo: undo()
         case .redo: redo()
@@ -184,7 +190,6 @@ extension CanvasModel {
             _ = session.keyView(shortcut: shortcut)
             followView()
         }
-        return true
     }
 
     /// A press none of the app's shortcuts take, as a plugin gives it one of its switches (flipped,

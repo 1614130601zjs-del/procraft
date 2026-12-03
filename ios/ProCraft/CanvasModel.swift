@@ -432,6 +432,7 @@ final class CanvasModel {
         // the plugins on first: their brush engines make brushes of the files waiting too
         applyPlugins()
         PluginsModel.shared.onChange = { [weak self] in self?.applyPlugins() }
+        PluginsModel.shared.onWake = { [weak self] in self?.pluginsWoke() }
         readLayout()
         addPendingBrushes()
         brushSets = session.brushLibrary()

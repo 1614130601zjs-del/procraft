@@ -798,6 +798,7 @@ impl CanvasSession {
         if let Some(folders) = folders {
             folders.artwork_saved(self.me.clone(), dir);
         }
+        self.post_plugin_event(crate::plugin_host::PluginEvent::DocumentSave, || serde_json::json!({}));
     }
 
     /// The artwork in `dir` was left, saved: what a plugin's folder waits for goes before long.

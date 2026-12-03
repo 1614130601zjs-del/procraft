@@ -644,6 +644,7 @@ mod tests {
             permissions: Vec::new(),
             features: Vec::new(),
             top: Vec::new(),
+            api: 0,
         }
     }
 

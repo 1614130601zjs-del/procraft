@@ -570,6 +570,8 @@ pub struct Actions {
     textures_asked: Option<String>,
     /// Remove tapped on a plugin's card: the question it asks, and the plugin's id.
     removing: Alert,
+    /// Restricted mode being turned off: the warning it asks first.
+    restricting: Alert,
     remove_what: Option<String>,
     /// A press on a plugin card's head, followed until let go.
     card_press: Option<CardPress>,
@@ -736,7 +738,9 @@ impl Actions {
                         let cards: f32 = list.iter().map(|p| plugin_height(&painter, p, ACTIONS_WIDTH - 24.0)).sum();
                         let gaps = GROUP_GAP * list.len().saturating_sub(1) as f32;
                         let rows = if list.is_empty() { PLUGINS_EMPTY } else { cards + gaps };
-                        header + 8.0 + (rows + 13.0).min(MOST_ROWS)
+                        // Restricted mode's card above them
+                        let restricted = restricted_height(&painter, prefs.plugins.restricted(), ACTIONS_WIDTH - 24.0);
+                        header + 8.0 + (restricted + GROUP_GAP + rows + 13.0).min(MOST_ROWS)
                     }
                 }
         };
@@ -861,6 +865,9 @@ impl Actions {
         if self.remove_question(ctx, look, prefs) {
             act = Some(Act::Prefs);
         }
+        if self.restricted_question(ctx, look, prefs) {
+            act = Some(Act::Prefs);
+        }
         if self.page != Page::Pressure {
             self.curve.close();
         }
@@ -926,7 +933,11 @@ impl Actions {
 
     /// One of its menus is open: a press elsewhere only closes it.
     pub fn modal(&self) -> bool {
-        self.scaling.is_open() || self.plugin_menu.is_open() || self.curve.menu_open() || self.removing.is_open()
+        self.scaling.is_open()
+            || self.plugin_menu.is_open()
+            || self.curve.menu_open()
+            || self.removing.is_open()
+            || self.restricting.is_open()
     }
 
     /// The panel's pages go back to the tabs (as it closes).
@@ -1078,6 +1089,18 @@ impl Actions {
         }
     }
 
+    /// The warning turning Restricted mode off asks, while it is up: answered Turn Off, plugins from
+    /// outside the app may run. True when it was turned off.
+    fn restricted_question(&mut self, ctx: &egui::Context, look: &mut Look, prefs: &mut Prefs) -> bool {
+        match self.restricting.show(ctx, look) {
+            Some(Answer::Action) => {
+                prefs.plugins.set_restricted(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Asks before `plugin` goes, its name in the question.
     fn ask_remove(&mut self, plugin: &PluginInfo) {
         self.remove_what = Some(plugin.id.clone());
@@ -1166,6 +1189,17 @@ impl Actions {
                 })
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    // Restricted mode, at the top: on, it turns off only once its warning is answered
+                    if restricted_card(ui, &prefs.plugins) {
+                        if prefs.plugins.restricted() {
+                            let warning = prefs.plugins.full_access_warning();
+                            self.restricting.open("Turn off Restricted mode?", &warning, "Turn Off", None);
+                        } else {
+                            prefs.plugins.set_restricted(true);
+                            changed = true;
+                        }
+                    }
+                    ui.add_space(GROUP_GAP);
                     if shown.is_empty() {
                         let width = ui.available_width();
                         let (area, _) = ui.allocate_exact_size(vec2(width, PLUGINS_EMPTY), Sense::hover());
@@ -1531,6 +1565,48 @@ fn plugin_height(painter: &Painter, plugin: &PluginInfo, width: f32) -> f32 {
 /// asked about. Returns whether a value changed, its head (its name and words, held to lift the
 /// card) and where it is.
 #[allow(clippy::too_many_arguments)]
+/// What Restricted mode's card says under its name, on (`on`) or off.
+fn restricted_words(on: bool) -> &'static str {
+    if on {
+        "Only the plugins that come with ProCraft run. Turn it off to use plugins from anywhere else."
+    } else {
+        "Plugins from anywhere else can run. They can do anything ProCraft can do."
+    }
+}
+
+/// How tall Restricted mode's card is, `width` wide.
+fn restricted_height(painter: &Painter, on: bool, width: f32) -> f32 {
+    let said =
+        wrapped(painter, restricted_words(on), 14.0, Weight::Regular, Color32::WHITE, width - 2.0 * PLUGIN_INSET);
+    PLUGIN_HEAD + said.size().y + 12.0
+}
+
+/// Restricted mode's card at the top of the Plugins page: its switch, and what it means now. True
+/// when it was clicked.
+fn restricted_card(ui: &mut Ui, plugins: &Plugins) -> bool {
+    let on = plugins.restricted();
+    let width = ui.available_width();
+    let inside = width - 2.0 * PLUGIN_INSET;
+    let said = wrapped(ui.painter(), restricted_words(on), 14.0, Weight::Regular, argb(ACTIONS_ROW), inside);
+    let (area, response) =
+        ui.allocate_exact_size(vec2(width, restricted_height(ui.painter(), on, width)), Sense::click());
+    let painter = ui.painter().clone();
+    painter.rect_filled(area, 22, argb(ACTIONS_GROUP));
+    let left = area.left() + PLUGIN_INSET;
+    text(
+        &painter,
+        pos2(left, area.top() + 12.0),
+        Align2::LEFT_TOP,
+        "Restricted mode",
+        17.0,
+        Weight::SemiBold,
+        argb(PANEL_TITLE),
+    );
+    painter.galley(pos2(left, area.top() + PLUGIN_HEAD), said, argb(ACTIONS_ROW));
+    crate::transform::switch(ui, pos2(area.right() - PLUGIN_INSET - 63.0, area.top() + 8.0), on, "restricted mode");
+    response.clicked()
+}
+
 fn plugin_card(
     ui: &mut Ui,
     plugin: &PluginInfo,
@@ -2877,10 +2953,11 @@ mod tests {
             self.prefs.plugins.plugins()
         }
 
-        /// Each card's top and bottom on the page.
+        /// Each card's top and bottom on the page, below Restricted mode's card.
         fn cards(&self) -> Vec<(f32, f32)> {
             let painter = self.ctx.layer_painter(egui::LayerId::background());
-            let mut top = body().top() + 12.0 + 44.0 + 8.0;
+            let restricted = restricted_height(&painter, self.prefs.plugins.restricted(), ACTIONS_WIDTH - 24.0);
+            let mut top = body().top() + 12.0 + 44.0 + 8.0 + restricted + GROUP_GAP;
             let mut cards = Vec::new();
             for plugin in self.list() {
                 let bottom = top + plugin_height(&painter, &plugin, ACTIONS_WIDTH - 24.0);
@@ -3361,6 +3438,7 @@ mod tests {
         let stranger = PluginInfo {
             features: Vec::new(),
             top: Vec::new(),
+            api: 0,
             brush_controls: Vec::new(),
             actions: Vec::new(),
             kinds: Vec::new(),

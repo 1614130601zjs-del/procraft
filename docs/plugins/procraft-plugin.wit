@@ -1,0 +1,312 @@
+// The ProCraft plugin interface, version 1, described once for every language
+// (docs/plugins/v2.md, "Languages").
+//
+// This is the source of truth for `procraft@1`. Plugins don't use the component model's canonical
+// ABI: the app lowers this world to a small core-WebAssembly ABI that every engine runs, the iPad's
+// interpreter included (see "The core ABI" in the design):
+//
+// - each function `f(a: A, b: B) -> result<R, error>` of interface `i` is called as
+//   `call("i.f", {"a": A, "b": B})` (names in snake_case: `set-rect` is `set_rect`), its arguments
+//   and its answer as JSON, the answer as section 5 of the design shows it (a lone value inside an
+//   object of one field: `{"id": 4}`); an `option` left out is `none`;
+// - the functions of `pixels` and `masks` are core functions of their own (bulk bytes, no JSON);
+// - the guest's exports are `procraft_alloc`, `procraft_start`, `procraft_message` (a `message`
+//   as JSON) and `procraft_stop`.
+//
+// Only ever add to it: a new function, a new optional field, a new case at the end of a variant or
+// enum. Never remove or change one. A change that can't be made that way goes into `@2`, and the app
+// keeps giving `@1`.
+
+package procraft:plugin@1.0.0;
+
+interface types {
+    /// What went wrong with a call. `code` is one of: unknown-method, bad-arguments, no-document,
+    /// not-found, refused, unsupported, too-big.
+    record error {
+        code: string,
+        message: string,
+    }
+
+    /// A layer, by the id the app gives it (never 0).
+    type layer-id = u64;
+
+    /// A colour, 0xRRGGBB.
+    type rgb = u32;
+}
+
+interface app {
+    use types.{error};
+
+    record info {
+        version: string,
+        api: list<u32>,
+        /// android, ios, windows, macos or linux.
+        platform: string,
+    }
+
+    info: func() -> result<info, error>;
+}
+
+interface commands {
+    use types.{error};
+
+    record command {
+        name: string,
+        label: string,
+        group: string,
+        args: list<string>,
+    }
+
+    /// Every command: the app's (docs/plugins/commands-1.txt) and the plugins' own.
+    %list: func() -> result<list<command>, error>;
+    /// Runs one as if the person had tapped it; `args` is a JSON object.
+    run: func(name: string, args: option<string>) -> result<_, error>;
+    /// Adds one of the plugin's own, run as `<plugin id>:<name>`.
+    register: func(name: string, label: string, group: option<string>) -> result<string, error>;
+}
+
+interface document {
+    use types.{error};
+
+    record info {
+        open: bool,
+        width: u32,
+        height: u32,
+        dpi: f32,
+        revision: u64,
+    }
+
+    info: func() -> result<info, error>;
+}
+
+interface layers {
+    use types.{error, layer-id};
+
+    record layer {
+        id: layer-id,
+        name: string,
+        /// paint, text, plugin, group or mask.
+        kind: string,
+        visible: bool,
+        opacity: f32,
+        blend: u32,
+        alpha-lock: bool,
+        clipped: bool,
+        locked: bool,
+        current: bool,
+        parent: option<layer-id>,
+        depth: u32,
+        reference: bool,
+    }
+
+    %list: func() -> result<list<layer>, error>;
+    add: func(name: option<string>) -> result<layer-id, error>;
+    delete: func(id: layer-id) -> result<_, error>;
+    duplicate: func(id: layer-id) -> result<layer-id, error>;
+    /// To place `to` in the stack, 0 the bottom.
+    move: func(id: layer-id, to: u32) -> result<_, error>;
+    select: func(id: layer-id) -> result<_, error>;
+    set: func(
+        id: layer-id,
+        name: option<string>,
+        opacity: option<f32>,
+        visible: option<bool>,
+        blend: option<u32>,
+        alpha-lock: option<bool>,
+        clipped: option<bool>,
+        locked: option<bool>,
+    ) -> result<_, error>;
+}
+
+/// A layer's pixels, premultiplied RGBA8, rows from the top, in whole rectangles: core functions of
+/// their own in the core ABI.
+interface pixels {
+    use types.{layer-id};
+
+    read: func(layer: layer-id, x: s32, y: s32, w: u32, h: u32) -> option<list<u8>>;
+    write: func(layer: layer-id, x: s32, y: s32, w: u32, h: u32, pixels: list<u8>) -> bool;
+}
+
+interface selection {
+    use types.{error};
+
+    record selection {
+        active: bool,
+        /// x, y, width, height.
+        bounds: option<tuple<u32, u32, u32, u32>>,
+    }
+
+    get: func() -> result<selection, error>;
+    set-rect: func(x: f32, y: f32, w: f32, h: f32, ellipse: option<bool>) -> result<_, error>;
+    clear: func() -> result<_, error>;
+    invert: func() -> result<_, error>;
+}
+
+/// The selection's bytes (0 out, 255 in), in whole rectangles: core functions of their own.
+interface masks {
+    read: func(x: s32, y: s32, w: u32, h: u32) -> option<list<u8>>;
+    write: func(x: s32, y: s32, w: u32, h: u32, mask: list<u8>) -> bool;
+}
+
+interface brush {
+    use types.{error};
+
+    record brush {
+        name: string,
+        set: u32,
+        index: u32,
+        size: f32,
+        opacity: f32,
+        tool: string,
+    }
+
+    get: func() -> result<brush, error>;
+    set: func(size: option<f32>, opacity: option<f32>) -> result<_, error>;
+}
+
+interface colour {
+    use types.{error, rgb};
+
+    get: func() -> result<rgb, error>;
+    set: func(rgb: rgb) -> result<_, error>;
+}
+
+interface tool {
+    use types.{error};
+
+    /// paint, erase or smudge.
+    get: func() -> result<string, error>;
+    set: func(tool: string) -> result<_, error>;
+}
+
+interface ui {
+    use types.{error};
+
+    /// card, layer, layers, canvas, adjustments, frame or pen.
+    menu-item: func(id: string, label: string, command: string, place: option<string>) -> result<_, error>;
+    remove-menu-item: func(id: string) -> result<_, error>;
+    /// `rows` is a JSON list of rows: slider, switch, choice, text, button, colours, keys, each with
+    /// an optional key.
+    show-panel: func(id: string, title: string, rows: string, ring: option<bool>) -> result<_, error>;
+    close-panel: func() -> result<_, error>;
+    notice: func(text: string) -> result<_, error>;
+    /// `rows` is a JSON list of settings: switch or slider, each with a key.
+    settings: func(rows: string) -> result<_, error>;
+}
+
+interface settings {
+    use types.{error};
+
+    /// Each setting's value by its key, as a JSON object.
+    get: func() -> result<string, error>;
+}
+
+interface events {
+    use types.{error};
+
+    /// stroke.end, layer.add, layer.change, document.open, document.save, colour.change,
+    /// tool.change.
+    subscribe: func(events: list<string>) -> result<_, error>;
+    unsubscribe: func(events: list<string>) -> result<_, error>;
+}
+
+interface storage {
+    use types.{error};
+
+    /// Values are JSON.
+    get: func(key: string) -> result<option<string>, error>;
+    set: func(key: string, value: string) -> result<_, error>;
+    delete: func(key: string) -> result<_, error>;
+    keys: func() -> result<list<string>, error>;
+}
+
+interface files {
+    use types.{error};
+
+    record entry {
+        name: string,
+        folder: bool,
+        size: u64,
+    }
+
+    /// In the plugin's own folder; data as base64 in the core ABI.
+    read: func(path: string) -> result<list<u8>, error>;
+    write: func(path: string, data: list<u8>) -> result<_, error>;
+    delete: func(path: string) -> result<_, error>;
+    %list: func(path: option<string>) -> result<list<entry>, error>;
+    /// Asks the person for a file: the request's number; the file comes as a `picked` message.
+    pick: func(accept: option<list<string>>) -> result<u64, error>;
+}
+
+interface assets {
+    use types.{error};
+
+    read: func(path: string) -> result<list<u8>, error>;
+}
+
+interface timers {
+    use types.{error};
+
+    after: func(ms: f64) -> result<u64, error>;
+    every: func(ms: f64) -> result<u64, error>;
+    cancel: func(timer: u64) -> result<bool, error>;
+}
+
+interface http {
+    use types.{error};
+
+    /// The request's number; the answer comes as an `http` message.
+    request: func(
+        url: string,
+        method: option<string>,
+        headers: option<list<tuple<string, string>>>,
+        body: option<list<u8>>,
+    ) -> result<u64, error>;
+}
+
+/// What the app sends a plugin, one at a time.
+interface guest {
+    variant message {
+        /// One of its commands ran: its whole name, and its arguments as JSON.
+        command(tuple<string, string>),
+        /// An event it subscribed to: its name and fields as JSON.
+        event(tuple<string, string>),
+        /// A row of its panel touched: panel, row, key, value.
+        panel(tuple<string, u32, option<string>, f64>),
+        panel-closed(string),
+        /// A setting changed on its card: key, value as JSON.
+        setting(tuple<string, string>),
+        timer(u64),
+        /// request, status, body, error.
+        http(tuple<u64, u16, list<u8>, option<string>>),
+        /// request, and each file's name and path in its folder.
+        picked(tuple<u64, list<tuple<string, string>>>),
+    }
+
+    /// Called once as it's turned on: false keeps it from starting.
+    start: func() -> bool;
+    message: func(message: message);
+    stop: func();
+}
+
+world plugin {
+    import app;
+    import commands;
+    import document;
+    import layers;
+    import pixels;
+    import selection;
+    import masks;
+    import brush;
+    import colour;
+    import tool;
+    import ui;
+    import settings;
+    import events;
+    import storage;
+    import files;
+    import assets;
+    import timers;
+    import http;
+    export guest;
+}

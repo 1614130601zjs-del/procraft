@@ -251,9 +251,12 @@ struct RootView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background {
                     OpenCanvas.shared.logActivity(front: false)
+                    // to the background as it should: nothing for safe mode to ask on the next start
+                    PluginsModel.shared.setForeground(false)
                     trimMemory()
                 } else if phase == .active {
                     OpenCanvas.shared.logActivity(front: true)
+                    PluginsModel.shared.setForeground(true)
                 }
             }
             .onChange(of: displayScale, initial: true) { _, scale in

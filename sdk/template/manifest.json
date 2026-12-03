@@ -1,0 +1,11 @@
+{
+  "id": "yourname.your-plugin",
+  "name": "Your plugin",
+  "version": "0.1.0",
+  "minAppVersion": "0.0.8",
+  "api": 1,
+  "author": "Your name",
+  "authorUrl": "https://example.com",
+  "repo": "yourname/procraft-your-plugin",
+  "description": "One sentence on what it does."
+}

@@ -102,6 +102,15 @@ final class PluginsModel {
     @ObservationIgnored private var kept: [String: String]
     /// What the artwork open does about a change.
     @ObservationIgnored var onChange: () -> Void = {}
+    /// What the artwork open does when a version 2 plugin changed something off the main thread
+    /// (its panel, what it said, the app's commands it ran).
+    @ObservationIgnored var onWake: () -> Void = {}
+    /// Restricted mode (the Plugins page): while it's on, plugins from outside the app don't run.
+    private(set) var restricted = true
+    /// Restricted mode being turned off, while its warning asks first.
+    var askingRestrictedOff = false
+    /// What to ask on this start, if the app last ended in the foreground with plugins running.
+    private(set) var safeModeOffer: SafeModeOffer?
 
     private init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -118,8 +127,45 @@ final class PluginsModel {
             store.readKept(key: key, value: value)
         }
         movedNotice = store.takeMovedNotice()
+        // version 2 plugins run on threads of their own: woken here to read what they changed
+        store.usePlatform(platform: IosPluginPlatform())
+        restricted = store.restricted()
+        safeModeOffer = store.safeModeOffer()
         read()
         followLooks()
+    }
+
+    /// A version 2 plugin changed something: the panel, the cards and the artwork read again.
+    func woke() {
+        followRun()
+        onWake()
+    }
+
+    /// Restricted mode turned `on` or off; off asks first (`askingRestrictedOff`) unless `sure`.
+    func setRestricted(_ on: Bool, sure: Bool = false) {
+        if !on && !sure {
+            askingRestrictedOff = true
+            return
+        }
+        askingRestrictedOff = false
+        _ = store.setRestricted(on: on)
+        restricted = store.restricted()
+        changed()
+    }
+
+    /// The answer to `safeModeOffer`: `turnOff` keeps those plugins off (as their cards keep it),
+    /// else they start as usual.
+    func answerSafeMode(_ turnOff: Bool) {
+        for key in store.answerSafeMode(turnOff: turnOff) {
+            keep(key, "false")
+        }
+        safeModeOffer = nil
+        changed()
+    }
+
+    /// The app came to the front or went to the background: what safe mode reads on the next start.
+    func setForeground(_ front: Bool) {
+        store.setForeground(foreground: front)
     }
 
     /// What the plugins change in how the interface looks: its accent, the side bar's tracks, the

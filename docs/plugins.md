@@ -1,5 +1,9 @@
 # Writing a plugin
 
+> **New plugins: use version 2.** [`plugins/v2.md`](plugins/v2.md) describes the second plugin
+> system: full access to the app, one WebAssembly file for every platform, written in Rust with the
+> SDK in [`sdk/`](../sdk). Everything below is version 1, which goes on working unchanged.
+
 A plugin is a `.procraft-plugin` file. Someone imports it on the Plugins page, and it has a card there
 with Turn on, Turn off and Remove. With none on, the app is as it always was.
 

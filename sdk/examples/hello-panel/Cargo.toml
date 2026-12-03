@@ -1,0 +1,23 @@
+[package]
+name = "hello-panel"
+version = "1.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "An example ProCraft plugin: a command, a menu item, a panel, a setting and an event"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+procraft-plugin = { path = "../../procraft-plugin" }
+
+# Not a member of the app's workspace, and linked into nothing: it builds to a module of its own.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
+codegen-units = 1
