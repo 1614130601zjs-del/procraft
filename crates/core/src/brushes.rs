@@ -821,13 +821,14 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
-    /// Brush `index` of `set`, to draw its sample stroke with (see [`preview_twins`]).
+    /// Brush `index` of `set`, to draw its sample stroke with (see [`preview_twins`]): as it is now,
+    /// one open in the studio with its changes (the studio's Preview card follows them; the
+    /// picture a brush came with is put back if the studio is cancelled, or closed with the brush
+    /// looking as it did, see `keep_studio_thumbnail`).
     fn library_brush_to_preview(&self, set: u32, index: u32) -> Option<procraft_engine::brush::Brush> {
-        let at = (set as usize, index as usize);
         let mut brush = {
             let mut st = self.shared.lock();
-            let saved = st.studio.as_ref().filter(|(editing, _)| *editing == at).map(|(_, before)| before);
-            let mut brush = saved.unwrap_or(st.library.get(at.0)?.brushes.get(at.1)?).clone();
+            let mut brush = st.library.get(set as usize)?.brushes.get(index as usize)?.clone();
             preview_twins(&mut st, &mut brush);
             brush
         };
@@ -1514,9 +1515,12 @@ mod tests {
         let size = || s.set_studio_setting("preview_size".into(), 0.81);
         assert_eq!(png().as_ref(), Some(&rgba));
 
+        // changed in the studio, its preview follows the change (the studio's Preview card shows
+        // it on the desktop and the iPad), and cancelled, it shows its own picture again
         s.studio_begin();
-        size();
         assert_eq!(png().as_ref(), Some(&rgba));
+        size();
+        assert_ne!(png().as_ref(), Some(&rgba));
         s.studio_end(false);
         assert_eq!(png().as_ref(), Some(&rgba));
 
@@ -1534,6 +1538,30 @@ mod tests {
         if s.prepare_offscreen() {
             assert!(png().is_some(), "saving a change draws a new preview");
         }
+    }
+
+    /// The studio's Preview card (the desktop and the iPad draw it with `brush_preview`) follows the
+    /// brush open in the studio as it changes, and shows it as it was once the studio is cancelled.
+    /// (For a while it showed the brush as it was when the studio opened, whatever was changed.)
+    #[test]
+    fn the_studio_s_preview_card_follows_its_brush_s_changes() {
+        let s = CanvasSession::new(64, 64);
+        if !s.prepare_offscreen() {
+            return;
+        }
+        let b = s.current_brush();
+        let png = || s.brush_preview(b.set, b.index, 265, 81).map(|p| p.rgba);
+        let before = png();
+        assert!(before.is_some());
+        s.studio_begin();
+        s.set_studio_setting("preview_size".into(), 0.1);
+        let small = png();
+        s.set_studio_setting("preview_size".into(), 0.9);
+        let big = png();
+        assert!(small.is_some() && big.is_some());
+        assert_ne!(small, big, "the card follows the change");
+        s.studio_end(false);
+        assert_eq!(png(), before, "cancelled, as it was");
     }
 
     #[cfg(stock_quick_looks)]
