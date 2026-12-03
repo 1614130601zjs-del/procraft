@@ -17,7 +17,8 @@ struct OverlayUniform {
     srgb: u32,
     // the coarsest mip level the shape is read from, as for the stamps
     shape_lod_cap: f32,
-    _p1: u32,
+    // 1: the shape read unfiltered (sharp), as for the stamps
+    sharp: u32,
 }
 
 @group(0) @binding(0) var<uniform> ou: OverlayUniform;
@@ -56,8 +57,11 @@ fn vs_overlay(@builtin(vertex_index) vi: u32, inst: StampIn) -> Out {
     let r = max(inst.radius, 0.25);
     let rs = r * zoom;
     let half = vec2<f32>(r, max(r * inst.roundness, 1e-3));
-    // one screen pixel to spare for anti-aliasing, or as far as a shape's quad reaches
-    let q = corners[vi % 6u] * (half + max(1.0 / zoom, QUAD_REACH)) / half;
+    // one screen pixel to spare for anti-aliasing, or as far as a shape's quad reaches (the round
+    // tip's: its picture's square, as a stamp's, where it is worked out on the canvas's pixels)
+    let softened = ou.shape < 0 && ou.sharp == 0u && zoom >= 1.0;
+    let apron = max(vec2<f32>(max(1.0 / zoom, QUAD_REACH)), select(vec2<f32>(0.0), round_apron(half), softened));
+    let q = corners[vi % 6u] * (half + apron) / half;
     let local = q * half;
     let c = cos(inst.angle);
     let s = sin(inst.angle);
@@ -95,12 +99,16 @@ fn fs_overlay(i: Out) -> @location(0) vec4<f32> {
     let zoom = max(ou.m1.z, 1e-3);
     var a = 0.0;
     if (ou.shape < 0) {
-        let d = length(i.q) * r;
-        let rim = clamp(r - d + 0.5, 0.0, 1.0);
-        let soft = 1.0 - smoothstep(min(ou.m1.w, 0.999) * r, r + 0.5, d);
+        // as a stamp's (blend.wgsl's `round_cover`), worked out on the canvas's pixels where they
+        // show at least a screen pixel across; smaller, a one-screen-pixel rim
+        let canvas_r = r / zoom;
+        var cover = round_cover(r, length(i.q) * r, ou.m1.w, ou.shape_lod_cap, true);
+        if (zoom >= 1.0) {
+            cover = round_cover(canvas_r, length(i.q) * canvas_r, ou.m1.w, ou.shape_lod_cap, ou.sharp == 1u);
+        }
         // as a stamp's: under a canvas pixel across, only its area of one
-        let small = min(2.0 * r / zoom, 1.0);
-        a = min(rim, soft) * small * small;
+        let small = min(2.0 * canvas_r, 1.0);
+        a = cover * small * small;
     } else {
         // as a stamp's: filling its quad, at the same mip level
         let uv = i.q * i.fill * 0.5 + 0.5;

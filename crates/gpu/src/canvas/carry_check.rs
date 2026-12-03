@@ -321,9 +321,11 @@ mod tests {
 
     /// The check's stroke comes out alike through both rule passes on this GPU, so the check
     /// passes and the carry stays on; and its round part, which reads no brush image, as an RTX
-    /// 5060 lays it (1471.1 of paint on Vulkan, Direct3D 12 and OpenGL alike). The Adreno 750,
-    /// reading each stamp's rule inside the passes' loop, laid that part 1410.4 by the plain pass
-    /// and 1242.5 carried, 3281 of 8192 texels apart, and the check turned the carry off.
+    /// 5060 lays it (1447.0 of paint since the round tip's edge is read as a picture's, 1471.1
+    /// with its one-pixel rim on Vulkan, Direct3D 12 and OpenGL alike). The Adreno 750, reading
+    /// each stamp's rule inside the passes' loop, laid that part (with the one-pixel rim) 1410.4
+    /// by the plain pass and 1242.5 carried, 3281 of 8192 texels apart, and the check turned the
+    /// carry off.
     #[test]
     fn the_check_s_stroke_is_laid_alike_by_both_passes_and_the_carry_stays_on() {
         let Ok(gpu) = Gpu::headless() else { return };
@@ -342,7 +344,7 @@ mod tests {
             started.elapsed().as_secs_f64() * 1e3
         );
         assert_eq!(texels, 0, "the passes lay the check's stroke apart");
-        assert!((plain[1] / 1471.1 - 1.0).abs() < 0.01, "the round part: {} against 1471.1", plain[1]);
+        assert!((plain[1] / 1447.0 - 1.0).abs() < 0.01, "the round part: {} against 1447.0", plain[1]);
         assert!(carries, "the check turned the carry off");
     }
 

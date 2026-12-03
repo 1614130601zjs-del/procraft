@@ -109,7 +109,7 @@ struct OverlayUniform {
     shape: i32,
     srgb: u32,
     shape_lod_cap: f32,
-    _pad: u32,
+    sharp: u32,
 }
 /// The most painting sent to the GPU as one piece of work, by [`stamp_work`]. A driver stops work
 /// that runs too long and takes the device, and all it holds, with it: an Adreno 750 did at under
@@ -1631,8 +1631,26 @@ fn drawn_radius(style: &StrokeStyle, radius: f32, taper: f32) -> f32 {
         return r;
     }
     let taper = if taper.is_finite() { taper.clamp(0.0, 1.0) } else { 1.0 };
-    let (scale, growth) = round_tip_reach(style.hardness, if taper > 0.0 { r / taper } else { r });
-    r * scale + growth * taper
+    let before = if taper > 0.0 { r / taper } else { r };
+    let (scale, growth) = round_tip_reach(style.hardness, before);
+    // read as a picture is (filtered), its softer edge builds up that much further out
+    let filtered = if style.shape_sharp { 0.0 } else { round_filter_reach(before) };
+    (r * scale + (growth - filtered) * taper).max(0.0)
+}
+
+/// How much further out a stroke of round stamps of radius `r` builds up its edge read as a disc
+/// picture is (blend.wgsl's `round_cover`) than with the one-pixel rim [`round_tip_reach`] was
+/// measured with: a quarter of a pixel for a radius of 2 to 8, falling to half that by 32 as the
+/// softer edge counts for less of a wider line, and none for a radius of a pixel or less, whose
+/// levels' texels are finer than a pixel. Taken off the drawn radius, so a line keeps its width.
+/// (It goes with how densely the stamps lie. Modelled stroke by stroke for a hard tip at radii 4,
+/// 8, 16 and 32: 0.53, 0.44, 0.34 and 0.27 px laid 3% of its width apart, 0.31, 0.22, 0.18 and
+/// 0.12 laid 8% apart; measured on the GPU, 0.17 for Monoline's tip drawn so at radii 3 to 6.)
+fn round_filter_reach(r: f32) -> f32 {
+    if !r.is_finite() {
+        return 0.0;
+    }
+    0.25 * (r - 1.0).clamp(0.0, 1.0) * (1.0 - 0.5 * ((r - 8.0) / 24.0).clamp(0.0, 1.0))
 }
 
 /// A stamp's moving grain's depth and tile size, its share of the secondary colour and its tilt
@@ -5817,6 +5835,8 @@ impl Canvas {
             let radius = drawn_radius(&style, s.radius, s.taper);
             scale.map_or(radius, |k| scaled_radius(&style, radius, k))
         };
+        // (the round tip's edge, softened as a picture's is, stays within this too: see
+        // `round_tip_reaches_no_further_than_its_stamp_s_bounds`)
         let reach = |s: &Stamp| {
             let radius = drawn_at(s);
             let tall = if s.roundness.is_finite() { s.roundness.clamp(1.0, MOST_ROUNDNESS) } else { 1.0 };
@@ -14094,7 +14114,7 @@ impl Canvas {
                 shape: style.shape.map_or(-1, |s| s as i32),
                 srgb: u32::from(srgb),
                 shape_lod_cap: style.shape_lod_cap,
-                _pad: 0,
+                sharp: u32::from(style.shape_sharp),
             });
             let size = size_of::<StampInstance>() as u64;
             pass.set_pipeline(overlay_pipeline);
@@ -16045,7 +16065,8 @@ impl Pipelines {
                 log::warn!("Liquify can't run on this GPU: neither its passes in floats nor in integers could be made");
             }
         }
-        let overlay_module = module("overlay", include_str!("shaders/overlay.wgsl"));
+        let overlay_module =
+            module("overlay", concat!(include_str!("shaders/blend.wgsl"), include_str!("shaders/overlay.wgsl")));
         let stamp_pipeline = |label, blend| {
             crate::render_pipeline(
                 device,
@@ -18434,6 +18455,60 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
 
 #[cfg(test)]
 mod tests {
+    /// The round tip's edge, softened as a disc picture's is read through its levels (blend.wgsl's
+    /// `round_cover`, its levels worked out here as there), lays nothing past where a stroke counts
+    /// its stamp as reaching (√2 its radius, and the pixel `IRect::around` adds): its spline goes
+    /// a level's texel and a half past the disc, which is within that at every size, nor past its
+    /// picture's square, which its quad holds. Radii from a tenth of a pixel to 400, both
+    /// filterings' coarsest levels (8 and 16 texels).
+    #[test]
+    fn round_tip_reaches_no_further_than_its_stamp_s_bounds() {
+        use super::{SHAPE_LOD_CAP, SHAPE_LOD_CAP_CLASSIC};
+        let (side, share, quad_reach) = (1024.0f32, 0.797f32, std::f32::consts::FRAC_1_SQRT_2);
+        for cap in [SHAPE_LOD_CAP, SHAPE_LOD_CAP_CLASSIC] {
+            let coarsest = 256.0 / cap.exp2();
+            for k in 1..=4000 {
+                let r = k as f32 * 0.1;
+                let quad = 2.0 * (r / share + quad_reach);
+                let lod = (side / quad).log2().clamp(0.0, (side / coarsest).log2());
+                let level = lod.floor();
+                let t = quad * level.exp2() / side;
+                // the coarser level's texels, where the read mixes some of it in
+                let widest = if lod > level { 2.0 * t } else { t };
+                let laid = (r + 1.5 * widest).min(quad / 2.0 * std::f32::consts::SQRT_2);
+                let counted = r * std::f32::consts::SQRT_2 + 1.0;
+                assert!(laid <= counted, "radius {r}, cap {cap}: lays to {laid}, counted to {counted}");
+                // and its quad holds its picture's square (blend.wgsl's `round_apron`)
+                let apron = (r * (1.0 / share - 1.0) + quad_reach).max(1.0);
+                assert!(r + apron >= quad / 2.0 - 1e-4, "radius {r}: quad {} short of {}", r + apron, quad / 2.0);
+            }
+        }
+    }
+
+    /// A line of round stamps keeps its width with the round tip's edge softened as a picture's is:
+    /// the drawn radius comes in by about as far as that edge builds up further out (none for a
+    /// tip a pixel across, a quarter of a pixel from a radius of 2 to 8, half that by 32), never
+    /// below nothing, and not at all read texel by texel.
+    #[test]
+    fn the_softened_round_tip_comes_in_by_as_far_as_its_edge_goes_out() {
+        use super::{StrokeStyle, StrokeTool, drawn_radius, round_filter_reach};
+        assert_eq!(round_filter_reach(0.5), 0.0);
+        assert_eq!(round_filter_reach(1.0), 0.0);
+        assert!((round_filter_reach(4.0) - 0.25).abs() < 1e-6);
+        assert!((round_filter_reach(32.0) - 0.125).abs() < 1e-6);
+        assert!((round_filter_reach(500.0) - 0.125).abs() < 1e-6);
+        assert_eq!(round_filter_reach(f32::NAN), 0.0);
+        let mut style = StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0);
+        style.hardness = 0.95;
+        let filtered = drawn_radius(&style, 4.0, 1.0);
+        style.shape_sharp = true;
+        let sharp = drawn_radius(&style, 4.0, 1.0);
+        assert!((sharp - filtered - 0.25).abs() < 1e-5, "{sharp} {filtered}");
+        for r in [0.0f32, 0.01, 0.25, 1.0, 3.0] {
+            assert!(drawn_radius(&style, r, 0.0) >= 0.0);
+        }
+    }
+
     /// A stroke painting an adjustment on keeps the mask under it in a rectangle grown on the
     /// grid as it goes: each growth keeps only the strips it grew by, which with what was kept
     /// before cover the new rectangle once each, no pixel twice and none left out.

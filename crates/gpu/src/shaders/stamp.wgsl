@@ -114,8 +114,9 @@ fn vs_stamp(@builtin(vertex_index) vi: u32, inst: StampIn) -> StampOut {
     // a shape's quad keeps its reach however small the stamp; the round tip thins out by its area
     let r = max(inst.radius, select(0.25, 0.01, su.shape >= 0));
     let half = vec2<f32>(r, max(r * inst.roundness, 1e-3));
-    // one pixel to spare for anti-aliasing
-    let q = corners[vi % 6u] * (half + 1.0) / half;
+    // one pixel to spare for anti-aliasing; the round tip as far as its picture's square reaches
+    let apron = select(vec2<f32>(1.0), round_apron(half), su.shape < 0 && su.shape_sharp == 0u);
+    let q = corners[vi % 6u] * (half + apron) / half;
     let local = q * half;
     let c = cos(inst.angle);
     let s = sin(inst.angle);
@@ -251,11 +252,9 @@ fn stamp_paint(i: StampOut) -> vec4<f32> {
     var a = 0.0;
     var colour = i.color;
     if (su.shape < 0) {
-        let d = length(i.q) * r;
-        // a one-pixel anti-aliased rim, and the brush's own falloff from hardness·r outwards
-        let rim = clamp(r - d + 0.5, 0.0, 1.0);
-        let soft = 1.0 - smoothstep(min(su.hardness, 0.999) * r, r + 0.5, d);
-        a = min(rim, soft);
+        // the brush's own falloff from hardness·r outwards, its edge as a disc picture's read
+        // through its levels (see blend.wgsl's `round_cover`)
+        a = round_cover(r, length(i.q) * r, su.hardness, su.shape_lod_cap, su.shape_sharp == 1u);
     } else {
         // the shape fills the quad it is drawn on, which shows on a stamp a few pixels across
         let uv = i.q * i.fill * 0.5 + 0.5;

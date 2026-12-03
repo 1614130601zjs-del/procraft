@@ -1376,6 +1376,62 @@ fn a_round_tip_under_a_pixel_across_lays_only_its_area_of_one() {
     assert!(thinnest < 70 && thin > thinnest + 30 && full > 240, "{thinnest} {thin} {full}");
 }
 
+/// A hard round stamp's edge reads as a crisp disc picture's does through its levels, as every tip
+/// of the reference's is read: it falls from nine tenths to a tenth over 1.1 to 1.9 px at radii of
+/// 6, 20 and 60 (the reference's hard round, its picture read so: 1.30 to 1.57), where the
+/// formula's one-pixel rim fell over 0.7 (a stroke of such stamps built its edge up to half a
+/// pixel, a stair of whole pixels zoomed in). Read texel by texel (no filtering) it keeps that rim.
+#[test]
+fn a_round_stamp_s_edge_is_as_soft_as_a_disc_picture_s_read_through_its_levels() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let side = 160_u32;
+    let ramp = |radius: f32, sharp: bool| {
+        let mut doc = Document::new(side, side);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let mut s = style(StrokeTool::Paint, 1.0);
+        s.hardness = 1.0;
+        s.shape_sharp = sharp;
+        canvas.begin_stroke(doc.current(), s);
+        let c = Vec2::new(80.3, 80.6);
+        canvas.add_stamps(&[dot(c, radius)]);
+        canvas.end_stroke();
+        canvas.render(&gpu, &mut doc, None);
+        let layer = canvas.read_layer(&gpu, doc.current()).unwrap();
+        // the coverage by distance from the middle: the median of each tenth of a pixel
+        let mut bins = vec![Vec::new(); 1000];
+        for y in 0..side {
+            for x in 0..side {
+                let d = ((x as f32 + 0.5 - c.x).powi(2) + (y as f32 + 0.5 - c.y).powi(2)).sqrt();
+                if let Some(bin) = bins.get_mut((d * 10.0) as usize) {
+                    bin.push(f32::from(pixel(&layer, side, x, y)[3]) / 255.0);
+                }
+            }
+        }
+        let profile: Vec<(f32, f32)> = bins
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(k, b)| {
+                b.sort_by(f32::total_cmp);
+                (k as f32 / 10.0 + 0.05, b[b.len() / 2])
+            })
+            .collect();
+        let falls_below = |t: f32| {
+            let k = profile.iter().position(|p| p.1 < t).unwrap();
+            let (inner, outer) = (profile[k - 1], profile[k]);
+            inner.0 + (inner.1 - t) / (inner.1 - outer.1).max(1e-6) * (outer.0 - inner.0)
+        };
+        falls_below(0.1) - falls_below(0.9)
+    };
+    for radius in [6.0, 20.0, 60.0] {
+        let (soft, sharp) = (ramp(radius, false), ramp(radius, true));
+        eprintln!("radius {radius}: edge {soft:.2} px read through its levels, {sharp:.2} texel by texel");
+        assert!(soft > 1.1 && soft < 1.9, "radius {radius}: {soft}");
+        assert!(sharp < 1.0, "radius {radius}: {sharp}");
+    }
+}
+
 #[test]
 fn a_leaning_pen_shades_a_stamp_down_its_shape_cubed() {
     let Some(gpu) = gpu() else { return };
@@ -1797,10 +1853,11 @@ fn adjustments_redraw_the_layer_and_keep_to_the_selection() {
     canvas.set_filter(procraft_gpu::Filter::Blur { sigma: 6.0 });
     canvas.render(&gpu, &mut doc, None);
     let px = canvas.read_layer(&gpu, layer).unwrap();
-    // the left edge of the disc spreads outwards, the right edge stays sharp
+    // the left edge of the disc spreads outwards, the right edge stays sharp (full a pixel inside
+    // its edge's softening, nothing past it)
     assert!(pixel(&px, 64, 9, 32)[3] > 10, "{:?}", pixel(&px, 64, 9, 32));
     assert_eq!(pixel(&px, 64, 53, 32)[3], 0);
-    assert_eq!(pixel(&px, 64, 50, 32), [255, 0, 0, 255]);
+    assert_eq!(pixel(&px, 64, 49, 32), [255, 0, 0, 255]);
     canvas.end_transform(true);
     canvas.render(&gpu, &mut doc, None);
     assert!(canvas.can_undo());
@@ -2879,8 +2936,10 @@ fn wet_paint_mixes_with_what_is_under_it() {
     let layer = canvas.read_layer(&gpu, doc.current()).unwrap();
     let over = pixel(&layer, 64, 32, 32);
     assert!(over[0] > 135 && over[0] < 250, "mixed over the band: {over:?}");
+    // past it, the grey it carries as light as over it, within a few levels (225 over and 226 past
+    // with the round tip's one-pixel rim, 224 and 222 read as a picture is)
     let past = pixel(&layer, 64, 50, 32);
-    assert!(past[3] > 128 && past[0] < 250 && past[0] >= over[0], "past the band: {past:?}");
+    assert!(past[3] > 128 && past[0] < 250 && past[0] + 3 >= over[0], "past the band: {past:?}, over it {over:?}");
     // as one undo step
     canvas.undo();
     canvas.render(&gpu, &mut doc, None);
@@ -3985,9 +4044,10 @@ fn a_dual_brush_s_first_fades_into_its_second_s_colour() {
     let [r, _, b, a] = pixel(&both, 64, x, 16);
     assert!(a > 250, "{a}");
     assert!(r > 60 && b > 60, "red {r} blue {b} at {x}");
-    // the first's own colour in its middle, the second's past it
+    // the first's own colour in its middle, the second's past it (inside the second's edge,
+    // which a read of its levels softens a texel and a half each way)
     assert_eq!(pixel(&both, 64, 32, 16), [255, 0, 0, 255]);
-    assert_eq!(pixel(&both, 64, 60, 16), [0, 0, 255, 255]);
+    assert_eq!(pixel(&both, 64, 59, 16), [0, 0, 255, 255]);
 }
 
 #[test]
@@ -6434,7 +6494,9 @@ fn a_tapered_round_tip_thins_its_rim_too() {
     let Some(gpu) = gpu() else { return };
     let _check = NoErrors(&gpu);
     // the same small stamp, as drawn and as a taper thinned a bigger one to: the tapered one
-    // drawn as the whole stamp scaled down, its rim thinner
+    // drawn as the whole stamp scaled down, reaching less far past its size (the ink across its
+    // middle, in pixels of full paint: as its edge is softened, a count of the pixels past half
+    // goes by whole pixels and can't tell them apart)
     let width = |taper: f32| {
         let mut doc = Document::new(64, 64);
         let mut canvas = Canvas::new(&gpu, &doc).unwrap();
@@ -6445,10 +6507,10 @@ fn a_tapered_round_tip_thins_its_rim_too() {
         canvas.end_stroke();
         canvas.render(&gpu, &mut doc, None);
         let px = canvas.read_composite(&gpu).unwrap();
-        (0..64).filter(|&x| pixel(&px, 64, x, 32)[0] < 128).count()
+        (0..64).map(|x| f32::from(255 - pixel(&px, 64, x, 32)[0]) / 255.0).sum::<f32>()
     };
     let (whole, tapered) = (width(1.0), width(0.2));
-    assert!(tapered < whole, "{tapered} {whole}");
+    assert!(tapered + 0.2 < whole, "{tapered} {whole}");
 }
 
 #[test]

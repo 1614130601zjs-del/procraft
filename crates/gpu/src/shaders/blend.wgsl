@@ -388,3 +388,62 @@ fn blend(b: vec4<f32>, s: vec4<f32>, mode: u32) -> vec4<f32> {
     let rgb = s.a * (1.0 - b.a) * cs + s.a * b.a * mixed + (1.0 - s.a) * b.rgb;
     return vec4<f32>(rgb, s.a + b.a * (1.0 - s.a));
 }
+
+// The round tip drawn by its formula (a brush with no shape image), shared by the stamps, the wet
+// and smudge dabs and the predicted tail: it shows as a crisp disc picture does read through its
+// levels, as every other tip is read, so a stroke's edge builds up as soft as theirs (a one-pixel
+// rim, laid many times over, built up to a near hard step). The disc fills ROUND_SHARE of a square
+// picture ROUND_SIDE across, which fills the stamp's quad (ROUND_QUAD_REACH past it each way).
+const ROUND_SIDE: f32 = 1024.0;
+const ROUND_SHARE: f32 = 0.797;
+const ROUND_QUAD_REACH: f32 = 0.70710678;
+
+// The share of a quadratic B-spline a texel wide that lies out to `u` texels past its middle: a
+// crisp edge as a level's texels average it and a read between them smooths it.
+fn round_spline_cover(u: f32) -> f32 {
+    let x = clamp(u, -1.5, 1.5);
+    if (x < -0.5) {
+        let s = x + 1.5;
+        return s * s * s / 6.0;
+    }
+    if (x > 0.5) {
+        let s = 1.5 - x;
+        return 1.0 - s * s * s / 6.0;
+    }
+    return 0.5 + 0.75 * x - x * x * x / 3.0;
+}
+
+// How far past its half size `half` (pixels, each way) a round tip's quad reaches: the picture's
+// square past the disc, at least the pixel the formula's one-pixel rim took.
+fn round_apron(half: vec2<f32>) -> vec2<f32> {
+    return max(vec2<f32>(1.0), half * (1.0 / ROUND_SHARE - 1.0) + ROUND_QUAD_REACH);
+}
+
+// The round tip of radius `r` and hardness `hardness` at `d` pixels from its middle, its coarsest
+// level `lod_cap` levels below one of a brush image's 256 texels (the shape filtering's cap): the
+// disc's edge smoothed over the texels of the level its size reads (about a canvas pixel; finer
+// for a stamp under the coarsest level's texels across, coarser past the picture's side), the two
+// levels either side mixed as a read through them mixes them; the hardness's falloff widened by as
+// much. `sharp` (no filtering): the one-pixel rim, as a picture read texel by texel stays crisp.
+fn round_cover(r: f32, d: f32, hardness: f32, lod_cap: f32, sharp: bool) -> f32 {
+    let inner = min(hardness, 0.999) * r;
+    let outer = r + 0.5;
+    if (sharp) {
+        return min(clamp(r - d + 0.5, 0.0, 1.0), 1.0 - smoothstep(inner, outer, d));
+    }
+    let quad = 2.0 * (r / ROUND_SHARE + ROUND_QUAD_REACH);
+    let coarsest = 256.0 / exp2(lod_cap);
+    let lod = clamp(log2(ROUND_SIDE / quad), 0.0, log2(ROUND_SIDE / coarsest));
+    let level = floor(lod);
+    let between = lod - level;
+    // a texel of the finer level (pixels), and of the coarser twice as wide
+    let t = quad * exp2(level) / ROUND_SIDE;
+    let edge = mix(round_spline_cover((r - d) / t), round_spline_cover((r - d) / (2.0 * t)), between);
+    // the falloff smoothed as far: the levels' spread (a texel-wide B-spline's, a quarter of t
+    // squared) added to its own, from no further in than the middle (a soft tip stays full there)
+    let spread = mix(t * t, 4.0 * t * t, between) * 0.25;
+    let width = sqrt((outer - inner) * (outer - inner) + 20.0 * spread);
+    let middle = 0.5 * (inner + outer);
+    let soft = 1.0 - smoothstep(max(middle - 0.5 * width, 0.0), middle + 0.5 * width, d);
+    return min(edge, soft);
+}

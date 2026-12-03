@@ -241,7 +241,8 @@ fn merge_down_applies_each_mask_first() {
     canvas.undo();
     assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, lower, 1, 8), [200, 0, 0, 255]);
     assert_eq!(doc.layers().len(), 4);
-    assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, upper, 15, 8), [0, 0, 200, 255]);
+    // (inside its blue, clear of its edge's softening)
+    assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, upper, 13, 8), [0, 0, 200, 255]);
     for (&(x, y), was) in at.iter().zip(&shown) {
         assert_eq!(composite_at(&gpu, &mut doc, &mut canvas, x, y), *was, "undone, shown at {x}, {y}");
     }
@@ -287,7 +288,8 @@ fn merging_picked_layers_applies_each_mask_first() {
     canvas.undo();
     assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, lower, 1, 8), [200, 0, 0, 255]);
     assert_eq!(doc.layers().len(), 4);
-    assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, upper, 15, 8), [0, 0, 200, 255]);
+    // (inside its blue, clear of its edge's softening)
+    assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, upper, 13, 8), [0, 0, 200, 255]);
     canvas.redo();
     assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, lower, 11, 8), [0, 0, 200, 255]);
     assert_eq!(doc.layers().len(), 1);
@@ -598,26 +600,27 @@ fn smudge_drags_colour_and_undoes() {
     // red on the left half, blue on the right
     paint(&mut canvas, &doc, layer, [255, 0, 0], Vec2::new(-92.0, 8.0), 100.0, StrokeTool::Paint);
     paint(&mut canvas, &doc, layer, [0, 0, 255], Vec2::new(108.0, 8.0), 100.0, StrokeTool::Paint);
-    let before = layer_at(&gpu, &mut doc, &mut canvas, layer, 11, 8);
+    // (a couple of pixels into the blue, clear of its edge's softening)
+    let before = layer_at(&gpu, &mut doc, &mut canvas, layer, 12, 8);
     assert_eq!(before[..3], [0, 0, 255]);
     // drag from the red into the blue
     let stamps: Vec<Stamp> = (0..30).map(|i| Stamp::round(Vec2::new(2.0 + i as f32 * 0.4, 8.0), 4.0, 1.0)).collect();
     canvas.begin_stroke(layer, StrokeStyle::new(StrokeTool::Smudge, [0.0; 3], 1.0));
     canvas.add_stamps(&stamps);
-    let during = layer_at(&gpu, &mut doc, &mut canvas, layer, 11, 8);
+    let during = layer_at(&gpu, &mut doc, &mut canvas, layer, 12, 8);
     assert!(during[0] > 60, "red carried into the blue: {during:?}");
     canvas.end_stroke();
     canvas.render(&gpu, &mut doc, None);
     assert!(canvas.can_undo());
     canvas.undo();
-    assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, layer, 11, 8), before);
+    assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, layer, 12, 8), before);
 
     // a cancelled smudge leaves the layer as it was
     canvas.begin_stroke(layer, StrokeStyle::new(StrokeTool::Smudge, [0.0; 3], 1.0));
     canvas.add_stamps(&stamps);
     canvas.render(&gpu, &mut doc, None);
     canvas.cancel_stroke();
-    assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, layer, 11, 8), before);
+    assert_eq!(layer_at(&gpu, &mut doc, &mut canvas, layer, 12, 8), before);
 }
 
 #[test]

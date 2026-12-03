@@ -25,8 +25,9 @@ fn rule_stamp(k: u32, p: vec2<f32>, out: ptr<function, StampOut>) -> bool {
     let c = cos(angle);
     let s = sin(angle);
     let q = vec2<f32>(d.x * c + d.y * s, -d.x * s + d.y * c) / half;
-    // the quad, a pixel to spare past the stamp
-    let reach = (half + 1.0) / half;
+    // the quad, a pixel to spare past the stamp (the round tip: its picture's square, as vs_stamp)
+    let apron = select(vec2<f32>(1.0), round_apron(half), su.shape < 0 && su.shape_sharp == 0u);
+    let reach = (half + apron) / half;
     if (abs(q.x) > reach.x || abs(q.y) > reach.y) {
         return false;
     }

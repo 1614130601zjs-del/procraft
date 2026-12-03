@@ -8250,9 +8250,10 @@ fn preview_held_while_painting_an_adjustment_on_shows_the_layer_as_it_was() {
 #[test]
 fn painting_an_adjustment_on_keeps_only_what_each_stroke_reached_to_undo_it() {
     use crate::adjust_menu::Adjustment;
-    // the canvas four times the window
+    // the canvas four times the window; dabs wide enough that their middles are full (a dab a few
+    // pixels across, its edge read as a disc picture's is, falls a level short of it there)
     let Some(s) = session(2048, 512) else { return };
-    s.set_brush_size(0.1);
+    s.set_brush_size(0.25);
     s.set_color(1.0, 0.0, 0.0);
     let dab = |x: f32| {
         s.stroke_begin(PointerKind::Finger, vec![sample(x, 256.0, 0.0)]);
@@ -21734,8 +21735,9 @@ fn a_dip_pen_at_its_least_draws_a_fine_line_at_any_zoom_and_pressure() {
     };
     for off in [0.0, 0.5] {
         let Some(least) = ink(0.01, 1.0, 1.0, off) else { return };
-        // a line of about a pixel and a half at its least, the same zoomed in
-        assert!(least < 1.8, "{least} at {off}");
+        // a line of about a pixel and a half at its least, the same zoomed in (1.80 since its edge
+        // is read as a disc picture's, whose levels at this size are finer than the one-pixel rim)
+        assert!(least < 1.85, "{least} at {off}");
         assert!((ink(0.01, 1.0, 4.0, off).unwrap() - least).abs() < 0.02);
         // a light touch takes its usual size down to about that, a firm one doesn't
         let light = ink(0.335, 0.02, 1.0, off).unwrap();

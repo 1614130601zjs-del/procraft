@@ -2520,7 +2520,8 @@ fn pixel_spray() -> Brush {
 }
 
 fn pixel_round() -> Brush {
-    named("Pixel Round", Brush { shape: Shape::default(), ..pixel() })
+    // read texel by texel: its round tip keeps its one-pixel rim, crisp as pixel art wants it
+    with(named("Pixel Round", Brush { shape: Shape::default(), ..pixel() }), &[("shape_filtering", 0.0)])
 }
 
 fn pixel_line() -> Brush {

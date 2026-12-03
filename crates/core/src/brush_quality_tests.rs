@@ -130,6 +130,164 @@ fn the_round_pens_rims_fade_as_their_stock_tips_do() {
     }
 }
 
+/// A finger line drawn up and right at 30 degrees on the session's canvas (window pixels its own),
+/// from (300, 700) to (560, 550), 56 samples 8 ms apart (as a finger drags it): the layer's
+/// coverage (0..1), the stroke undone after.
+fn slant_line(s: &CanvasSession) -> Vec<f32> {
+    let layer = s.layers()[0].id;
+    let at = |e: usize| {
+        let t = e as f32 / 56.0;
+        PenSample { pressure: 1.0, ..sample(300.0 + 260.0 * t, 700.0 - 150.0 * t, e as f64 * 8.0) }
+    };
+    s.stroke_begin(PointerKind::Finger, vec![at(0)]);
+    for e in 1..=56 {
+        s.stroke_add(vec![at(e)]);
+        if e % 4 == 0 {
+            drawn(s);
+        }
+    }
+    s.stroke_end(vec![]);
+    drawn(s);
+    let px = s.copy_layer_contents(layer).unwrap().rgba;
+    s.undo();
+    drawn(s);
+    px.chunks(4).map(|c| f32::from(c[3]) / 255.0).collect()
+}
+
+/// Across the middle of a line drawn by [`slant_line`] (its middle two fifths): its width at half
+/// its strength and how far its edges take to fall from nine tenths of it to a tenth, from every
+/// pixel's coverage by its distance from the line (the median in each tenth of a pixel, the line's
+/// middle found as the coverage's own), so that every place a pixel's middle falls on the edge
+/// counts, not only those a row of pixels holds.
+fn slant_edge(a: &[f32], side: usize) -> (f32, f32) {
+    let (ux, uy) = (260.0 / 300.0f32, -150.0 / 300.0f32);
+    let (nx, ny) = (-uy, ux);
+    // the line's own middle across: the coverage's weighted mean distance from the drawn path
+    let near = |x: usize, y: usize| {
+        let (px, py) = (x as f32 + 0.5 - 300.0, y as f32 + 0.5 - 700.0);
+        let along = px * ux + py * uy;
+        (along > 0.3 * 300.0 && along < 0.7 * 300.0).then_some(px * nx + py * ny)
+    };
+    let (mut sum, mut weight) = (0.0, 0.0);
+    for y in 0..side {
+        for x in 0..side {
+            if let Some(d) = near(x, y).filter(|d| d.abs() < 40.0) {
+                sum += d * a[y * side + x];
+                weight += a[y * side + x];
+            }
+        }
+    }
+    let middle = sum / weight.max(1e-6);
+    let mut bins = vec![Vec::new(); 800];
+    for y in 0..side {
+        for x in 0..side {
+            if let Some(d) = near(x, y).map(|d| d - middle).filter(|d| d.abs() < 40.0) {
+                bins[((d + 40.0) * 10.0) as usize].push(a[y * side + x]);
+            }
+        }
+    }
+    let profile: Vec<(f32, f32)> = bins
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, b)| !b.is_empty())
+        .map(|(k, b)| {
+            b.sort_by(f32::total_cmp);
+            (k as f32 / 10.0 - 40.0 + 0.05, b[b.len() / 2])
+        })
+        .collect();
+    let peak = profile.iter().map(|p| p.1).fold(0.0, f32::max);
+    // going out from the middle on one side: where it first falls below `t` of the peak
+    let fall = |out: &[(f32, f32)], t: f32| {
+        let k = out.iter().position(|p| p.1 < t * peak)?;
+        let (inner, outer) = (out[k.checked_sub(1)?], out[k]);
+        Some(inner.0.abs() + (inner.1 - t * peak) / (inner.1 - outer.1).max(1e-6) * (outer.0.abs() - inner.0.abs()))
+    };
+    let (mut widths, mut edges) = (0.0, Vec::new());
+    let ahead: Vec<(f32, f32)> = profile.iter().copied().filter(|p| p.0 >= 0.0).collect();
+    let behind: Vec<(f32, f32)> = profile.iter().rev().copied().filter(|p| p.0 < 0.0).collect();
+    for side in [&ahead, &behind] {
+        let (Some(nine), Some(half), Some(tenth)) = (fall(side, 0.9), fall(side, 0.5), fall(side, 0.1)) else {
+            return (0.0, 0.0);
+        };
+        widths += half;
+        edges.push(tenth - nine);
+    }
+    (widths, edges.iter().sum::<f32>() / edges.len() as f32)
+}
+
+/// A round tip drawn by its formula (no picture: our earlier brushes, a new brush, a brush file's
+/// computed round tip) shows the edge a disc picture does read through its levels, as every tip of
+/// the reference's is read: a line of it no harder at its edge than Monoline's (the stock hard
+/// round, our disc picture, whose lines match the reference's: 0.91 px from nine tenths to a tenth
+/// across a 30-degree line at its least, the reference's 0.86 to 0.88), and as wide as it was.
+/// Measured: the formula's one-pixel rim, laid over itself stamp by stamp, built up to 0.52 to 0.55
+/// px against the disc picture's 0.89 to 1.08 (a stair of whole pixels zoomed in); now within a
+/// fifth of it.
+#[test]
+fn a_round_tip_drawn_by_its_formula_edges_as_the_disc_picture_does() {
+    let Some(s) = session(1100, 1100) else { return };
+    let (i, j) = find(&s, "Calligraphy", "Monoline");
+    let kept = s.shared.lock().library[i as usize].brushes[j as usize].clone();
+    for size in [0.02, 0.1, 0.4] {
+        let mut st = s.shared.lock();
+        st.library[i as usize].brushes[j as usize] = kept.clone();
+        drop(st);
+        assert!(s.select_brush(i, j));
+        s.set_color(0.0, 0.0, 0.0);
+        s.set_brush_size(size);
+        let (disc_width, disc_edge) = slant_edge(&slant_line(&s), 1100);
+        // the same brush drawn by the formula, its disc as wide as the picture's (which fills
+        // 0.797 of its stamp)
+        {
+            let mut st = s.shared.lock();
+            let b = &mut st.library[i as usize].brushes[j as usize];
+            b.shape.image = None;
+            b.shape.source = None;
+            b.hardness = 1.0;
+            b.max_size *= procraft_engine::textures::HARD_ROUND_SHARE;
+            b.min_size *= procraft_engine::textures::HARD_ROUND_SHARE;
+        }
+        assert!(s.select_brush(i, j));
+        s.set_color(0.0, 0.0, 0.0);
+        s.set_brush_size(size);
+        let (width, edge) = slant_edge(&slant_line(&s), 1100);
+        eprintln!("size {size}: disc picture {disc_width:.2} px, edge {disc_edge:.2}; formula {width:.2}, {edge:.2}");
+        assert!(edge / disc_edge > 0.8 && edge / disc_edge < 1.25, "{size}: {edge} against {disc_edge}");
+        assert!((width - disc_width).abs() < 0.08 * disc_width + 0.4, "{size}: {width} against {disc_width}");
+    }
+    s.shared.lock().library[i as usize].brushes[j as usize] = kept;
+}
+
+/// Our earlier ink brushes, all drawn by the round tip's formula, ink lines with an edge as soft as
+/// the reference's hard round's (0.86 to 1.03 px from nine tenths to a tenth across a 30-degree
+/// line, 7 to 17 px wide): they built up to about half a pixel, a stair of whole pixels zoomed in.
+/// Each at its first size of these giving a line 6 px wide or more (a thinner line's edge is
+/// crisper, as the reference's thin lines are: its Studio Pen 3.2 px wide, 0.45). Pixel Round, read
+/// texel by texel, keeps its crisp rim.
+#[test]
+fn the_earlier_ink_brushes_edge_their_lines_as_the_reference_s_hard_round() {
+    let Some(s) = session(1100, 1100) else { return };
+    let line_at = |set: &str, name: &str, size: f32| {
+        let (i, j) = find(&s, set, name);
+        assert!(s.select_brush(i, j));
+        s.set_color(0.0, 0.0, 0.0);
+        s.set_brush_size(size);
+        slant_edge(&slant_line(&s), 1100)
+    };
+    for name in ["Studio Ink", "Comic Ink", "Round Pen", "Fine Liner"] {
+        let wide = [0.3, 0.5, 0.8, 1.0]
+            .into_iter()
+            .map(|size| (size, line_at(crate::stock_library::LEGACY_SET, name, size)))
+            .find(|(_, (width, _))| *width >= 6.0);
+        let Some((size, (width, edge))) = wide else { panic!("{name}: no line 6 px wide") };
+        eprintln!("{name} at {size}: {width:.2} px wide, its edge {edge:.2} px");
+        assert!(edge > 0.75 && edge < 1.6, "{name}: {edge}");
+    }
+    let (width, edge) = line_at(crate::stock_library::LEGACY_SET, "Pixel Round", 0.5);
+    eprintln!("Pixel Round: {width:.2} px wide, its edge {edge:.2} px");
+    assert!(width > 3.0 && edge < 1.0, "{width} {edge}");
+}
+
 #[test]
 fn stock_grains_use_the_dimensions_of_the_recreated_artwork() {
     let s = CanvasSession::new(32, 32);
