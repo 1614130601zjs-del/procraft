@@ -587,6 +587,196 @@ fn an_artwork_opened_where_new_textures_start_stale_comes_back_and_saves_exactly
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Discord (12-02, a GeForce GT 710 under Vulkan): after a Crop & Resize, the artwork opened again
+/// had its layers' clear parts in blocks of what the GPU's memory last held (the canvas let go
+/// before, and in one layer rows of the interface's own lettering), and the next save wrote them
+/// into its files. Its new textures came stale as Intel's do under Direct3D 12 (#485), the only
+/// GPUs they were cleared on. Each way a crop takes the layers across (moved by whole pixels past
+/// the old canvas's edges, turned, resized; with every layer on the GPU, and past the budget
+/// worked out on the CPU, kept compressed and brought back), then saved and opened: left stale,
+/// the memory's blocks show; with each texture cleared as it is made, as every GPU of a computer
+/// now has them, each layer is as the CPU works the crop out (clear past the old canvas), before
+/// saving and after opening, on whichever backend runs the test (`WGPU_BACKEND`).
+#[test]
+fn a_crop_saved_and_opened_where_new_textures_come_stale_keeps_nothing_the_memory_held() {
+    use procraft_gpu::{STALE, StaleTextures};
+    let Some(gpu) = gpu() else { return };
+    if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+        assert_eq!(gpu.stale_textures(), StaleTextures::Cleared, "a computer's GPU clears its new textures");
+    }
+    gpu.draw_copies(false);
+    let (w, h) = (1078, 1470);
+    let want = vec![painted_to_its_edges(w, h), pictures(w, h).swap_remove(2)];
+    // what was cropped, the rectangle kept (x, y, width, height), its turn and the size it is resized to
+    type Crop = (&'static str, [f32; 4], f32, Option<(u32, u32)>);
+    let crops: [Crop; 3] = [
+        ("moved by whole pixels past the edges", [84.0, -131.0, 940.0, 1640.0], 0.0, None),
+        ("turned", [40.5, 30.0, 900.0, 1300.0], 0.2, None),
+        ("resized", [0.0, 0.0, w as f32, h as f32], 0.0, Some((940, 1241))),
+    ];
+    let (mut wrong, mut stale_seen) = (Vec::new(), Vec::new());
+    for (k, (what, [x, y, cw, ch], angle, size)) in crops.into_iter().enumerate() {
+        let c = procraft_engine::crop::crop([x, y, cw, ch], angle, size);
+        let expected: Vec<Vec<u8>> = want.iter().map(|p| procraft_engine::crop::resample(p, w, h, &c)).collect();
+        // moved by whole pixels every pixel comes across as it was; resampled on the GPU, its float
+        // sums may round a level apart from the CPU's
+        let most = if c.whole_pixels().is_some() { 0 } else { 1 };
+        for parked in [false, true] {
+            for how in [StaleTextures::Left, StaleTextures::Cleared] {
+                gpu.emulate_stale_textures(StaleTextures::Fresh);
+                let (s, ids) = artwork(&gpu, w, h, &want);
+                gpu.emulate_stale_textures(how);
+                if parked && let Some(canvas) = s.shared.lock().canvas.as_mut() {
+                    // room for one layer of the new size: the other goes across on the CPU, compressed
+                    canvas.set_resident_budget(u64::from(c.width) * u64::from(c.height) * 4);
+                }
+                let (rw, rh) = size.unwrap_or((0, 0));
+                assert!(s.crop_canvas(x, y, cw, ch, angle, size.is_some(), rw, rh), "{what}");
+                assert_eq!(s.take_failure(), None, "{what}");
+                let says = format!("{what}{}, {how:?}", if parked { ", one layer compressed" } else { "" });
+                // brought back to the GPU as painting would, then saved and opened again
+                bring_back(&s, &ids);
+                let cropped = layers_now(&s, &ids);
+                let dir = folder(&format!("crop-stale-{k}-{parked}-{how:?}"));
+                s.save(text(&dir)).expect("saved");
+                drop(s);
+                let o = opened(&dir, &gpu, 0, false);
+                let reopened = layers_now(&o, &ids);
+                drop(o);
+                let _ = std::fs::remove_dir_all(&dir);
+                for (when, got) in [("cropped", &cropped), ("saved and opened", &reopened)] {
+                    let stale: usize = got.iter().map(|l| l.chunks(4).filter(|p| *p == STALE).count()).sum();
+                    if how == StaleTextures::Left {
+                        if stale > 0 {
+                            stale_seen.push(format!("{says}, {when}: {stale} pixels"));
+                        }
+                        continue;
+                    }
+                    for (n, (g, e)) in got.iter().zip(&expected).enumerate() {
+                        let off = if g.len() == e.len() {
+                            g.iter().zip(e).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+                        } else {
+                            u8::MAX
+                        };
+                        if off > most || stale > 0 {
+                            wrong.push(format!("{says}, {when}, layer {n}: {off} levels off, {stale} stale pixels"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    gpu.emulate_stale_textures(StaleTextures::Fresh);
+    assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    // the test sees what it guards against: left stale, the memory's blocks show
+    assert!(!stale_seen.is_empty(), "left stale, no way showed what the memory held");
+    eprintln!("left stale:\n{}", stale_seen.join("\n"));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What clearing each new texture as it is made costs, now that every GPU of a computer does (see
+/// `procraft_gpu::stale`), on the canvas of the Discord report above (2048 × 2220, six layers): how
+/// many textures strokes, undo, a crop and opening make, and what a layer-sized texture's clear
+/// takes on this GPU beside making one wgpu clears itself (printed). Bounds: the clear under 15 ms
+/// a texture (a GT 710 writes the 18 MB in about 1.5), and a stroke making no more than two.
+#[test]
+fn clearing_each_new_texture_as_it_is_made_costs_little_beside_what_makes_them() {
+    use crate::tests::sample;
+    use crate::{PointerKind, ToolKind};
+    use procraft_gpu::{StaleTextures, wgpu};
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (2048, 2220);
+    let mut kinds = pictures(w, h);
+    let edges = painted_to_its_edges(w, h);
+    let pics: Vec<Vec<u8>> = (0..6).map(|i| if i % 2 == 0 { edges.clone() } else { kinds[i % 4].clone() }).collect();
+    kinds.clear();
+    let (s, ids) = artwork(&gpu, w, h, &pics);
+    let dir = folder("clear-cost");
+    s.save(text(&dir)).expect("saved");
+    let made = || gpu.textures_made();
+    s.set_tool(ToolKind::Paint);
+    let at = made();
+    for k in 0..10 {
+        let y = 100.0 + k as f32 * 180.0;
+        s.stroke_begin(PointerKind::Finger, vec![sample(100.0, y, 0.0)]);
+        s.stroke_add((1..20).map(|i| sample(100.0 + i as f32 * 90.0, y, f64::from(i) * 8.0)).collect());
+        s.stroke_end(vec![]);
+        let _ = layers_now(&s, &ids[..1]);
+    }
+    let strokes = made() - at;
+    let at = made();
+    for _ in 0..3 {
+        assert!(s.undo().is_some());
+        let _ = layers_now(&s, &ids[..1]);
+    }
+    let undos = made() - at;
+    let at = made();
+    assert!(s.crop_canvas(0.0, 0.0, w as f32, h as f32, 0.0, true, 1880, 2482));
+    let _ = layers_now(&s, &ids);
+    let crop = made() - at;
+    drop(s);
+    let at = made();
+    let o = opened(&dir, &gpu, 0, false);
+    let opening = made() - at;
+    drop(o);
+    let _ = std::fs::remove_dir_all(&dir);
+    // a layer-sized texture made, wgpu clearing it at its first use (a pass loading it) or cleared
+    // by drawing as it is made, waited for
+    let desc = wgpu::TextureDescriptor {
+        label: Some("cost"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    };
+    let each = |how| {
+        gpu.emulate_stale_textures(how);
+        gpu.wait().expect("waited");
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            let texture = gpu.texture(&desc);
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("cost"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
+            gpu.queue.submit([encoder.finish()]);
+        }
+        gpu.wait().expect("waited");
+        started.elapsed().as_secs_f64() * 1000.0 / 8.0
+    };
+    let (own, cleared) = (each(StaleTextures::Fresh), each(StaleTextures::Cleared));
+    gpu.emulate_stale_textures(StaleTextures::Fresh);
+    let info = gpu.adapter.get_info();
+    eprintln!(
+        "{} ({:?}), {w}×{h}: textures made by 10 strokes {strokes}, 3 undos {undos}, a crop of 6 layers {crop}, \
+         opening 6 layers {opening}; a texture made and first loaded {own:.2} ms, cleared as it is made {cleared:.2} ms \
+         ({:+.2} ms a texture)",
+        info.name,
+        info.backend,
+        cleared - own
+    );
+    assert!(cleared - own < 15.0, "a clear took {:.2} ms more", cleared - own);
+    assert!(strokes <= 20, "10 strokes made {strokes} textures");
+    assert_eq!(gpu.errors(), 0, "GPU validation errors");
+}
+
 /// An artwork taller than a GPU's textures can be (made on another), opened on it: no canvas can be
 /// made, and saving it (as the autosave would) leaves every layer's file as it was, so on a GPU
 /// that holds it every layer comes back exactly.

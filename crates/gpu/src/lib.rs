@@ -54,7 +54,7 @@ pub use scene::{
 };
 pub use sent::{Queue, work_sent_here};
 pub use sphere::{SphereLook, SpherePreview, preview_environment};
-pub use stale::{STALE, StaleTextures, draws_copies, starts_stale};
+pub use stale::{STALE, StaleTextures, clears_new_textures, draws_copies, starts_stale};
 pub use wgpu;
 
 #[cfg(windows)]
@@ -855,9 +855,11 @@ impl Gpu {
         if weak(&info) {
             log::info!("a weak GPU: the frosted glass is blurred from a smaller picture");
         }
-        let stale = starts_stale(&info);
-        if stale {
+        let stale = clears_new_textures(&info);
+        if starts_stale(&info) {
             log::info!("new textures start stale on this GPU: each is cleared as it is made");
+        } else if stale {
+            log::info!("new textures are each cleared as they are made (a computer's GPU)");
         }
         // (`PROCRAFT_DRAWN_COPIES`: as such a GPU, for running the tests so)
         let drawn = draws_copies(&info) || std::env::var_os("PROCRAFT_DRAWN_COPIES").is_some();

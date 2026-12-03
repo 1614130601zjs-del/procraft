@@ -22,6 +22,14 @@
 //! canvas let go before, scrambled, which the next save wrote into the layer's file (#485). So
 //! every Intel GPU on Direct3D 12 has its textures cleared as they are made, whatever its name.
 //!
+//! It isn't Intel's alone: on a GeForce GT 710 under Vulkan, an artwork opened again after a
+//! Crop & Resize came up with its layers' clear parts in blocks of what the memory last held (the
+//! canvas let go before, scrambled, and in one layer rows of the interface's own lettering), and
+//! the next save wrote them into its files. So on a computer every GPU has its textures cleared as
+//! they are made (see [`clears_new_textures`]), on every backend, whatever its maker: a clear
+//! drawn as each texture is made costs little beside losing an artwork. (Tablets and phones keep
+//! wgpu's own clear until a GPU of theirs shows the same.)
+//!
 //! Tests on other GPUs can make textures as such a GPU's (see [`Gpu::emulate_stale_textures`]):
 //! with the clear, or without it, when a copy into a texture not yet written leaves the blocks it
 //! would write all zero holding [`STALE`] instead, as the memory would.
@@ -45,7 +53,8 @@ pub enum StaleTextures {
     /// Cleared before they are first read (wgpu's own doing): every GPU but those below.
     Fresh,
     /// Stale until written, so each is made one that can be drawn into and is cleared by drawing
-    /// as it is made: Intel's GPUs on Direct3D 12.
+    /// as it is made: Intel's GPUs on Direct3D 12, and every GPU of a computer (see
+    /// [`clears_new_textures`]).
     Cleared,
     /// Stale, and left so (a test's, to see what the clear keeps from happening): a copy into a
     /// texture not yet written leaves the blocks it would write all zero holding [`STALE`].
@@ -96,6 +105,28 @@ pub fn starts_stale(info: &wgpu::AdapterInfo) -> bool {
     info.backend == wgpu::Backend::Dx12 && (info.vendor == INTEL || info.name.starts_with("Intel(R)"))
 }
 
+/// The most mip levels and layers one command buffer clearing a new texture clears (see
+/// [`Gpu::clear_by_drawing`]). wgpu keeps a table of what each of its pooled command encoders drew
+/// into (on Vulkan a framebuffer each), emptied after but kept as big as it ever was, for as long as
+/// the app runs: the brushes' pictures (a layer each, nine levels) cleared in one command buffer
+/// grew an encoder's to about 330 KB, and in turn every pooled encoder's, so each artwork opened
+/// or canvas made took up 50 to 120 KB more.
+const CLEARS_A_SUBMIT: usize = 32;
+
+/// Whether the app runs on a computer (Windows, Linux, a Mac), not a tablet or a phone.
+const ON_A_COMPUTER: bool = !cfg!(any(target_os = "android", target_os = "ios"));
+
+/// Whether a GPU's new textures are each cleared as they are made (see the module's note): where
+/// they are known to start stale, and on every GPU of a computer, on any backend.
+pub fn clears_new_textures(info: &wgpu::AdapterInfo) -> bool {
+    clears_new_textures_on(info, ON_A_COMPUTER)
+}
+
+/// [`clears_new_textures`] where the app runs on a computer (`computer`) or not.
+fn clears_new_textures_on(info: &wgpu::AdapterInfo, computer: bool) -> bool {
+    computer || starts_stale(info)
+}
+
 /// A part of a texture not yet written, made while textures were made as stale ones without the
 /// clear (see [`StaleTextures::Left`]): the texture, its mip level and layer, and whether it was
 /// asked for as one to draw into (wgpu then clears it by drawing, before any copy that doesn't
@@ -122,6 +153,12 @@ pub(crate) struct Stale {
     drawn: AtomicBool,
     copies_drawn: AtomicU64,
     copies_not_drawn: AtomicU64,
+    /// How many textures have been made through [`Gpu::texture`] (for tests and their numbers).
+    made: AtomicU64,
+    /// How many command buffers clearing textures as they are made have been sent, and how many
+    /// levels and layers they cleared (see [`Gpu::clear_by_drawing`]; for tests).
+    clear_submits: AtomicU64,
+    parts_cleared: AtomicU64,
     drawers: Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
 }
 
@@ -136,6 +173,9 @@ impl Stale {
             drawn: AtomicBool::new(draws_copies),
             copies_drawn: AtomicU64::new(0),
             copies_not_drawn: AtomicU64::new(0),
+            made: AtomicU64::new(0),
+            clear_submits: AtomicU64::new(0),
+            parts_cleared: AtomicU64::new(0),
             drawers: Mutex::new(Vec::new()),
         }
     }
@@ -283,6 +323,12 @@ impl Gpu {
         self.stale.copies_drawn.load(Ordering::Relaxed)
     }
 
+    /// How many textures have been made through [`Gpu::texture`] on this device and its clones.
+    #[doc(hidden)]
+    pub fn textures_made(&self) -> u64 {
+        self.stale.made.load(Ordering::Relaxed)
+    }
+
     /// How many texture copies couldn't be drawn where copies are (copied as before).
     #[doc(hidden)]
     pub fn copies_not_drawn_count(&self) -> u64 {
@@ -308,6 +354,7 @@ impl Gpu {
     /// made, before any copy or write reaches it. Where copies are drawn, one that can be read
     /// and drawn into when it is copied (see [`Gpu::copies_drawn`]).
     pub fn texture(&self, desc: &wgpu::TextureDescriptor<'_>) -> wgpu::Texture {
+        self.stale.made.fetch_add(1, Ordering::Relaxed);
         let desc = &wgpu::TextureDescriptor { usage: self.usage_for_copies(desc), ..desc.clone() };
         let how = self.stale_textures();
         if how == StaleTextures::Fresh {
@@ -369,40 +416,52 @@ impl Gpu {
         texture
     }
 
-    /// Clears every mip level and layer of `texture` by drawing (made able to be drawn into).
+    /// Clears every mip level and layer of `texture` by drawing (made able to be drawn into), at
+    /// most [`CLEARS_A_SUBMIT`] of them a command buffer.
     fn clear_by_drawing(&self, texture: &wgpu::Texture) {
+        let layers = texture.depth_or_array_layers();
+        let parts: Vec<(u32, u32)> =
+            (0..texture.mip_level_count()).flat_map(|mip| (0..layers).map(move |layer| (mip, layer))).collect();
+        for some in parts.chunks(CLEARS_A_SUBMIT) {
+            self.clear_parts_by_drawing(texture, some);
+        }
+    }
+
+    /// The mip levels and layers `parts` of `texture` cleared by drawing, in a command buffer of
+    /// their own.
+    fn clear_parts_by_drawing(&self, texture: &wgpu::Texture, parts: &[(u32, u32)]) {
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("texture cleared") });
-        for mip in 0..texture.mip_level_count() {
-            for layer in 0..texture.depth_or_array_layers() {
-                let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("texture cleared"),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    base_mip_level: mip,
-                    mip_level_count: Some(1),
-                    base_array_layer: layer,
-                    array_layer_count: Some(1),
-                    ..Default::default()
-                });
-                drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("texture cleared"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                }));
-            }
+        for &(mip, layer) in parts {
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("texture cleared"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: mip,
+                mip_level_count: Some(1),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("texture cleared"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
         }
         self.queue.submit([encoder.finish()]);
+        self.stale.clear_submits.fetch_add(1, Ordering::Relaxed);
+        self.stale.parts_cleared.fetch_add(parts.len() as u64, Ordering::Relaxed);
     }
 
     /// The layers of `into` a copy of `layers` layers to it reaches that are still unwritten and
@@ -976,6 +1035,50 @@ mod tests {
         assert!(!starts_stale(&gpu("AMD Radeon(TM) Graphics", 0x1002, wgpu::Backend::Dx12)));
     }
 
+    /// On a computer every GPU has its new textures cleared as they are made, on every backend and
+    /// whatever its maker: a GeForce GT 710 under Vulkan left an artwork's layers stale as it opened
+    /// after a Crop & Resize (Discord, 12-02), as Intel's did under Direct3D 12. On a tablet or a
+    /// phone only the GPUs known to start stale are, the rest keeping wgpu's own clear; and the app
+    /// built for this computer clears them.
+    #[test]
+    fn new_textures_are_cleared_as_they_are_made_on_every_gpu_of_a_computer() {
+        let gpu = |name: &str, vendor: u32, backend, kind| wgpu::AdapterInfo {
+            name: name.into(),
+            vendor,
+            ..wgpu::AdapterInfo::new(kind, backend)
+        };
+        use wgpu::Backend::{Dx12, Gl, Metal, Vulkan};
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let gpus = [
+            gpu("NVIDIA GeForce GT 710", 0x10de, Vulkan, DiscreteGpu),
+            gpu("NVIDIA GeForce GT 710", 0x10de, Dx12, DiscreteGpu),
+            gpu("GeForce GT 710/PCIe/SSE2", 0x10de, Gl, DiscreteGpu),
+            gpu("AMD Radeon(TM) Graphics", 0x1002, Vulkan, IntegratedGpu),
+            gpu("AMD Radeon(TM) Graphics", 0x1002, Dx12, IntegratedGpu),
+            gpu("Intel(R) UHD Graphics 630", INTEL, Vulkan, IntegratedGpu),
+            gpu("Intel(R) UHD Graphics 630", INTEL, Dx12, IntegratedGpu),
+            gpu("Apple M2", 0, Metal, IntegratedGpu),
+        ];
+        for info in &gpus {
+            assert!(clears_new_textures_on(info, true), "{} on {:?}, a computer", info.name, info.backend);
+            assert_eq!(
+                clears_new_textures_on(info, false),
+                starts_stale(info),
+                "{} on {:?}, a tablet",
+                info.name,
+                info.backend
+            );
+        }
+        for info in
+            [gpu("Adreno (TM) 750", 0x5143, Vulkan, IntegratedGpu), gpu("Mali-G52 MC2", 0x13b5, Gl, IntegratedGpu)]
+        {
+            assert!(!clears_new_textures_on(&info, false), "{} on a tablet keeps wgpu's own clear", info.name);
+        }
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+            assert!(gpus.iter().all(clears_new_textures));
+        }
+    }
+
     /// A picture with clear parts put whole into a new texture, written or copied from a texture
     /// or a buffer, as on Iris Xe with Direct3D 12, whose driver leaves out the blocks the copy
     /// would write all zero: left stale, those blocks hold what the memory held (as the boxes of
@@ -1028,13 +1131,47 @@ mod tests {
         assert_eq!(gpu.errors(), 0);
     }
 
+    /// A texture of many layers and levels cleared as it is made (the brushes' pictures: a layer
+    /// each, nine levels) is cleared [`CLEARS_A_SUBMIT`] levels and layers a command buffer, every
+    /// one of them: in one, wgpu's pooled encoder kept a table as big as all of them for good, and
+    /// an artwork opened again and again took up more each time (`left_canvas_memory`).
+    #[test]
+    fn a_texture_of_many_layers_is_cleared_a_few_dozen_parts_a_command_buffer() {
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        gpu.emulate_stale_textures(StaleTextures::Cleared);
+        let counts =
+            || (gpu.stale.clear_submits.load(Ordering::Relaxed), gpu.stale.parts_cleared.load(Ordering::Relaxed));
+        let (layers, levels) = (70u32, 9u32);
+        let before = counts();
+        let _texture = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("brushes' pictures"),
+            size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: layers },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let after = counts();
+        gpu.emulate_stale_textures(StaleTextures::Fresh);
+        let parts = u64::from(layers * levels);
+        assert_eq!(after.1 - before.1, parts, "every level and layer cleared");
+        assert_eq!(after.0 - before.0, parts.div_ceil(CLEARS_A_SUBMIT as u64), "{CLEARS_A_SUBMIT} a command buffer");
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    }
+
     /// Made as a stale GPU's, a texture asked for without being drawn into can be drawn into all
     /// the same (that is how it is cleared), every mip level and layer of an array cleared, and
-    /// one made with data holds it; a depth texture is made as asked. As this GPU makes them,
-    /// textures are as asked.
+    /// one made with data holds it; a depth texture is made as asked. As wgpu makes them (where
+    /// they aren't cleared as made), textures are as asked; on a computer this GPU clears them.
     #[test]
     fn textures_made_as_a_stale_gpu_s_are_cleared_by_drawing_every_level_and_layer() {
         let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let cleared = clears_new_textures(&gpu.adapter.get_info());
+        assert_eq!(gpu.stale_textures() == StaleTextures::Cleared, cleared);
+        assert_eq!(cleared, ON_A_COMPUTER || starts_stale(&gpu.adapter.get_info()));
+        gpu.emulate_stale_textures(StaleTextures::Fresh);
         let desc = wgpu::TextureDescriptor {
             label: Some("stale array"),
             size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 3 },
@@ -1461,6 +1598,8 @@ mod tests {
     fn textures_copied_where_copies_are_drawn_can_be_read_and_drawn_into() {
         let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
         gpu.draw_copies(false);
+        // as wgpu makes them, not cleared as made (which makes them ones to draw into)
+        gpu.emulate_stale_textures(StaleTextures::Fresh);
         let copied = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
         let both = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
         let desc = |format, layers, mips, usage| wgpu::TextureDescriptor {
