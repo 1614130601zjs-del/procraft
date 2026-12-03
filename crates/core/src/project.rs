@@ -760,7 +760,21 @@ fn write_or_keep_changed(
     let changed = snapshot.changed.clone();
     let count = saved.changes_for(dir, edits);
     snapshot.file.changes = count;
+    // the version the folder holds kept first, once a run and before a canvas-wide change, so a
+    // save that writes something wrong can be undone from the gallery (see `previous.rs`); one
+    // that can't be kept never holds up the save
+    let due = session.shared.previous_due.swap(crate::previous::NOT_DUE, std::sync::atomic::Ordering::Relaxed);
+    if let Some(why) = crate::previous::due_why(due)
+        && let Err(e) = crate::previous::keep(dir, why)
+    {
+        log::warn!("keeping the artwork's previous version: {e}");
+    }
     let result = write_artwork(saved, dir, snapshot);
+    // the storage too full for the save: the kept version goes (it holds files the save lets go
+    // of), so the next save has the room this one had before versions were kept
+    if result.as_ref().is_err_and(|e| crate::storage::says_full(&e.to_string())) && crate::previous::forget(dir) {
+        log::warn!("the storage is full: the artwork's previous version let go");
+    }
     if result.is_ok() {
         saved.changed = Some((dir.to_path_buf(), count, edits));
     }

@@ -674,6 +674,56 @@ fn a_crop_saved_and_opened_where_new_textures_come_stale_keeps_nothing_the_memor
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The version an artwork's folder held kept as a run's first save writes over it and as the first
+/// after a Crop & Resize does (see `previous.rs`), the gallery able to put it back: a save that
+/// wrote garbage (the Discord report above) or a crop regretted after its undo is gone. A new
+/// artwork's first save keeps nothing; opened and changed, the version as opened is kept; cropped,
+/// the version before the crop; restored, the artwork opens as that version, every layer exactly,
+/// and restoring again brings back the version it replaced.
+#[test]
+fn the_version_before_a_run_and_before_a_crop_is_kept_and_comes_back_exactly() {
+    use crate::gallery::ArtworkStore;
+    let Some(gpu) = gpu() else { return };
+    let (w, h) = (640, 480);
+    let mut want = pictures(w, h);
+    want.truncate(2);
+    let root = folder("previous-gallery");
+    let store = ArtworkStore::open(text(&root));
+    let dir = PathBuf::from(store.new_folder(None));
+    let (s, ids) = artwork(&gpu, w, h, &want);
+    s.save(text(&dir)).expect("saved");
+    assert_eq!(store.previous_version_at(text(&dir)), None, "a new artwork's first save keeps nothing");
+    s.save(text(&dir)).expect("saved");
+    assert_eq!(store.previous_version_at(text(&dir)), None, "kept once a run, not at every save");
+    drop(s);
+    // opened, a layer added and saved: the version as opened kept
+    let o = opened(&dir, &gpu, 0, false);
+    let added = o.add_layer();
+    o.save(text(&dir)).expect("saved");
+    assert!(store.previous_version_at(text(&dir)).is_some(), "the version as opened kept");
+    // cropped and saved: the version before the crop (with the layer added) kept in its place
+    assert!(o.crop_canvas(10.0, 20.0, 300.0, 200.0, 0.0, false, 0, 0));
+    o.save(text(&dir)).expect("saved");
+    drop(o);
+    // restored: as it was before the crop, every layer exactly
+    assert!(store.restore_previous_version(text(&dir)));
+    let restored = opened(&dir, &gpu, 0, false);
+    assert_eq!((restored.info().width, restored.info().height), (w, h), "the size before the crop");
+    assert!(restored.layers().iter().any(|l| l.id == added), "the layer added before the crop");
+    let wrong = same(&restored, &ids, &want, w, "restored");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    drop(restored);
+    // restored again: the cropped version it replaced
+    assert!(store.restore_previous_version(text(&dir)));
+    let again = opened(&dir, &gpu, 0, false);
+    assert_eq!((again.info().width, again.info().height), (300, 200), "the cropped version back");
+    drop(again);
+    // the gallery shows the one artwork, its kept version no artwork of its own
+    assert_eq!(store.recover_lost_artworks(), 0);
+    assert_eq!(store.list(None).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// What clearing each new texture as it is made costs, now that every GPU of a computer does (see
 /// `procraft_gpu::stale`), on the canvas of the Discord report above (2048 × 2220, six layers): how
 /// many textures strokes, undo, a crop and opening make, and what a layer-sized texture's clear

@@ -189,6 +189,8 @@ impl CanvasSession {
         }
         st.crop_redo = None;
         st.selection = None;
+        // the version last saved kept by the next save: the crop's undo lasts only the run
+        self.shared.previous_due.store(crate::previous::DUE_CROP, std::sync::atomic::Ordering::Relaxed);
         st.view = Some(st.fitted_view());
         st.reconfigure = true;
         st.revision += 1;

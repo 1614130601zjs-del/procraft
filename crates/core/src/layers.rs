@@ -821,6 +821,8 @@ impl CanvasSession {
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.flatten_group(LayerId(id), layer, before);
         }
+        // the version last saved kept by the next save (see `previous.rs`)
+        self.shared.previous_due.store(crate::previous::DUE_FLATTEN, std::sync::atomic::Ordering::Relaxed);
         st.revision += 1;
         self.shared.frame(st);
         Some(layer.0)

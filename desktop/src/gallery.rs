@@ -14,7 +14,7 @@ use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2};
 use procraft_core::{
     ArtworkStore, CanvasPreset, DragRest, GalleryAction, GalleryArtwork, GalleryEntry, GalleryHeaderFit, GalleryPick,
-    P3, gallery_columns, gallery_header_fit, gallery_pick, preset_label, presets_from_json, profile_chip,
+    P3, gallery_columns, gallery_header_fit, gallery_pick_ending, preset_label, presets_from_json, profile_chip,
 };
 
 use crate::animated_export::Animated;
@@ -106,16 +106,15 @@ struct Swiped {
     dir: String,
     name: String,
     artworks: Vec<GalleryArtwork>,
-    stack: bool,
 }
 
 impl Swiped {
     fn artwork(a: &GalleryArtwork) -> Swiped {
-        Swiped { dir: a.dir.clone(), name: a.name.clone(), artworks: vec![a.clone()], stack: false }
+        Swiped { dir: a.dir.clone(), name: a.name.clone(), artworks: vec![a.clone()] }
     }
 
     fn stack(dir: &str, name: &str, artworks: &[GalleryArtwork]) -> Swiped {
-        Swiped { dir: dir.to_owned(), name: name.to_owned(), artworks: artworks.to_vec(), stack: true }
+        Swiped { dir: dir.to_owned(), name: name.to_owned(), artworks: artworks.to_vec() }
     }
 }
 
@@ -285,6 +284,10 @@ pub struct Gallery {
     /// The artwork (by folder) whose actions a swipe left shows, and the one asked about deleting.
     swiped: Option<String>,
     deleting: Option<String>,
+    /// The artwork (by folder) whose kept earlier version a right-click offered back, and the alert
+    /// asking before it is put back (see `procraft_core`'s `previous.rs`).
+    restoring: Option<String>,
+    restore_alert: crate::alert::Alert,
     /// How far the drag on a cell has gone.
     dragged: egui::Vec2,
     /// Share's formats, open for these artworks, beside a swiped artwork's Share (or under
@@ -446,6 +449,8 @@ impl Gallery {
             rename_fading: None,
             swiped: None,
             deleting: None,
+            restoring: None,
+            restore_alert: crate::alert::Alert::default(),
             dragged: egui::Vec2::ZERO,
             sharing: None,
             share_button: Rect::NOTHING,
@@ -697,18 +702,32 @@ impl Gallery {
         }
         match self.alert.show(ctx, look) {
             Some(crate::alert::Answer::Action) => {
+                // into the system's trash, where it can be got back (see `trash.rs`)
                 if let Some(dir) = self.deleting.take() {
-                    self.store.delete(dir);
+                    crate::trash::delete(&self.store, dir);
                     self.refresh();
                 } else {
                     // those picked still shown, a stack with its artworks
                     for dir in self.pick().dirs {
-                        self.store.delete(dir);
+                        crate::trash::delete(&self.store, dir);
                     }
                     self.end_selecting();
                 }
             }
             Some(_) => self.deleting = None,
+            None => {}
+        }
+        match self.restore_alert.show(ctx, look) {
+            Some(crate::alert::Answer::Action) => {
+                if let Some(dir) = self.restoring.take() {
+                    if !self.store.restore_previous_version(dir.clone()) {
+                        log::warn!("the artwork's earlier version couldn't be put back");
+                    }
+                    self.thumbs.remove(&dir);
+                    self.refresh();
+                }
+            }
+            Some(_) => self.restoring = None,
             None => {}
         }
         if let Some(answer) = self.pdf_alert.show(ctx, look)
@@ -724,9 +743,15 @@ impl Gallery {
     }
 
     /// What Select's actions act on now (the core's rules): the entries picked in the order
-    /// shown, the artworks they hold, whether they can be stacked, what Delete asks.
+    /// shown, the artworks they hold, whether they can be stacked, what Delete asks (ending where
+    /// they go: the system's trash).
     fn pick(&self) -> GalleryPick {
-        gallery_pick(self.entries.clone(), self.picked.clone(), self.stack.is_some())
+        self.pick_of(self.picked.clone())
+    }
+
+    /// [`Self::pick`] of the folders `picked`.
+    fn pick_of(&self, picked: Vec<String>) -> GalleryPick {
+        gallery_pick_ending(self.entries.clone(), picked, self.stack.is_some(), crate::trash::DELETED_GO)
     }
 
     /// Selecting, a tap on the artwork or stack in `dir` picks it, or lets it go.
@@ -1513,6 +1538,11 @@ impl Gallery {
                             } else if tapped {
                                 asked = Some(Asked::Open(artwork.dir.clone()));
                             }
+                            // right-clicked (a mouse's own way, beside what the gallery does), the
+                            // version the save before kept is offered back, if one is
+                            if response.secondary_clicked() && !self.selecting && self.lifted.is_none() {
+                                self.offer_restore(artwork);
+                            }
                         }
                         GalleryEntry::Stack { dir, name, artworks } => {
                             self.stack_cell(ui, cell, dir, name, artworks);
@@ -1781,6 +1811,26 @@ impl Gallery {
         self.refresh();
     }
 
+    /// Asks whether to put back the version of `artwork` kept before (see [`restore_said`]), if
+    /// one is kept.
+    fn offer_restore(&mut self, artwork: &GalleryArtwork) {
+        let Some(at) = self.store.previous_version_at(artwork.dir.clone()) else { return };
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let (title, message) = restore_said(&artwork.name, u64::try_from(now).unwrap_or(u64::MAX).saturating_sub(at));
+        self.swiped = None;
+        self.restoring = Some(artwork.dir.clone());
+        self.restore_alert.ask(crate::alert::Asking {
+            title,
+            message,
+            action: "Restore".to_owned(),
+            icon: None,
+            destructive: false,
+            extra: None,
+            first: None,
+            alone: false,
+        });
+    }
+
     /// A swiped artwork's (or stack's) actions: Share, Duplicate and Delete as pills across the
     /// middle of its thumbnail's box, the cell faded back under them, `open` of the way in (they
     /// grow from a fifth of their size about their right end, fading in, as the cell fades back);
@@ -1824,11 +1874,8 @@ impl Gallery {
                         self.swiped = None;
                         self.deleting = Some(on.dir.clone());
                         let title = format!("Delete \u{201c}{}\u{201d}?", on.name);
-                        let message = if on.stack {
-                            format!("Its {} artworks go with it. This can't be undone.", on.artworks.len())
-                        } else {
-                            "This can't be undone.".to_owned()
-                        };
+                        // what goes with it, and where (the system's trash), as Select's Delete says
+                        let message = self.pick_of(vec![on.dir.clone()]).delete_message;
                         self.alert.open(&title, &message, "Delete", Some(&icons::TRASH));
                     }
                     _ => {
@@ -2357,6 +2404,27 @@ impl Gallery {
 }
 
 /// The folder of what a gallery entry shows.
+/// What the alert offering back the earlier version of the artwork named `name`, kept `ago_ms`
+/// milliseconds ago, says: its title and message.
+fn restore_said(name: &str, ago_ms: u64) -> (String, String) {
+    let minutes = ago_ms / 60_000;
+    let ago = match minutes {
+        0 => "just now".to_owned(),
+        1 => "a minute ago".to_owned(),
+        2..60 => format!("{minutes} minutes ago"),
+        60..120 => "an hour ago".to_owned(),
+        120..2880 => format!("{} hours ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
+    };
+    (
+        format!("Restore the earlier version of \u{201c}{name}\u{201d}?"),
+        format!(
+            "It was kept {ago}, before the artwork was last opened or cropped. The version you have now is kept in its \
+             place, so restoring again brings it back."
+        ),
+    )
+}
+
 fn entry_dir(e: &GalleryEntry) -> &str {
     match e {
         GalleryEntry::Artwork { artwork } => &artwork.dir,
@@ -2660,6 +2728,26 @@ fn shown_ratio(a: &GalleryArtwork) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// Right-clicking an artwork offers back its earlier version saying how long ago it was kept,
+    /// and that the version there now is kept in its place.
+    #[test]
+    fn the_earlier_version_is_offered_with_how_long_ago_it_was_kept() {
+        let said = |ms| super::restore_said("Sketch", ms);
+        assert_eq!(said(5_000).0, "Restore the earlier version of \u{201c}Sketch\u{201d}?");
+        for (ms, ago) in [
+            (5_000, "just now"),
+            (61_000, "a minute ago"),
+            (25 * 60_000, "25 minutes ago"),
+            (70 * 60_000, "an hour ago"),
+            (5 * 3_600_000, "5 hours ago"),
+            (3 * 86_400_000, "3 days ago"),
+        ] {
+            let message = said(ms).1;
+            assert!(message.starts_with(&format!("It was kept {ago},")), "{ms}: {message}");
+            assert!(message.contains("restoring again brings it back"), "{message}");
+        }
+    }
+
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
     use super::*;
@@ -2816,7 +2904,48 @@ mod tests {
         shown.click(pos2(left + (SWIPE_PILL.0 + 3.0) * 2.0 + SWIPE_PILL.0 / 2.0, frame.center().y));
         assert_eq!(shown.gallery.deleting.as_deref(), Some(stack.as_str()));
         assert!(shown.gallery.alert.is_open());
+        // it says what goes with it, and where: the system's trash (see `trash.rs`)
+        let asked = shown.gallery.alert.asking().expect("Delete asks");
+        assert_eq!(asked.title, "Delete \u{201c}Pair\u{201d}?");
+        assert_eq!(asked.message, format!("Its 2 artworks go with it. {}", crate::trash::DELETED_GO));
         assert!(std::path::Path::new(&stack).exists(), "nothing goes before the answer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Deletes go to the system's trash (see `trash.rs`), so Select's Delete says that, not that it
+    /// can't be undone as a tablet's does: for an artwork, and for an artwork with a stack.
+    #[test]
+    fn delete_says_deleted_artworks_go_to_the_system_s_trash() {
+        let (mut shown, stack, root) = with_a_stack("told");
+        let store = Arc::clone(&shown.gallery.store);
+        let c = store.new_folder(None);
+        std::fs::write(
+            std::path::Path::new(&c).join("artwork.json"),
+            r#"{"name":"C","document":{"width":64,"height":32}}"#,
+        )
+        .unwrap();
+        shown.gallery.refresh();
+        shown.gallery.selecting = true;
+        shown.frame(Vec::new());
+        let asked = |shown: &mut Shown, picked: &[&String]| {
+            shown.gallery.picked = picked.iter().map(|d| (*d).clone()).collect();
+            shown.gallery.act(SelectAction::Delete);
+            let asked = shown.gallery.alert.asking().expect("Delete asks").clone();
+            shown.gallery.alert = crate::alert::Alert::default();
+            (asked.title, asked.message)
+        };
+        let words = crate::trash::DELETED_GO;
+        assert_eq!(asked(&mut shown, &[&c]), ("Delete 1 artwork?".to_owned(), words.to_owned()));
+        assert_eq!(
+            asked(&mut shown, &[&stack, &c]),
+            ("Delete 2 items?".to_owned(), format!("The stacks' artworks go with them, 3 artworks in all. {words}"))
+        );
+        assert!(!words.contains("undone"));
+        #[cfg(windows)]
+        assert!(words.contains("Recycle Bin"), "{words}");
+        #[cfg(target_os = "macos")]
+        assert!(words.contains("the Trash"), "{words}");
+        assert!(std::path::Path::new(&c).exists(), "nothing goes before the answer");
         let _ = std::fs::remove_dir_all(&root);
     }
 

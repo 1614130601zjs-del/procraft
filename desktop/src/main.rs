@@ -75,6 +75,7 @@ mod tool_header;
 mod touch_keyboard;
 mod transform;
 mod transform_numeric;
+mod trash;
 mod ui;
 mod video;
 mod window_watch;

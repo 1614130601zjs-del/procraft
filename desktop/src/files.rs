@@ -803,6 +803,16 @@ fn dialog_parent() -> Option<&'static winit::window::Window> {
     Some(&**window)
 }
 
+/// The app's window as Windows names it, if this is the thread that runs it: what a shell
+/// operation asks (the Recycle Bin's, see `trash.rs`) opens over it.
+#[cfg(windows)]
+pub fn dialog_window() -> Option<windows::Win32::Foundation::HWND> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window = dialog_parent()?;
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else { return None };
+    Some(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut core::ffi::c_void))
+}
+
 /// A file dialog. On Windows it belongs to the app's window, so it opens in front of it (full
 /// screen too) and the window waits behind it, never left blocked on a dialog that opened unseen
 /// behind it.

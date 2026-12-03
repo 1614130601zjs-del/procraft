@@ -141,6 +141,7 @@ mod plugins;
 mod pour;
 mod presets;
 mod pressure;
+mod previous;
 mod project;
 mod projection;
 mod quick_menu;
@@ -280,9 +281,9 @@ pub use floating::{
 pub use folders::{FOLDER_UNREACHABLE, FolderAccess, FolderBroughtIn, FolderEntry, FolderError, PlainFolderAccess};
 pub use frame::{configure, screen_profile};
 pub use gallery::{
-    ArtworkStore, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork, GalleryButton,
-    GalleryEntry, GalleryHeaderFit, GalleryPick, ZipKind, gallery_columns, gallery_header_fit, gallery_pick,
-    gallery_spring_ms, zip_file_kind,
+    ArtworkStore, DELETE_UNDONE, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork,
+    GalleryButton, GalleryEntry, GalleryHeaderFit, GalleryPick, ZipKind, gallery_columns, gallery_header_fit,
+    gallery_pick, gallery_pick_ending, gallery_spring_ms, zip_file_kind,
 };
 pub use gestures::{
     GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, Trigger, gesture_options,
@@ -1956,6 +1957,9 @@ pub(crate) struct Shared {
     /// A save of the artwork, or its time-lapse, found the storage full since its saves last worked:
     /// the next that works says there is room again (see `storage.rs`).
     pub(crate) found_full: std::sync::atomic::AtomicBool,
+    /// Whether the next save keeps the version the artwork's folder holds first, and why (see
+    /// `previous.rs`): once a run, and before a canvas-wide change; read without a lock.
+    pub(crate) previous_due: std::sync::atomic::AtomicU8,
     /// The canvas's touches (they call into the session, so they keep their own lock).
     pub(crate) touches: touch::TouchState,
     /// The brush studio's pad being drawn again off the caller's thread (see
@@ -2918,6 +2922,7 @@ impl CanvasSession {
                 exports: export_run::Exports::default(),
                 save_failure: Mutex::new((None, false)),
                 found_full: std::sync::atomic::AtomicBool::new(false),
+                previous_due: std::sync::atomic::AtomicU8::new(previous::DUE_OPENED),
                 touches: Mutex::new(touch::Touches::default()),
                 pad_sync: Mutex::new(studio::PadSync::default()),
                 studio_previews: std::sync::atomic::AtomicU64::new(0),
