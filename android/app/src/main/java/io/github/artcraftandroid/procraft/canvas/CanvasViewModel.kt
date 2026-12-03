@@ -2316,7 +2316,80 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         offerPaste()
     }
 
-    private val clipChanged = android.content.ClipboardManager.OnPrimaryClipChangedListener { lookAtSystemClipboard() }
+    private val clipChanged = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+        lookAtSystemClipboard()
+        if (clipboardRowWanted) lookForClipboardPicture()
+    }
+
+    /** A picture on the system's clipboard, as the New canvas list's Clipboard row offers it: its size as an artwork, and its profile. */
+    data class ClipboardPicture(val width: Int, val height: Int, val p3: Boolean)
+
+    /** The picture the New canvas list's Clipboard row makes an artwork of, while the list is open (none: no row). */
+    var clipboardPicture by mutableStateOf<ClipboardPicture?>(null)
+        private set
+    private var clipboardPictureUri: android.net.Uri? = null
+
+    /** The New canvas list is open: its Clipboard row follows the system's clipboard. */
+    private var clipboardRowWanted = false
+
+    /**
+     * The New canvas list opened ([open]) or closed: open, it looks for a picture on the system's
+     * clipboard for its Clipboard row, and again whenever the clipboard changes.
+     */
+    fun newCanvasListShown(open: Boolean) {
+        clipboardRowWanted = open
+        if (open) lookForClipboardPicture() else clipboardPicture = null
+    }
+
+    /**
+     * Looks for a picture on the system's clipboard for the Clipboard row: only when the clipboard
+     * says it holds one, and a copy made here read from its own file (another app's picture is read
+     * from the clipboard, which the system may tell the user of). Its size is the artwork's, shrunk
+     * as a big picture coming in is.
+     */
+    private fun lookForClipboardPicture() {
+        val kinds = runCatching { systemClipboard?.primaryClipDescription }.getOrNull()
+        if (kinds == null || !isPicture(kinds)) {
+            clipboardPicture = null
+            clipboardPictureUri = null
+            return
+        }
+        viewModelScope.launch {
+            val uri = if (clipIsOwnCopy(kinds.timestamp, clipPutAt) && clipUri != null) {
+                clipUri
+            } else {
+                runCatching { systemClipboard?.primaryClip }.getOrNull()?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            }
+            val found = uri?.let { u -> withContext(Dispatchers.IO) { pictureComingIn(u) } }
+            if (!clipboardRowWanted) return@launch
+            clipboardPicture = found
+            clipboardPictureUri = uri.takeIf { found != null }
+        }
+    }
+
+    /** The picture at [uri] as it would come in as an artwork: its size (a big one shrunk by halves) and profile; none if it can't be read. */
+    private fun pictureComingIn(uri: android.net.Uri): ClipboardPicture? = runCatching {
+        val resolver = getApplication<Application>().contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val p3 = bounds.outColorSpace == android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.DISPLAY_P3)
+        val sample = halvingsToFit(bounds.outWidth, bounds.outHeight, MAX_PICTURE)
+        if (sample == 1) return ClipboardPicture(bounds.outWidth, bounds.outHeight, p3)
+        // the decoder's own size for it, shrunk
+        val sampled = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+            inSampleSize = sample
+        }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, sampled) }
+        ClipboardPicture(sampled.outWidth.coerceAtLeast(1), sampled.outHeight.coerceAtLeast(1), p3)
+    }.getOrNull()
+
+    /** The New canvas list's Clipboard row: a new artwork of the picture on the system's clipboard, as a picture file brought in makes one. */
+    fun newFromClipboard() {
+        val uri = clipboardPictureUri ?: return
+        newFromPicture(uri)
+    }
 
     init {
         runCatching { systemClipboard?.addPrimaryClipChangedListener(clipChanged) }
@@ -2532,9 +2605,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             return false
         }
         savePresets(canvasPresets + p)
+        // the next new one opens as this one is
+        presetPrefs.edit().putString(CUSTOM_LAST, io.github.artcraftandroid.procraft.core.customCanvasKept(p.core())).apply()
         newPresetArtwork(p)
         return true
     }
+
+    /** What Custom Canvas opens with for a new canvas: the size, DPI and profile of the last made there (the shared core decides). */
+    fun customCanvasStart(): CanvasPreset = CanvasPreset.from(io.github.artcraftandroid.procraft.core.customCanvasStart(presetPrefs.getString(CUSTOM_LAST, null)))
 
     fun deletePreset(index: Int) {
         if (index in canvasPresets.indices) savePresets(canvasPresets.filterIndexed { i, _ -> i != index })
@@ -5379,8 +5457,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val resolver = getApplication<Application>().contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_PICTURE) sample *= 2
+        val sample = halvingsToFit(bounds.outWidth, bounds.outHeight, MAX_PICTURE)
         val options = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPremultiplied = false
@@ -11051,6 +11128,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         /** A press of □ this short, used by nothing, is a tap. */
         const val MODIFY_TAP_MS = 500L
         const val PRESETS = "presets"
+        const val CUSTOM_LAST = "custom_last"
         const val INPUT_STABILIZATION = "input_stabilization"
         const val INPUT_MOTION = "input_motion_filtering"
         const val INPUT_EXPRESSION = "input_motion_expression"

@@ -105,11 +105,8 @@ struct CustomCanvas: View {
     init(model: GalleryModel, onMade: @escaping () -> Void) {
         self.model = model
         self.onMade = onMade
-        let start = model.editingPreset.map { model.presets[$0] } ?? CanvasPreset(
-            name: "Untitled Canvas", unit: "px", sizeWidth: 1080, sizeHeight: 1080, dpi: 300, background: 0xFF_FFFF,
-            backgroundHidden: false, timeLapseResolution: 0, timeLapseQuality: 1, timeLapseHevc: false,
-            profile: "sRGB IEC61966-2.1"
-        )
+        // a new one as the last new one made here was
+        let start = model.editingPreset.map { model.presets[$0] } ?? model.customStart()
         _name = State(initialValue: start.name)
         _width = State(initialValue: start.sizeWidth)
         _height = State(initialValue: start.sizeHeight)

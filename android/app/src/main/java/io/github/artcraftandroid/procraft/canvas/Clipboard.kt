@@ -11,6 +11,20 @@ internal fun pastesSystemPicture(ours: Boolean, systemAt: Long, ownCopy: Boolean
     !ours && (!ownCopy || systemAt > maxOf(ownAt, ownPutAt ?: Long.MIN_VALUE))
 
 /**
+ * Whether the clip the system's clipboard holds, put there at [systemAt] (its clock), is the copy
+ * made here that went there at [ownPutAt]: its picture is then read from the copy's own file, the
+ * clipboard itself not read at all.
+ */
+internal fun clipIsOwnCopy(systemAt: Long, ownPutAt: Long?): Boolean = ownPutAt != null && systemAt == ownPutAt
+
+/** How much a picture [width] × [height] is shrunk as it comes in: halved until its longer side is at most [most]. */
+internal fun halvingsToFit(width: Int, height: Int, most: Int): Int {
+    var sample = 1
+    while (maxOf(width, height) / sample > most && sample < (1 shl 20)) sample *= 2
+    return sample
+}
+
+/**
  * The extra that marks a clip sensitive: the system shows no preview of it, and keyboards leave it
  * out of their clipboards and suggestions. Android 13 named it `ClipDescription.EXTRA_IS_SENSITIVE`;
  * earlier systems and keyboards read the same key, so it is written out here for every version.

@@ -6,7 +6,7 @@
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, UiBuilder, pos2, vec2};
 use procraft_core::{
-    CanvasPreset, Palettes, SRGB, cmyk_profiles, color_profiles, is_cmyk_profile, layers_for, per_inch, preset_height,
+    CanvasPreset, Palettes, cmyk_profiles, color_profiles, is_cmyk_profile, layers_for, per_inch, preset_height,
     preset_number, preset_width,
 };
 
@@ -96,22 +96,8 @@ impl CustomCanvas {
     pub fn new(start: Option<(usize, CanvasPreset)>) -> CustomCanvas {
         let (editing, p) = match start {
             Some((i, p)) => (Some(i), p),
-            None => (
-                None,
-                CanvasPreset {
-                    name: "Untitled Canvas".into(),
-                    unit: "px".into(),
-                    size_width: 1080.0,
-                    size_height: 1080.0,
-                    dpi: 300.0,
-                    background: 0xFF_FFFF,
-                    background_hidden: false,
-                    time_lapse_resolution: 0,
-                    time_lapse_quality: 1,
-                    time_lapse_hevc: false,
-                    profile: SRGB.into(),
-                },
-            ),
+            // as the last new one made here was
+            None => (None, procraft_core::custom_canvas_start(std::fs::read_to_string(last_made_path()).ok())),
         };
         CustomCanvas {
             editing,
@@ -701,4 +687,18 @@ fn switch_line(ui: &egui::Ui, row: Rect, label: &str, on: bool, id: &str) -> boo
     );
     crate::transform::switch(ui, pos2(row.right() - 8.0 - 63.0, row.center().y - 14.0), on, id);
     ui.interact(row, ui.scope_id().with(id), Sense::click()).clicked()
+}
+
+/// Where the last new canvas made in Custom Canvas is kept, for the next to open with.
+fn last_made_path() -> std::path::PathBuf {
+    crate::files::app_dir().join("custom-canvas.json")
+}
+
+/// Keeps `made`, a new canvas made in Custom Canvas, for the next one to open with.
+pub fn keep_last_made(made: &CanvasPreset) {
+    if let Err(e) =
+        crate::files::write_whole(&last_made_path(), procraft_core::custom_canvas_kept(made.clone()).as_bytes())
+    {
+        log::warn!("keeping the last custom canvas: {e}");
+    }
 }

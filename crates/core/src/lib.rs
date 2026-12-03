@@ -334,8 +334,8 @@ pub use plugins::{
     plugin_slider_whole,
 };
 pub use presets::{
-    CanvasPreset, P3, SRGB, per_inch, preset_height, preset_label, preset_number, preset_width, presets_from_json,
-    presets_json, profile_chip, standard_presets,
+    CanvasPreset, P3, SRGB, custom_canvas_kept, custom_canvas_start, per_inch, preset_height, preset_label,
+    preset_number, preset_width, presets_from_json, presets_json, profile_chip, standard_presets,
 };
 pub use pressure::{pen_pressure, pen_pressure_scale};
 pub use project::{

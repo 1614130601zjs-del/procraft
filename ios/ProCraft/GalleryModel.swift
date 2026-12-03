@@ -86,6 +86,7 @@ final class GalleryModel {
     static let groupName = "Artworks"
 
     private static let presetsKey = "canvasPresets"
+    private static let customLastKey = "customCanvasLast"
 
     /// What the gallery, or the stack open, shows, as the store orders it.
     private(set) var entries: [GalleryEntry] = []
@@ -445,8 +446,16 @@ final class GalleryModel {
             return false
         }
         savePresets(presets + [p])
+        // the next new one opens as this one is
+        UserDefaults.standard.set(customCanvasKept(made: p), forKey: Self.customLastKey)
         newCanvas(p)
         return true
+    }
+
+    /// What Custom Canvas opens with for a new canvas: the size, DPI and profile of the last made
+    /// there (the shared core decides).
+    func customStart() -> CanvasPreset {
+        customCanvasStart(kept: UserDefaults.standard.string(forKey: Self.customLastKey))
     }
 
     func deletePreset(_ i: Int) {
@@ -502,6 +511,32 @@ final class GalleryModel {
             _ = session.setNewProfile(name: p3Name)
         }
         return session
+    }
+
+    /// A picture on the system's clipboard as the New canvas list's Clipboard row offers it: its size
+    /// as an artwork (a big one fitted as a picture coming in is) and whether it is in Display P3.
+    struct ClipboardPicture {
+        let image: UIImage
+        let width: Int
+        let height: Int
+        let p3: Bool
+    }
+
+    /// The picture on the system's clipboard, if it holds one (read only when it says it does).
+    static func clipboardPicture() -> ClipboardPicture? {
+        let board = UIPasteboard.general
+        guard board.hasImages, let image = board.image, let picture = image.cgImage else { return nil }
+        let (width, height) = comingIn(width: picture.width, height: picture.height)
+        let p3 = picture.colorSpace?.name.map { ($0 as String).contains("P3") } ?? false
+        return ClipboardPicture(image: image, width: width, height: height, p3: p3)
+    }
+
+    /// A picture's size as it comes in: fitted within `maxPicture` on its longer side.
+    static func comingIn(width: Int, height: Int) -> (Int, Int) {
+        let longer = max(width, height)
+        guard longer > maxPicture else { return (max(width, 1), max(height, 1)) }
+        let k = Double(maxPicture) / Double(longer)
+        return (max(Int((Double(width) * k).rounded()), 1), max(Int((Double(height) * k).rounded()), 1))
     }
 
     /// A picture from Photos as a new canvas.

@@ -592,6 +592,8 @@ fun GalleryScreen(vm: CanvasViewModel) {
         }
 
         if (newCanvas) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { newCanvas = false } })
+        // its Clipboard row follows the system's clipboard while it is open
+        LaunchedEffect(newCanvas) { vm.newCanvasListShown(newCanvas) }
         // hangs from the + button, 2 dp from the screen's edge, and grows out of its arrow
         val newLeft = maxWidth - 2.dp - NewCanvasWidth
         val newArrow = maxWidth - 49.dp - newLeft
@@ -610,6 +612,11 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 onKind = { kind, w, h ->
                     newCanvas = false
                     vm.newArtwork(w, h, kind.key)
+                },
+                clipboard = vm.clipboardPicture,
+                onClipboard = {
+                    newCanvas = false
+                    vm.newFromClipboard()
                 },
             ) { w, h ->
                 newCanvas = false
@@ -1877,9 +1884,10 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
 }
 
 /**
- * The new-canvas list: the screen's size first, then the presets, each with its colour profile and
- * size; a preset row swiped left shows Edit and Delete. Under them, a row for each kind of artwork a
- * plugin on makes, the screen's size.
+ * The new-canvas list: the screen's size first, and under it, while the system's clipboard holds a
+ * picture, Clipboard (an artwork of that picture, its size); then the presets, each with its colour
+ * profile and size; a preset row swiped left shows Edit and Delete. Under them, a row for each kind
+ * of artwork a plugin on makes, the screen's size.
  */
 @Composable
 private fun NewCanvasPanel(
@@ -1892,6 +1900,8 @@ private fun NewCanvasPanel(
     onPick: (CanvasPreset) -> Unit,
     kinds: List<io.github.artcraftandroid.procraft.core.PluginKind> = emptyList(),
     onKind: (io.github.artcraftandroid.procraft.core.PluginKind, Int, Int) -> Unit = { _, _, _ -> },
+    clipboard: io.github.artcraftandroid.procraft.canvas.CanvasViewModel.ClipboardPicture? = null,
+    onClipboard: () -> Unit = {},
     onScreenSize: (Int, Int) -> Unit,
 ) {
     // the screen as it is turned now (2560 x 1600 in landscape, 1600 x 2560 upright)
@@ -1926,6 +1936,14 @@ private fun NewCanvasPanel(
             }
         }
         PresetRow("Screen Size", "$sw × ${sh}px", CanvasPreset.P3, Modifier.padding(horizontal = 9.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong)) { onScreenSize(sw, sh) }
+        // 1 under it, as tall: the picture on the clipboard, its size and profile
+        if (clipboard != null) {
+            PresetRow(
+                "Clipboard", "${clipboard.width} × ${clipboard.height}px", if (clipboard.p3) CanvasPreset.P3 else CanvasPreset.SRGB,
+                Modifier.padding(start = 9.dp, end = 9.dp, top = 1.dp).height(38.dp).clip(CircleShape).background(Pc.LightRowStrong),
+                onClipboard,
+            )
+        }
         // the presets scroll past 376 tall
         Column(
             Modifier.padding(start = 9.dp, end = 9.dp, top = 9.5.dp, bottom = if (kinds.isEmpty()) 30.dp else 0.dp).heightIn(max = 376.dp).clip(RoundedCornerShape(24.dp)).background(Pc.LightRow)

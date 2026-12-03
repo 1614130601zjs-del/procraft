@@ -174,7 +174,7 @@ private val Sections = listOf(
  */
 @Composable
 fun CustomCanvasScreen(vm: CanvasViewModel, onMade: () -> Unit) {
-    val start = remember { vm.editingPreset?.let { vm.canvasPresets.getOrNull(it) } ?: CanvasPreset("Untitled Canvas", "px", 1080f, 1080f, 300f) }
+    val start = remember { vm.editingPreset?.let { vm.canvasPresets.getOrNull(it) } ?: vm.customCanvasStart() }
     var section by remember { mutableIntStateOf(0) }
     var name by remember { mutableStateOf(start.name) }
     // the size in the unit chosen

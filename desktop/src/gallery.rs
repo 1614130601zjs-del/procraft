@@ -42,6 +42,21 @@ const LIGHT_SEPARATOR: u32 = 0xFFD2D2D2;
 const LIGHT_CHIP: u32 = 0xFFD6D6D6;
 /// "New canvas" (21 above it, 20 below), and the presets' most before they scroll.
 const NEW_HEADER: f32 = 21.0 + 31.0 + 20.0;
+/// How often the New canvas list looks at the system's clipboard again while it is open.
+const CLIPBOARD_LOOKS: Duration = Duration::from_millis(1500);
+
+/// How tall the New canvas list's presets show, `presets` of them (scrolling past [`PRESETS_MOST`]).
+fn presets_height(presets: usize) -> f32 {
+    (45.0 + 45.0 * presets.saturating_sub(1) as f32).min(PRESETS_MOST)
+}
+
+/// How tall the New canvas list is, its arrow in: Screen Size, the Clipboard row 1 under it (while
+/// the clipboard holds a picture), the `presets`, and a row for each of the plugins' `kinds`.
+fn new_canvas_height(presets: usize, kinds: usize, clipboard: bool) -> f32 {
+    let clipboard_height = if clipboard { 1.0 + 38.0 } else { 0.0 };
+    let kinds_height = kinds as f32 * (9.5 + 38.0);
+    panel::ARROW_HEIGHT + NEW_HEADER + 38.0 + clipboard_height + 9.5 + presets_height(presets) + kinds_height + 30.0
+}
 const PRESETS_MOST: f32 = 376.0;
 /// A preset row swiped left: how far it slides, and the Edit and Delete it shows.
 const PRESET_REVEAL: f32 = 159.0;
@@ -144,6 +159,9 @@ pub enum Asked {
     ScreenSize(Option<String>),
     /// A new artwork of a plugin's kind (`<id>.<key>`), the screen's size, in this folder.
     PluginKind(String, Option<String>),
+    /// A new artwork of the picture on the system's clipboard (straight RGBA), its size, in this
+    /// folder.
+    Clipboard(Arc<procraft_core::ThumbnailImage>, Option<String>),
     Import(Option<String>),
     Photo(Option<String>),
     /// These artworks written as this format, where the user picks.
@@ -227,6 +245,12 @@ pub struct Gallery {
     /// gallery is read again as each batch is done.
     duplicating: Vec<std::sync::mpsc::Receiver<()>>,
     new_open: bool,
+    /// While the New canvas list is open: the picture on the system's clipboard its Clipboard row
+    /// makes an artwork of, the look at the clipboard under way, and when the last one began (it
+    /// looks again now and then, as the clipboard may change).
+    clipboard_picture: Option<Arc<procraft_core::ThumbnailImage>>,
+    clipboard_look: Option<std::sync::mpsc::Receiver<Option<procraft_core::ThumbnailImage>>>,
+    clipboard_looked: Option<Instant>,
     presets: Vec<CanvasPreset>,
     /// The kinds of artwork the plugins on make: the New canvas list's last rows.
     pub kinds: Vec<procraft_core::PluginKind>,
@@ -399,6 +423,9 @@ impl Gallery {
             reader: None,
             duplicating: Vec::new(),
             new_open: false,
+            clipboard_picture: None,
+            clipboard_look: None,
+            clipboard_looked: None,
             presets,
             kinds: Vec::new(),
             screen_px: (1920, 1080),
@@ -622,6 +649,7 @@ impl Gallery {
         let screen = ctx.content_rect();
         let mut asked = self.page(ctx, look, Order::Background, 1.0, false);
         self.stack_flights(ctx, look);
+        self.follow_clipboard(ctx);
         if self.new_open && self.custom.is_none() {
             asked = self.new_canvas(ctx, look, screen).or(asked);
         }
@@ -637,6 +665,7 @@ impl Gallery {
                     match editing.and_then(|i| self.presets.get_mut(i)) {
                         Some(kept) => *kept = p,
                         None => {
+                            crate::custom_canvas::keep_last_made(&p);
                             self.presets.push(p.clone());
                             self.new_open = false;
                             asked = Some(Asked::New(p, self.folder()));
@@ -2132,15 +2161,45 @@ impl Gallery {
         );
     }
 
-    /// The New canvas list hanging from +: the window's size first, then the presets (scrolling
-    /// past 376), each with its colour profile and size. A tap off it closes it.
+    /// While the New canvas list is open, what the system's clipboard holds for its Clipboard row:
+    /// looked at as it opens and every [`CLIPBOARD_LOOKS`] after, on a thread; closed, nothing.
+    fn follow_clipboard(&mut self, ctx: &egui::Context) {
+        if !self.new_open {
+            self.clipboard_picture = None;
+            self.clipboard_look = None;
+            self.clipboard_looked = None;
+            return;
+        }
+        if let Some(look) = &self.clipboard_look {
+            match look.try_recv() {
+                Ok(picture) => {
+                    self.clipboard_picture = picture.map(Arc::new);
+                    self.clipboard_look = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.clipboard_look = None,
+            }
+        }
+        if self.clipboard_looked.is_none_or(|at| at.elapsed() >= CLIPBOARD_LOOKS) {
+            self.clipboard_look = Some(crate::system_clipboard::look_for_picture());
+            self.clipboard_looked = Some(Instant::now());
+        }
+        ctx.request_repaint_after(CLIPBOARD_LOOKS);
+    }
+
+    /// The New canvas list hanging from +: the window's size first, and 1 under it, while the
+    /// system's clipboard holds a picture, Clipboard (an artwork of that picture, its size); then
+    /// the presets (scrolling past 376), each with its colour profile and size. A tap off it closes
+    /// it.
     fn new_canvas(&mut self, ctx: &egui::Context, look: &mut Look, screen: Rect) -> Option<Asked> {
         let left = screen.right() - 2.0 - NEW_WIDTH;
         let arrow = screen.right() - 49.0 - left;
-        let list_height = (45.0 + 45.0 * self.presets.len().saturating_sub(1) as f32).min(PRESETS_MOST);
-        // a row more for each kind of artwork a plugin makes
-        let kinds_height = self.kinds.len() as f32 * (9.5 + 38.0);
-        let height = panel::ARROW_HEIGHT + NEW_HEADER + 38.0 + 9.5 + list_height + kinds_height + 30.0;
+        let list_height = presets_height(self.presets.len());
+        let clipboard = self.clipboard_picture.clone();
+        let height = new_canvas_height(self.presets.len(), self.kinds.len(), clipboard.is_some());
         let rect = Rect::from_min_size(pos2(left, screen.top() + 56.5), vec2(NEW_WIDTH, height));
         let mut asked = None;
         let mut close = false;
@@ -2178,6 +2237,20 @@ impl Gallery {
             if ui.interact(row, ui.scope_id().with("screen size"), Sense::click()).clicked() {
                 asked = Some(Asked::ScreenSize(self.folder()));
             }
+            // the picture on the system's clipboard, its size, 1 under it
+            let row = match &clipboard {
+                Some(picture) => {
+                    let line = row.translate(vec2(0.0, 38.0 + 1.0));
+                    ui.painter().rect_filled(line, 19.0, argb(LIGHT_ROW_STRONG));
+                    let size = format!("{} \u{d7} {}px", picture.width, picture.height);
+                    preset_row(ui, line, "Clipboard", &size, procraft_core::SRGB);
+                    if ui.interact(line, ui.scope_id().with("clipboard"), Sense::click()).clicked() {
+                        asked = Some(Asked::Clipboard(picture.clone(), self.folder()));
+                    }
+                    line
+                }
+                None => row,
+            };
             let list = Rect::from_min_size(pos2(row.left(), row.bottom() + 9.5), vec2(row.width(), list_height));
             ui.painter().rect_filled(list, 24.0, argb(LIGHT_ROW));
             // the plugins' kinds of artwork under the presets, each the screen's size
@@ -2590,6 +2663,17 @@ mod tests {
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
     use super::*;
+
+    /// The Clipboard row adds itself 1 under Screen Size, as tall (38): the list grows by 39 while
+    /// the system's clipboard holds a picture, and by nothing else.
+    #[test]
+    fn the_clipboard_row_adds_its_height_to_the_new_canvas_list() {
+        for (presets, kinds) in [(0, 0), (5, 0), (12, 2)] {
+            let without = new_canvas_height(presets, kinds, false);
+            let with = new_canvas_height(presets, kinds, true);
+            assert!((with - without - 39.0).abs() < 1e-4, "{presets} presets, {kinds} kinds: {without} then {with}");
+        }
+    }
 
     /// The gallery's grid (and Share's formats once open) shown a frame at a time.
     struct Shown {

@@ -1315,6 +1315,15 @@ impl App {
                     self.ui.started_new();
                 }
             }
+            // the picture on the system's clipboard as an artwork its size, as a picture file makes one
+            Some(gallery::Asked::Clipboard(picture, folder)) => {
+                if !busy {
+                    let session = CanvasSession::from_image(Arc::unwrap_or_clone(picture), "Untitled Artwork".into());
+                    let dir = self.gallery.store.new_folder(folder);
+                    self.open_artwork(session, dir);
+                    self.ui.started_new();
+                }
+            }
             // a plugin's kind of artwork, the screen's size, its plugin keeping it
             Some(gallery::Asked::PluginKind(kind, folder)) => {
                 let (w, h) = self.gallery.screen_px;

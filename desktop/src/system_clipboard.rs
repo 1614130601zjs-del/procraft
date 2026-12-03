@@ -168,6 +168,22 @@ impl Held {
     }
 }
 
+/// The picture the system's clipboard holds (straight RGBA), if it holds one: read on a thread of
+/// its own (its owner may take seconds to hand it over), coming to the receiver. Picture files copied
+/// in a file manager aren't one.
+pub fn look_for_picture() -> Receiver<Option<ThumbnailImage>> {
+    let (done, result) = channel();
+    std::thread::spawn(move || {
+        let picture = match Held::read(|_| false) {
+            Held::Picture(image) => Some(image),
+            Held::Files(_) | Held::Nothing => None,
+        };
+        // (the app may be gone by then)
+        let _ = done.send(picture);
+    });
+    result
+}
+
 /// What Paste came to.
 #[derive(Debug, PartialEq)]
 pub enum Pasted {
