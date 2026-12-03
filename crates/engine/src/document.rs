@@ -241,7 +241,7 @@ impl Default for TextRun {
 
 impl TextRun {
     /// The same look with every number in range.
-    fn sanitized(mut self) -> TextRun {
+    pub fn sanitized(mut self) -> TextRun {
         let unit = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
         self.size = if self.size.is_finite() { self.size.clamp(1.0, 4096.0) } else { 64.0 };
         self.kerning = unit(self.kerning);

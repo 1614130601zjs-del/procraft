@@ -23,17 +23,14 @@ object TextRenderer {
     /** The styles a family offers: a name, its weight and whether it slants (for its picture). */
     class Style(val name: String, val weight: Int, val italic: Boolean)
 
-    val styles: List<Style> = io.github.artcraftandroid.procraft.core.textStyles().map { name ->
-        val weight = when (name.substringBefore(' ')) {
-            "Thin" -> 100
-            "Light" -> 300
-            "Medium" -> 500
-            "Bold" -> 700
-            "Black" -> 900
-            else -> 400
-        }
-        Style(name, weight, name.endsWith("Italic"))
-    }
+    /** The core's styles, with the weights and slants it gives them (the names are its own). */
+    val styles: List<Style> = io.github.artcraftandroid.procraft.core.textStyleFaces().map { Style(it.name, it.weight.toInt(), it.italic) }
+
+    /** The upright style of the usual weight: each family's name in the font list is drawn in it. */
+    val regular: Style get() = uprightStyle(styles, 400)
+
+    /** The upright medium style: new text's. */
+    val medium: Style get() = uprightStyle(styles, 500)
 
     /** Where the bundled Inter comes from (set once the app starts), for the lists' pictures. */
     var assets: AssetManager? = null
@@ -82,7 +79,7 @@ object TextRenderer {
 
     /** [font] in [style] as Android draws it, for the text tool's lists (the canvas's is the core's). */
     fun typeface(font: String, style: String): Typeface {
-        val s = styles.firstOrNull { it.name == style } ?: styles.first { it.name == "Regular" }
+        val s = styleNamed(styles, style)
         val base = if (font == INTER) {
             val file = when {
                 s.weight >= 700 -> "fonts/Inter-Bold.ttf"
@@ -150,3 +147,16 @@ object TextRenderer {
     const val FILE = "file:"
     private val INTER_FACES = listOf("fonts/Inter-Regular.ttf", "fonts/Inter-Medium.ttf", "fonts/Inter-SemiBold.ttf", "fonts/Inter-Bold.ttf")
 }
+
+/**
+ * The style called [name] among [styles]; one they don't have (a text's from elsewhere, or a name
+ * the app's own build changed) is the upright regular one. Never none: the style sheet drew every
+ * family in a "Regular" looked up by name and stopped the app when the list had no such name (#491).
+ */
+internal fun styleNamed(styles: List<TextRenderer.Style>, name: String): TextRenderer.Style =
+    styles.firstOrNull { it.name == name } ?: uprightStyle(styles, 400)
+
+/** The upright style among [styles] nearest [weight] (any, if none is upright); one of that weight when there are none. */
+internal fun uprightStyle(styles: List<TextRenderer.Style>, weight: Int): TextRenderer.Style =
+    (styles.filter { !it.italic }.ifEmpty { styles }).minByOrNull { kotlin.math.abs(it.weight - weight) }
+        ?: TextRenderer.Style("Regular", weight, false)

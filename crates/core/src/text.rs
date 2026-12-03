@@ -411,6 +411,8 @@ impl CanvasSession {
                 _ => text_runs::look_at(&text, start, start),
             };
             change.apply(&mut look);
+            // kept as text keeps a look, its numbers in range: the style sheet shows it
+            let look = look.sanitized();
             if count == 0 {
                 text.set_look(&look);
             }

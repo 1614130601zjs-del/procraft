@@ -181,6 +181,8 @@ mod surround;
 mod tests;
 mod text;
 mod text_draw;
+#[cfg(test)]
+mod text_fuzz_tests;
 mod text_runs;
 mod timelapse;
 mod touch;
@@ -381,9 +383,9 @@ pub use studio::{
 };
 pub use text::{TextAlignment, TextDraw, TextDrawn, TextInfo, TextRunInfo, TextSide};
 pub use text_draw::{
-    TextPicture, TextTypeface, add_system_text_fonts, add_text_font, add_text_font_file, draw_chosen_text, draw_text,
-    import_text_font, set_text_family_alias, set_text_font_folder, text_box, text_caret, text_families,
-    text_index_from_utf16, text_index_to_utf16, text_styles, text_typefaces,
+    TextPicture, TextStyleFace, TextTypeface, add_system_text_fonts, add_text_font, add_text_font_file,
+    draw_chosen_text, draw_text, import_text_font, set_text_family_alias, set_text_font_folder, text_box, text_caret,
+    text_families, text_index_from_utf16, text_index_to_utf16, text_style_faces, text_styles, text_typefaces,
 };
 pub use text_runs::TextStyleChange;
 pub use timelapse::{

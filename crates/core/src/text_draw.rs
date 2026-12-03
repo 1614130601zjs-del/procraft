@@ -344,6 +344,29 @@ pub fn text_styles() -> Vec<String> {
         .collect()
 }
 
+/// A style the text tool offers: its name (as [`text_styles`] gives it), its weight (100 to 900)
+/// and whether it slants.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct TextStyleFace {
+    pub name: String,
+    pub weight: u16,
+    pub italic: bool,
+}
+
+/// The styles each typeface offers with each one's weight and slant, so an app finds the regular
+/// and medium ones (and draws each name in its own weight) by these rather than by names of its
+/// own, which may not match the core's.
+#[uniffi::export]
+pub fn text_style_faces() -> Vec<TextStyleFace> {
+    text_styles()
+        .into_iter()
+        .map(|name| {
+            let (weight, italic) = weight_and_slant(&name);
+            TextStyleFace { name, weight, italic }
+        })
+        .collect()
+}
+
 /// A style's weight and whether it slants, by its name ("Thin" to "Black Italic").
 fn weight_and_slant(style: &str) -> (u16, bool) {
     let italic = style.ends_with("Italic");
@@ -639,9 +662,17 @@ fn font_metrics(f: &mut Fonts, family: &str, weight: u16, italic: bool, size: f3
     (m.ascent * per_unit, m.descent * per_unit, underline)
 }
 
+/// `info` with every number in range and its runs covering its text, as a text layer keeps it:
+/// what the calls an app makes with text of its own lay out and draw (a size or a box worked out
+/// by the app can be anything).
+fn sane(info: TextInfo) -> TextInfo {
+    TextInfo::from(&procraft_engine::document::LayerText::from(info).sanitized())
+}
+
 /// The text's box on the canvas: its left, top, width and height (pixels).
 #[uniffi::export]
 pub fn text_box(info: TextInfo) -> Vec<f32> {
+    let info = sane(info);
     let laid = lay_out(&mut fonts(), &info);
     vec![info.x, info.y - info.baseline * info.size, laid.width, laid.height]
 }
@@ -655,8 +686,9 @@ struct Picture {
 
 impl Picture {
     fn new(w: u32, h: u32) -> Picture {
-        let (w, h) = (w.max(1), h.max(1));
-        Picture { rgba: vec![0; w as usize * h as usize * 4], w: w as i32, h: h as i32 }
+        let (w, h) = (w.clamp(1, i32::MAX as u32), h.clamp(1, i32::MAX as u32));
+        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        Picture { rgba: vec![0; bytes], w: w as i32, h: h as i32 }
     }
 
     /// Pixel (x, y) covered `a` (0..1) by `colour` (sRGB 0..1), over what is there.
@@ -753,6 +785,7 @@ pub(crate) fn draw_text_within(info: &TextInfo, region: procraft_engine::geom::I
 /// premultiplied RGBA8.
 #[uniffi::export]
 pub fn draw_text(info: TextInfo, width: u32, height: u32) -> Vec<u8> {
+    let info = sane(info);
     let mut out = Picture::new(width, height);
     let mut guard = fonts();
     let f = &mut *guard;
@@ -884,6 +917,7 @@ pub fn text_caret(info: TextInfo, index: u32) -> Vec<f32> {
     if info.vertical {
         return Vec::new();
     }
+    let info = sane(info);
     let laid = lay_out(&mut fonts(), &info);
     let (paragraph, offset) = place_of(&shown(&info), shown_index(&info, index as usize));
     let Some((line, x)) = caret_in(&laid, paragraph, offset) else { return Vec::new() };
@@ -899,6 +933,7 @@ pub(crate) fn index_at(info: &TextInfo, x: f32, y: f32) -> Option<usize> {
     if info.vertical || !x.is_finite() || !y.is_finite() {
         return None;
     }
+    let info = &sane(info.clone());
     let laid = lay_out(&mut fonts(), info);
     let (bx, by) = (x - info.x, y - (info.y - info.baseline * info.size));
     let off = |l: &Line| if by < l.top { l.top - by } else { (by - l.bottom).max(0.0) };
@@ -933,6 +968,10 @@ pub(crate) fn word_at(text: &str, index: usize) -> (usize, usize) {
 /// How wide the ring round chosen letters is, as a fraction of the text's size.
 const CHOSEN_RING: f32 = 0.08;
 
+/// The most pixels the picture of chosen letters takes (64 MB): one bigger isn't made, as a
+/// phone may not have the memory for it (nor for the app's copy of it).
+const CHOSEN_MOST: i64 = 4096 * 4096;
+
 /// A picture of part of the canvas: its top left corner and size (pixels) and its premultiplied
 /// RGBA8.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -945,14 +984,15 @@ pub struct TextPicture {
 }
 
 /// The letters from character `start` to `end` of the text, chosen: ringed in `ring` (ARGB) with
-/// the letters over it in their own colour, cut to their lines' height; none if no letters are.
-/// Vertical text shows none.
+/// the letters over it in their own colour, cut to their lines' height; none if no letters are,
+/// or if the picture would be bigger than [`CHOSEN_MOST`]. Vertical text shows none.
 #[uniffi::export]
 pub fn draw_chosen_text(info: TextInfo, start: u32, end: u32, ring: u32) -> Option<TextPicture> {
     let (start, end) = (start.min(end) as usize, start.max(end) as usize);
     if info.vertical || start == end {
         return None;
     }
+    let info = sane(info);
     let mut guard = fonts();
     let f = &mut *guard;
     let laid = lay_out(f, &info);
@@ -987,7 +1027,14 @@ pub fn draw_chosen_text(info: TextInfo, start: u32, end: u32, ring: u32) -> Opti
     }
     let (left, top) = (info.x, info.y - info.baseline * info.size);
     let (x, y) = ((left + bounds[0]).floor() as i32, (top + bounds[1]).floor() as i32);
-    let (w, h) = (((left + bounds[2]).ceil() as i32 - x).max(1), ((top + bounds[3]).ceil() as i32 - y).max(1));
+    let (w, h) = (
+        ((left + bounds[2]).ceil() as i32).saturating_sub(x).max(1),
+        ((top + bounds[3]).ceil() as i32).saturating_sub(y).max(1),
+    );
+    // letters chosen in a picture too big to hold (huge text, all of it chosen) show no ring
+    if i64::from(w) * i64::from(h) > CHOSEN_MOST {
+        return None;
+    }
     let mut out = Picture::new(w as u32, h as u32);
     // the picture's pixels, back in box pixels: inside a chosen stretch
     let (ox, oy) = (left - x as f32, top - y as f32);
@@ -1027,7 +1074,8 @@ fn stroked(f: &mut Fonts, key: CacheKey, width: f32) -> Option<swash::scale::ima
         .size(f32::from_bits(key.font_size_bits))
         .hint(!key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
     if let Some(axis) = font.as_swash().variations().find_by_tag(wght) {
-        let weight = f32::from(key.font_weight.0).clamp(axis.min_value(), axis.max_value());
+        // (a font's own axis can be wrong way round: never a panic for it)
+        let weight = f32::from(key.font_weight.0).min(axis.max_value()).max(axis.min_value());
         builder = builder.normalized_coords(font.as_swash().variations().normalized_coords([(wght, weight)]));
     }
     let mut scaler = builder.build();

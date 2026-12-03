@@ -1115,7 +1115,8 @@ impl TextEditor {
                     argb(pc::ACCENT),
                 );
             }
-            let x = (x0 + track.width() * v).clamp(x0 + 8.0, x1 - 8.0);
+            // (never a panic for a bar narrower than the knob: it then stays at the bar's left)
+            let x = (x0 + track.width() * v).min(x1 - 8.0).max(x0 + 8.0);
             painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0)), 5.0, Color32::WHITE);
             let response = ui.interact(slider, ui.scope_id().with(("design", label)), Sense::click_and_drag());
             if response.is_pointer_button_down_on()

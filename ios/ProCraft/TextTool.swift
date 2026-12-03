@@ -191,11 +191,14 @@ final class TextTool {
 
     /// The letters chosen in the field as the core counts them (not UTF-16): first and last.
     private var chosen: (start: UInt32, end: UInt32) {
-        let start = max(selection.location, 0)
-        let end = start + max(selection.length, 0)
+        // kept within the field (a range with no place, NSNotFound, would overflow the sum and
+        // the conversions and stop the app)
+        let units = (field as NSString).length
+        let start = min(max(selection.location, 0), units)
+        let end = start + min(max(selection.length, 0), units - start)
         return (
-            textIndexFromUtf16(text: field, utf16: UInt32(start)),
-            textIndexFromUtf16(text: field, utf16: UInt32(end))
+            textIndexFromUtf16(text: field, utf16: UInt32(clamping: start)),
+            textIndexFromUtf16(text: field, utf16: UInt32(clamping: end))
         )
     }
 

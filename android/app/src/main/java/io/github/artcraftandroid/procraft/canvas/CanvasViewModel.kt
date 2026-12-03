@@ -6325,7 +6325,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private var textBeforeStyle: TextInfo? = null
 
     /** The canvas's dots per inch. */
-    fun canvasDpi(): Float = session?.info()?.dpi?.coerceAtLeast(1f) ?: 132f
+    fun canvasDpi(): Float = session?.info()?.dpi?.takeIf { it.isFinite() }?.coerceAtLeast(1f) ?: 132f
 
     fun openTextStyle() {
         textBeforeStyle = textInfo
@@ -6398,7 +6398,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // a medium sans, sized and placed as new text looks on screen (above the keyboard, about
         // a quarter of the way down)
         var info = TextInfo(
-            text = "Text", font = "sans-serif", style = "Medium",
+            text = "Text", font = "sans-serif", style = TextRenderer.medium.name,
             size = 0f,
             kerning = 0f, tracking = 0f, leading = 0f, baseline = 0f, opacity = 1f,
             align = TextAlignment.CENTER, underline = false, outline = false, vertical = false, allCaps = false,
