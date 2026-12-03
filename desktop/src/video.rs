@@ -73,6 +73,17 @@ mod system {
         Ok(t)
     }
 
+    /// The least width and height a video is offered to a GPU's encoder at: a smaller one is made
+    /// by the system's encoder on the processor. A GPU's encoder can take a size on and then fail
+    /// to make it as the video is finished (NVIDIA's makes nothing under about 146 × 50: a small
+    /// canvas's video failed with 0x80004005), and a video that small is quick to encode anyway.
+    const GPU_ENCODER_FROM: u32 = 256;
+
+    /// Whether a `width` × `height` video is offered to a GPU's encoder (see [`GPU_ENCODER_FROM`]).
+    pub(super) fn gpu_encoder_for(width: u32, height: u32) -> bool {
+        width >= GPU_ENCODER_FROM && height >= GPU_ENCODER_FROM
+    }
+
     /// A writer whose encoder takes `width` × `height` frames, the stream it writes, and Media
     /// Foundation kept started while it lives.
     pub struct Writer {
@@ -94,11 +105,32 @@ mod system {
             hevc: bool,
             bits: u32,
         ) -> windows::core::Result<Writer> {
+            let gpu = gpu_encoder_for(width, height);
+            match Self::with(out, width, height, rate, hevc, bits, gpu) {
+                // no encoder on the processor takes it (HEVC may have only a GPU's): a GPU's, as before
+                Err(e) if !gpu => {
+                    log::info!("the processor's encoder doesn't take {width} x {height} ({e}): a GPU's may");
+                    Self::with(out, width, height, rate, hevc, bits, true)
+                }
+                made => made,
+            }
+        }
+
+        /// [`Self::new`], offered to a GPU's encoder or not (`gpu`).
+        fn with(
+            out: &Path,
+            width: u32,
+            height: u32,
+            rate: FrameRate,
+            hevc: bool,
+            bits: u32,
+            gpu: bool,
+        ) -> windows::core::Result<Writer> {
             let started = Started::new()?;
             let mut attributes = None;
             unsafe { MFCreateAttributes(&mut attributes, 1)? };
             if let Some(a) = &attributes {
-                unsafe { a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)? };
+                unsafe { a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(gpu))? };
             }
             let url = HSTRING::from(out.as_os_str());
             let writer = unsafe { MFCreateSinkWriterFromURL(&url, None, attributes.as_ref())? };
@@ -953,6 +985,21 @@ mod tests {
         assert!(sizes.iter().all(|&s| s == (w, h)), "{sizes:?}");
         let (least, most) = (edges.iter().min().copied().unwrap(), edges.iter().max().copied().unwrap());
         assert!(most - least <= 4 && least.abs_diff(w as usize / 2) <= 4, "edges from {least} to {most}");
+    }
+
+    /// Videos too small for a GPU's encoder are made on the processor (NVIDIA's made nothing of a
+    /// 64 × 48 one, see `a_slow_video_shows_each_frame_ten_seconds`); the sizes exports are usually
+    /// made at may go to a GPU's.
+    #[cfg(windows)]
+    #[test]
+    fn small_videos_are_made_by_the_processor_s_encoder() {
+        use super::system::gpu_encoder_for;
+        for (w, h) in [(64, 48), (146, 50), (200, 200), (255, 1080), (1920, 254), (4096, 64)] {
+            assert!(!gpu_encoder_for(w, h), "{w} x {h}");
+        }
+        for (w, h) in [(256, 256), (850, 480), (1280, 720), (1920, 1080), (4096, 2304)] {
+            assert!(gpu_encoder_for(w, h), "{w} x {h}");
+        }
     }
 
     /// Frames at a tenth of a frame a second through the system's writer: each shows for ten
