@@ -3686,6 +3686,130 @@ fn wet_edges_pool_wet_paint_by_how_far_its_stamps_built_up() {
     assert!((thin_pooled - thick_pooled).abs() < 0.03, "thin paint pooled to {thin_pooled}, thick {thick_pooled}");
 }
 
+/// A wet stroke whose stamps of a render go in more than one smudge window (three display frames'
+/// passes laid at once) comes out as it does laid a pass a render, whether the windows go in one
+/// submission or each after the first in one of its own (as on OpenGL: an Adreno 750's OpenGL ES
+/// laid the second window as if the first's hadn't been copied back, and the stroke kept a pixel
+/// in sixteen of its paint).
+#[test]
+fn a_wet_stroke_laid_in_several_windows_at_once_comes_out_as_laid_a_pass_a_render() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let laid = |renders: &[usize], apart: Option<bool>| {
+        let mut doc = Document::new(64, 64);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        if let Some(apart) = apart {
+            canvas.set_windows_apart(apart);
+        }
+        let style = StrokeStyle {
+            wet_pull: Some(0.5),
+            dilution: 1.0,
+            load: 1.0,
+            attack: 0.0,
+            rendering: Rendering::Gradual,
+            ..StrokeStyle::new(StrokeTool::Paint, [0.0, 0.0, 0.0], 1.0)
+        };
+        canvas.begin_stroke(doc.current(), style);
+        let stamps: Vec<Stamp> = (0..40)
+            .map(|i| Stamp {
+                time_ms: f64::from(i),
+                distance: i as f32 * 0.5,
+                ..Stamp::round(Vec2::new(28.0 + i as f32 * 0.2, 32.0), 20.0, 0.1)
+            })
+            .collect();
+        let mut from = 0;
+        for &to in renders {
+            canvas.add_stamps(&stamps[from..to]);
+            if to < stamps.len() {
+                canvas.render(&gpu, &mut doc, None);
+            }
+            from = to;
+        }
+        canvas.end_stroke();
+        canvas.render(&gpu, &mut doc, None);
+        let windows = (canvas.smudge_windows(), canvas.windows_sent_apart());
+        (canvas.read_layer(&gpu, doc.current()).unwrap(), windows)
+    };
+    // a display frame's input a render (its passes of 17, 17 and 6 stamps), a window each
+    let (a_pass_a_render, _) = laid(&[17, 34, 40], None);
+    let inked = a_pass_a_render.chunks(4).filter(|p| p[3] > 0).count();
+    assert!(inked > 1500, "laid a pass a render: {inked} pixels inked");
+    for apart in [None, Some(true)] {
+        let (at_once, (windows, sent_apart)) = laid(&[40], apart);
+        let off = at_once.chunks(4).zip(a_pass_a_render.chunks(4)).filter(|(a, b)| a != b).count();
+        let inked_at_once = at_once.chunks(4).filter(|p| p[3] > 0).count();
+        println!(
+            "apart {apart:?}: {windows} windows, {sent_apart} sent apart; {inked_at_once} pixels inked, {off} unlike \
+             laid a pass a render ({inked} inked)"
+        );
+        assert!(windows >= 2, "the render laid {windows} windows");
+        if apart == Some(true) {
+            assert!(sent_apart >= 1, "no window went in a submission of its own");
+        }
+        assert_eq!(off, 0, "apart {apart:?}: {off} pixels unlike the stroke laid a pass a render");
+    }
+}
+
+/// Smudge windows drawn back into their textures (as on OpenGL, where a copy from a buffer a
+/// compute pass has just written held the CPU until the GPU got through the pass) come out bit for
+/// bit as copied back: wet paint laid apart (its tiles' colour and coverage drawn back too), paint
+/// laid in place dry, and a smudge, over a painted layer, a render a few stamps at a time.
+#[test]
+fn smudge_windows_drawn_back_come_out_as_copied_back() {
+    let Some(gpu) = gpu() else { return };
+    let _check = NoErrors(&gpu);
+    let wet = StrokeStyle {
+        wet_pull: Some(0.6),
+        dilution: 0.4,
+        load: 0.5,
+        rendering: Rendering::Gradual,
+        wet_edges: 0.5,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.1, 0.3, 0.8], 1.0)
+    };
+    let dry = StrokeStyle {
+        laid_in_place: true,
+        rendering: Rendering::Gradual,
+        ..StrokeStyle::new(StrokeTool::Paint, [0.7, 0.2, 0.1], 0.8)
+    };
+    let smudge = StrokeStyle::new(StrokeTool::Smudge, [0.0; 3], 1.0);
+    for (name, stroke) in [("wet", wet), ("dry in place", dry), ("smudge", smudge)] {
+        let laid = |drawn: bool| {
+            let mut doc = Document::new(160, 96);
+            let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+            canvas.set_windows_drawn_back(drawn);
+            // (in windows on any GPU: where wet paint can keep its paint in textures, it does)
+            canvas.set_wet_textures(false);
+            let layer = doc.current();
+            canvas.fill_layer(layer, [164, 92, 72]);
+            canvas.begin_stroke(layer, style(StrokeTool::Paint, 1.0));
+            canvas.add_stamps(&[dot(Vec2::new(60.0, 40.0), 18.0)]);
+            canvas.end_stroke();
+            canvas.render(&gpu, &mut doc, None);
+            canvas.begin_stroke(layer, stroke);
+            let stamps: Vec<Stamp> = (0..36)
+                .map(|i| Stamp {
+                    time_ms: f64::from(i) * 9.0,
+                    distance: i as f32 * 3.0,
+                    ..Stamp::round(Vec2::new(24.0 + i as f32 * 3.0, 48.0 + (i as f32 * 0.4).sin() * 14.0), 14.0, 0.7)
+                })
+                .collect();
+            for lot in stamps.chunks(5) {
+                canvas.add_stamps(lot);
+                canvas.render(&gpu, &mut doc, None);
+            }
+            canvas.end_stroke();
+            canvas.render(&gpu, &mut doc, None);
+            (canvas.read_layer(&gpu, layer).unwrap(), canvas.windows_drawn_back())
+        };
+        let ((copied, none), (drawn, parts)) = (laid(false), laid(true));
+        let off = copied.chunks(4).zip(drawn.chunks(4)).filter(|(a, b)| a != b).count();
+        println!("{name}: {parts} parts drawn back, {off} pixels unlike copied back");
+        assert_eq!(none, 0, "{name}: drawn back though told not to");
+        assert!(parts > 0, "{name}: nothing drawn back");
+        assert_eq!(off, 0, "{name}: {off} pixels unlike copied back");
+    }
+}
+
 #[test]
 fn wet_edges_pool_paint_laid_in_place() {
     let Some(gpu) = gpu() else { return };

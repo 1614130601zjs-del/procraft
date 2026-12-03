@@ -3711,6 +3711,8 @@ pub(crate) struct ComputePipelines {
     smudge_synthesize: wgpu::ComputePipeline,
     smudge_wet_plots: wgpu::ComputePipeline,
     wet_textures: Option<smudge::WetPipelines>,
+    /// Smudge windows drawn back into their textures (see [`smudge::WindowBack`]).
+    window_back: Option<smudge::WindowBack>,
 }
 
 /// Liquify's stamps added up and the field carried along by them, the format the field takes
@@ -4020,13 +4022,27 @@ pub struct Canvas {
     /// Compute dispatches recorded for smudges, paint laid in place and stamps laid by their rule.
     dispatched: AtomicU64,
     /// Wet paint and paint laid in place go down a stamp a dispatch, as they did before runs of
-    /// stamps were laid at once (see [`Canvas::lay_stamp_by_stamp`]); and whether wet paint may go
-    /// down in runs on this GPU (see [`Gpu::lays_wet_runs`]).
+    /// stamps were laid at once (see [`Canvas::lay_stamp_by_stamp`]); and whether paint laid in
+    /// place may go down in runs on this GPU (see [`Gpu::lays_runs_in_place`]).
     stamp_by_stamp: bool,
-    wet_runs: bool,
+    runs_in_place: bool,
     /// Each smudge window's passes end with a dispatch over no pixels before the window is copied
     /// back, so that the copy has all its last dispatch wrote: on OpenGL (see `smudge.rs`).
     wet_settle: bool,
+    /// On OpenGL each smudge window after the first in a submission goes in one of its own (see
+    /// `smudge.rs`), unless set otherwise; whether one has been laid in the render's work since it
+    /// was last sent; how many were sent apart so far; and how much of the render's own uniforms
+    /// and wet paint's passes the GPU has been given ahead of such a submission (see
+    /// [`Canvas::give_uniforms_ahead`]).
+    windows_apart: bool,
+    window_unsent: AtomicBool,
+    windows_sent_apart: u64,
+    uniforms_given: AtomicU64,
+    passes_given: usize,
+    /// Smudge windows go back into their textures drawn, not copied (on OpenGL unless set; see
+    /// [`smudge::WindowBack`]), and how many parts of them have been drawn back so far.
+    windows_back: bool,
+    windows_drawn_back: u64,
     /// Strokes painting in place keep marks to go back to as they are laid again (see `rewind.rs`),
     /// within this many bytes (none: as the device's memory gives them); and the marks made and
     /// gone back to so far.
@@ -4586,8 +4602,15 @@ impl Canvas {
             paced_each: false,
             dispatched: AtomicU64::new(0),
             stamp_by_stamp: false,
-            wet_runs: gpu.lays_wet_runs(),
+            runs_in_place: gpu.lays_runs_in_place(),
             wet_settle: gpu.is_gl(),
+            windows_apart: gpu.is_gl(),
+            window_unsent: AtomicBool::new(false),
+            windows_sent_apart: 0,
+            uniforms_given: AtomicU64::new(0),
+            passes_given: 0,
+            windows_back: gpu.is_gl(),
+            windows_drawn_back: 0,
             rewinds: true,
             rewind_most: None,
             marks_made: 0,
@@ -6648,6 +6671,39 @@ impl Canvas {
     #[doc(hidden)]
     pub fn smudge_windows(&self) -> u64 {
         self.windows_laid
+    }
+
+    /// Whether each smudge window after the first in a submission goes in one of its own (on
+    /// OpenGL unless set; see `smudge.rs`): for tests, which compare the two on any GPU.
+    #[doc(hidden)]
+    pub fn set_windows_apart(&mut self, on: bool) {
+        self.windows_apart = on;
+    }
+
+    /// How many smudge windows have gone in a submission of their own (see
+    /// [`Canvas::set_windows_apart`]): for tests.
+    #[doc(hidden)]
+    pub fn windows_sent_apart(&self) -> u64 {
+        self.windows_sent_apart
+    }
+
+    /// Whether smudge windows go back into their textures drawn rather than copied (on OpenGL
+    /// unless set; see [`smudge::WindowBack`]): for tests, which compare the two on any GPU.
+    #[doc(hidden)]
+    pub fn set_windows_drawn_back(&mut self, on: bool) {
+        self.windows_back = on;
+    }
+
+    /// How many parts of smudge windows have been drawn back into their textures (see
+    /// [`Canvas::set_windows_drawn_back`]): for tests.
+    #[doc(hidden)]
+    pub fn windows_drawn_back(&self) -> u64 {
+        self.windows_drawn_back
+    }
+
+    /// Whether smudge windows go back into their textures drawn (see [`smudge::WindowBack`]).
+    fn draws_windows_back(&self) -> bool {
+        self.windows_back && self.pipelines.compute.as_ref().is_some_and(|c| c.window_back.is_some())
     }
 
     /// How many pieces of work were sent early, there being too much for one: for tests.
@@ -8724,6 +8780,7 @@ impl Canvas {
         let mut smudge_uniforms = UniformData::default();
         let mut wet_uniforms = UniformData::default();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("canvas") });
+        self.sent_whole();
 
         let mut next_instance = 0u32;
         let mut history_changed = false;
@@ -8772,6 +8829,11 @@ impl Canvas {
         self.catching_up = false;
         let mut ops = ops.into_iter().peekable();
         while let Some(op) = ops.next() {
+            // (the uniforms of the work recorded so far given first, should a smudge window of
+            // this op's go in a submission of its own: only paint laid in place lays windows)
+            if self.smudge.is_some() || matches!(&op, Op::Stamps { style, .. } if style.in_place()) {
+                self.give_uniforms_ahead(gpu, &uniforms);
+            }
             // (what the paint's next stamps don't take with them is put together before other work)
             let joins = matches!(&op, Op::Stamps { second: false, pencil: false, clear: false, style, .. }
                 if style.in_place());
@@ -10055,6 +10117,7 @@ impl Canvas {
             }
         }
         // (and what the work left to put together, before its uniforms are written)
+        self.give_uniforms_ahead(gpu, &uniforms);
         self.synthesize_due(gpu, &mut encoder, &mut smudge_uniforms);
         if history_changed {
             self.collect_layers(doc);
@@ -10131,6 +10194,7 @@ impl Canvas {
         let at = std::time::Instant::now();
         crate::slow_model::laid(&gpu.device, in_place_laid, dry_laid, target_shown);
         let sent = gpu.queue.submit([encoder.finish()]);
+        self.sent_whole();
         self.strokes_in_a_piece = self.strokes_in_a_piece.max(ended);
         for buffer in uploaded {
             self.uploads.give_back(buffer);
@@ -10715,6 +10779,7 @@ impl Canvas {
             gpu.queue.write_buffer(&self.wet_params, 0, &passes.data);
         }
         *passes = UniformData::default();
+        self.passes_given = 0;
         let most = self.wet_passes_most(&gpu.device);
         self.wet_capacity = self.wet_capacity.max(count).next_power_of_two().min(most);
         self.wet_params = wet_params(&gpu.device, self.wet_capacity);
@@ -10774,7 +10839,7 @@ impl Canvas {
         // of them). Where they come to more than a buffer holds, the pieces listed so far are laid
         // as it fills, with the passes it holds, and the rest listed in another
         let passes_at_most = match style.wet_pull {
-            None if self.stamp_by_stamp => 0,
+            None if self.stamp_by_stamp || !self.runs_in_place => 0,
             None => stamps.len().div_ceil(WET_PASS_MOST) as u64,
             Some(_) => stamps.len() as u64,
         };
@@ -10822,11 +10887,12 @@ impl Canvas {
                         .flat_map(|&(u, bbox)| canvas.bands(smudge::Pipe::Deposit, u, bbox, changes, listed))
                         .collect()
                 };
-                if self.stamp_by_stamp {
+                if self.stamp_by_stamp || !self.runs_in_place {
                     pieces.extend(one_by_one(self, &own, 0));
                     continue;
                 }
                 if !fits && passes.data.len() as u64 / WET_PASS_SLOT >= self.wet_capacity {
+                    self.give_passes_ahead(gpu, passes);
                     self.lay_pieces(gpu, encoder, params, &std::mem::take(&mut pieces), (&brush, second.as_ref()));
                     self.wet_pass_room(gpu, passes, 1);
                 }
@@ -10859,6 +10925,7 @@ impl Canvas {
                 pieces.extend(self.synthesis(changed));
                 self.note_synthesized(changed);
             }
+            self.give_passes_ahead(gpu, passes);
             self.lay_pieces(gpu, encoder, params, &pieces, (&brush, second.as_ref()));
             return;
         }
@@ -10902,6 +10969,7 @@ impl Canvas {
                     *done += group.len().max(1);
                     let n = group.len();
                     if !fits && passes.data.len() as u64 / WET_PASS_SLOT >= self.wet_capacity {
+                        self.give_passes_ahead(gpu, passes);
                         self.lay_pieces(gpu, encoder, params, &std::mem::take(&mut pieces), (&brush, second.as_ref()));
                         self.wet_pass_room(gpu, passes, 1);
                     }
@@ -10975,7 +11043,7 @@ impl Canvas {
                         changed = changed.union(bbox);
                         piece.writes = piece.writes.union(bbox);
                     }
-                    if self.stamp_by_stamp || !self.wet_runs {
+                    if self.stamp_by_stamp || !self.runs_in_place {
                         for &(u, bbox) in own.iter().filter(|(_, bbox)| !bbox.is_empty()) {
                             piece.dispatches.push((smudge::Pipe::Deposit, piece.uniforms.len(), groups(bbox)));
                             piece.uniforms.push(u);
@@ -10989,7 +11057,7 @@ impl Canvas {
                             let run = [u32::try_from(start).unwrap_or(0), u32::try_from(end).unwrap_or(0), 0, 0];
                             // (over the stamps' turned quads; on OpenGL over the run's whole box, as it
                             // was there before: the tighter box changed what an Adreno's OpenGL ES laid,
-                            // which now lays a stamp a dispatch, see `Gpu::lays_wet_runs`)
+                            // which now lays a stamp a dispatch, see `Gpu::lays_runs_in_place`)
                             let dispatch = stamps
                                 .iter()
                                 .fold(IRect::EMPTY, |r, (stamp, bounds)| r.union(wet_deposit_bounds(stamp, *bounds)));
@@ -11016,6 +11084,7 @@ impl Canvas {
             pieces.extend(self.synthesis(changed));
             self.note_synthesized(changed);
         }
+        self.give_passes_ahead(gpu, passes);
         self.lay_pieces(gpu, encoder, params, &pieces, (&brush, second.as_ref()));
     }
 
@@ -12680,7 +12749,38 @@ impl Canvas {
         self.write_uniforms(gpu, uniforms);
         let sent = gpu.queue.submit([done.finish()]);
         *uniforms = UniformData::default();
+        self.window_unsent.store(false, Ordering::Relaxed);
+        self.uniforms_given.store(0, Ordering::Relaxed);
         sent
+    }
+
+    /// The render's work all sent with its uniforms (or a render begins): nothing given ahead,
+    /// no smudge window waiting to be sent (see [`Canvas::give_uniforms_ahead`]).
+    fn sent_whole(&mut self) {
+        self.window_unsent.store(false, Ordering::Relaxed);
+        self.uniforms_given.store(0, Ordering::Relaxed);
+        self.passes_given = 0;
+    }
+
+    /// Gives the GPU the render's own `uniforms` recorded so far, ahead of the submission they go
+    /// with, where smudge windows go in submissions of their own (see `smudge.rs`): one sent in
+    /// the middle of a render takes all the work recorded before it, whose uniforms are otherwise
+    /// written only as the render's work is sent. Written from the start again each time they have
+    /// grown (a later write, of more, holds the same bytes where the two overlap).
+    fn give_uniforms_ahead(&mut self, gpu: &Gpu, uniforms: &UniformData) {
+        let len = uniforms.data.len() as u64;
+        if self.windows_apart && len > self.uniforms_given.load(Ordering::Relaxed) {
+            self.write_uniforms(gpu, uniforms);
+            self.uniforms_given.store(len, Ordering::Relaxed);
+        }
+    }
+
+    /// [`Canvas::give_uniforms_ahead`] for wet paint's `passes`.
+    fn give_passes_ahead(&mut self, gpu: &Gpu, passes: &UniformData) {
+        if self.windows_apart && passes.data.len() > self.passes_given {
+            gpu.queue.write_buffer(&self.wet_params, 0, &passes.data);
+            self.passes_given = passes.data.len();
+        }
     }
 
     /// Lays `instances` (the frame's stamps from `first` on, uploaded already) into `target` by
@@ -13031,6 +13131,7 @@ impl Canvas {
         let sent = self.send_now(gpu, encoder, uniforms);
         *smudge = UniformData::default();
         *wet = UniformData::default();
+        self.passes_given = 0;
         self.pieces_sent = self.pieces_sent.wrapping_add(1);
         // (taken to the render's end where no most is set: for tests, as before there was one)
         if self.rule_lists_at_once == u64::MAX {
@@ -15909,6 +16010,7 @@ impl Pipelines {
                 smudge_synthesize,
                 smudge_wet_plots,
                 wet_textures: smudge::WetPipelines::new(device, &brush_layout, &smudge_entries, kept),
+                window_back: smudge::WindowBack::new(device, kept),
             }
         });
         let compute = match compute_failed.and_then(|scope| pollster::block_on(scope.pop())) {
@@ -19245,8 +19347,8 @@ mod tests {
                         gpu.old
                     );
                     assert_ne!(runs, patches(150, 110), "{name}: painted");
-                    // (wet paint a stamp a dispatch either way where it isn't laid in runs)
-                    if gpu.computes() && most.is_none() && (gpu.lays_wet_runs() || style.wet_pull.is_none()) {
+                    // (paint laid in place a stamp a dispatch either way where it isn't laid in runs)
+                    if gpu.computes() && most.is_none() && gpu.lays_runs_in_place() {
                         assert!(fewer < more, "{name}: {fewer} dispatches against {more}");
                     }
                 }

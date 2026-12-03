@@ -1191,12 +1191,14 @@ impl Gpu {
         self.adapter.get_info().backend == wgpu::Backend::Gl
     }
 
-    /// Whether wet paint's stamps can go down a run at a time, a dispatch for each run (see
-    /// `Canvas::lay_wet`): not on an Adreno's OpenGL ES, where the run pass laid paint a few levels
-    /// off, the same each time, and in other places as the run's box moved (a Legion, 2026-11: four
-    /// wet tests failed so, two others with a tighter box; all six passed a stamp a dispatch). There
-    /// each stamp is a dispatch of its own.
-    pub fn lays_wet_runs(&self) -> bool {
+    /// Whether paint laid in place, wet or dry, can go down a run of stamps at a time, a dispatch
+    /// for each run (see `Canvas::lay_wet`): not on an Adreno's OpenGL ES, where the run pass laid
+    /// paint a few levels off, the same each time, and in other places as the run's box moved (a
+    /// Legion, 2026-11: four wet tests failed so, two others with a tighter box; all six passed a
+    /// stamp a dispatch), and dry paint (Uniform Blending) came out otherwise by how its input fell
+    /// into frames, as the frames cut its runs (7141 pixels apart, a sample a frame against four).
+    /// There each stamp is a dispatch of its own.
+    pub fn lays_runs_in_place(&self) -> bool {
         let info = self.adapter.get_info();
         !(info.backend == wgpu::Backend::Gl && info.name.to_ascii_lowercase().contains("adreno"))
     }

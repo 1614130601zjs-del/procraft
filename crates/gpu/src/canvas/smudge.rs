@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
+use std::sync::atomic::Ordering;
 
 use procraft_engine::geom::{IRect, Vec2};
 
@@ -194,6 +195,155 @@ impl WetPipelines {
             return None;
         }
         Some(Self { layout, deposit, deposit_run, synthesize, plots })
+    }
+}
+
+/// Puts a smudge window's buffers back into their textures by drawing them there (see
+/// `window_back.wgsl`), in place of copies from the buffers: on OpenGL ES (an Adreno 750's) such a
+/// copy waited on the CPU for the GPU to get through the window's passes, about 12 ms a copy, and the
+/// frame held the canvas meanwhile; a heavy wet stroke's frames held it 78 ms, and the interface
+/// waited 58 ms for it. (Where it isn't drawn: a texture that can't be drawn into, or a GPU whose
+/// fragment shaders can't read storage buffers, which makes no pipeline.)
+pub(super) struct WindowBack {
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+/// What [`WindowBack`]'s draw is told (see `window_back.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BackUniform {
+    at: [i32; 2],
+    size: [i32; 2],
+    start: u32,
+    stride: u32,
+    room: [u32; 2],
+}
+
+const BACK_UNIFORM_SIZE: u64 = std::mem::size_of::<BackUniform>() as u64;
+
+impl WindowBack {
+    /// The pipeline, where the GPU can make it (none: copied back as before).
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Option<Self> {
+        let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("smudge window back"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(BACK_UNIFORM_SIZE),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("smudge window back"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("smudge window back"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/window_back.wgsl").into()),
+        });
+        let pipeline = crate::render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("smudge window back"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_window_back"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_window_back"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: LAYER_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache,
+            },
+        );
+        if let Some(error) = pollster::block_on(invalid.pop()) {
+            log::warn!("smudge windows are copied back, not drawn: {error}");
+            return None;
+        }
+        Some(Self { layout, pipeline })
+    }
+
+    /// Draws the box `size` pixels at `at` in `into` from `buffer`'s words (from byte `start`,
+    /// `row` bytes a row), its uniform in `params` (bound from `uniforms`, the buffer they go in):
+    /// false, drawing nothing, where `into` can't be drawn into.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &mut UniformData,
+        uniforms: &wgpu::Buffer,
+        (buffer, start, row): (&wgpu::Buffer, u64, u32),
+        into: &wgpu::Texture,
+        at: [i32; 2],
+        (width, height): (u32, u32),
+    ) -> bool {
+        let drawable = into.format() == LAYER_FORMAT
+            && into.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            && into.dimension() == wgpu::TextureDimension::D2
+            && into.depth_or_array_layers() == 1
+            && into.mip_level_count() == 1;
+        if !drawable || width == 0 || height == 0 {
+            return drawable;
+        }
+        let (Ok(w), Ok(h), Ok(start)) = (i32::try_from(width), i32::try_from(height), u32::try_from(start / 4)) else {
+            return false;
+        };
+        let offset = params.push(&BackUniform { at, size: [w, h], start, stride: row / 4, room: [0; 2] });
+        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smudge window back"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: uniforms,
+                        offset: 0,
+                        size: NonZeroU64::new(BACK_UNIFORM_SIZE),
+                    }),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
+            ],
+        });
+        let view = into.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut pass = super::render_pass(encoder, "smudge window back", &view, wgpu::LoadOp::Load);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind, &[offset]);
+        super::scissor(&mut pass, IRect::new(at[0], at[1], at[0] + w, at[1] + h));
+        pass.draw(0..3, 0..1);
+        true
     }
 }
 
@@ -713,11 +863,36 @@ impl Canvas {
                 to += 1;
             }
             let Some(lot) = pieces.get(from..to) else { return };
+            if self.windows_apart && self.window_unsent.load(Ordering::Relaxed) {
+                self.send_window_apart(gpu, encoder, params);
+            }
+            self.window_unsent.store(true, Ordering::Relaxed);
             if !self.lay_window(gpu, encoder, params, lot, reach, (brush, second)) {
                 return;
             }
             from = to;
         }
+    }
+
+    /// Sends the work recorded so far before the next window is laid, so that it goes in a
+    /// submission of its own (on OpenGL, see [`Canvas::set_windows_apart`]): with its uniforms (the
+    /// smudges' `params` so far; the render's own and wet paint's passes were given ahead, see
+    /// [`Canvas::give_uniforms_ahead`]), none of which start again from the beginning, as their
+    /// offsets are already recorded. On an Adreno 750's OpenGL ES, two windows in one submission
+    /// (the second copying in what the first copied back) came out wrong: a wet stroke whose stamps
+    /// of a render went in two windows (three display frames' passes laid at once) lost its paint
+    /// (a pixel in sixteen of those Vulkan inked kept any), and a dual brush's wet paint its
+    /// second. The same windows in submissions of their own came out as Vulkan's; in command
+    /// buffers of their own, sent together, as before.
+    fn send_window_apart(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, params: &UniformData) {
+        if !params.data.is_empty() {
+            gpu.queue.write_buffer(&self.smudge_params, 0, &params.data);
+        }
+        let fresh = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("canvas") });
+        let done = std::mem::replace(encoder, fresh);
+        gpu.queue.submit([done.finish()]);
+        self.window_unsent.store(false, Ordering::Relaxed);
+        self.windows_sent_apart = self.windows_sent_apart.wrapping_add(1);
     }
 
     /// Lays `pieces` in one window over `reach`; false when it couldn't be made (the stroke then
@@ -753,7 +928,14 @@ impl Canvas {
         let writes = each.iter().fold(IRect::EMPTY, |r, w| r.union(*w));
         let (work, kept) = pieces.iter().fold((false, false), |(w, k), p| (w || p.work, k || p.kept));
         let count: usize = pieces.iter().map(|p| p.uniforms.len()).sum();
-        self.smudge_uniform_room(gpu, params, count + 1);
+        // (and a draw for each texture the window is drawn back into, see `window_out`)
+        let backs = if self.draws_windows_back() {
+            let side = self.smudge.as_ref().map_or(TILE, |s| s.tile);
+            1 + 3 * tiles_of(writes, side).count()
+        } else {
+            0
+        };
+        self.smudge_uniform_room(gpu, params, count + 1 + backs);
         // the layer as it was is read by a glaze, paint laid apart and paint put together, else
         // not filled in
         let before = pieces.iter().any(|p| {
@@ -908,7 +1090,7 @@ impl Canvas {
                 self.dirty = self.dirty.union(writes);
             }
         } else {
-            self.window_out(gpu, encoder, reach, writes, (work, kept));
+            self.window_out(gpu, encoder, params, reach, writes, (work, kept));
         }
         true
     }
@@ -1294,6 +1476,7 @@ impl Canvas {
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
+        params: &mut UniformData,
         reach: IRect,
         changed: IRect,
         (work, kept): (bool, bool),
@@ -1301,21 +1484,41 @@ impl Canvas {
         if changed.is_empty() {
             return;
         }
+        let back = self.draws_windows_back().then(|| self.pipelines.compute.as_ref()).flatten();
+        let back = back.and_then(|c| c.window_back.as_ref());
         let Some(smudge) = self.smudge.as_ref() else { return };
         let (Some(window), Some(layer)) = (smudge.window.as_ref(), self.layers.get(&smudge.into)) else { return };
         let row = row_bytes(reach.width());
         let bytes = u64::from(row) * u64::from(reach.height());
         let offset = |r: IRect| in_window(reach, r);
-        if work {
+        let mut drawn = 0u64;
+        // each part drawn back where it can be (see `WindowBack`), else copied
+        let mut put = |encoder: &mut wgpu::CommandEncoder,
+                       buffer: &wgpu::Buffer,
+                       start: u64,
+                       into: &wgpu::Texture,
+                       at: [i32; 2],
+                       size: (u32, u32)| {
+            if let Some(back) = back
+                && back.draw(gpu, encoder, params, &self.smudge_params, (buffer, start, row), into, at, size)
+            {
+                drawn += 1;
+                return;
+            }
             gpu.copy_buffer_to_texture(
                 encoder,
-                in_buffer(&window.work, offset(changed), row, changed.height()),
-                copy_at(&layer.texture, changed.x0, changed.y0),
-                extent(changed.width(), changed.height()),
+                in_buffer(buffer, start, row, size.1),
+                copy_at(into, at[0], at[1]),
+                extent(size.0, size.1),
             );
+        };
+        if work {
+            let size = (changed.width(), changed.height());
+            put(encoder, &window.work, offset(changed), &layer.texture, [changed.x0, changed.y0], size);
             self.dirty = self.dirty.union(changed);
         }
         if !kept {
+            self.windows_drawn_back = self.windows_drawn_back.wrapping_add(drawn);
             return;
         }
         for at in tiles_of(changed, smudge.tile) {
@@ -1335,15 +1538,11 @@ impl Canvas {
             ];
             for (kept, buffer, start) in halves {
                 if let (Some(kept), Some(buffer)) = (kept, buffer) {
-                    gpu.copy_buffer_to_texture(
-                        encoder,
-                        in_buffer(buffer, start + offset(r), row, r.height()),
-                        copy_at(kept, x, y),
-                        size,
-                    );
+                    put(encoder, buffer, start + offset(r), kept, [x, y], (size.width, size.height));
                 }
             }
         }
+        self.windows_drawn_back = self.windows_drawn_back.wrapping_add(drawn);
     }
 
     /// Puts the open smudge stroke's layer back as it was wherever the stroke has written (and what

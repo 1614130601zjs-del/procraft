@@ -45,6 +45,7 @@ pub(crate) const SHADERS: &[(&str, &str)] = &[
             include_str!("shaders/smudge_resident.wgsl")
         ),
     ),
+    ("smudge window back", include_str!("shaders/window_back.wgsl")),
     (
         "stamp rule",
         concat!(
