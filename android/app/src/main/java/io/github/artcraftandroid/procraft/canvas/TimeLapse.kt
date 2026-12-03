@@ -10,6 +10,7 @@ import io.github.artcraftandroid.procraft.AppLog
 import io.github.artcraftandroid.procraft.core.PackageTimeLapse
 import io.github.artcraftandroid.procraft.core.timeLapseBitsPerPixel
 import io.github.artcraftandroid.procraft.core.timeLapseFps
+import io.github.artcraftandroid.procraft.core.timeLapseIntro
 import io.github.artcraftandroid.procraft.core.timeLapsePicks
 import io.github.artcraftandroid.procraft.core.timeLapseSide
 import java.io.File
@@ -280,9 +281,10 @@ class TimeLapse(artwork: File) {
     fun close() = forgetClips()
 
     /**
-     * The frames as an H.264 MP4 at [out]: all of them, or (with [seconds]) spread evenly over
-     * that long. [going] hears how far it has come (0..1) before each frame, and stops it by saying
-     * false. False if there are none or the encoder fails.
+     * The frames as an H.264 MP4 at [out], opening with the intro (the finished artwork dissolving
+     * into the first frame): all of them, or (with [seconds]) eased over that long. [going] hears
+     * how far it has come (0..1) before each frame, and stops it by saying false. False if there
+     * are none or the encoder fails.
      */
     fun export(out: File, seconds: Int?, going: (Float) -> Boolean = { true }): Boolean {
         val started = android.os.SystemClock.elapsedRealtime()
@@ -308,11 +310,11 @@ class TimeLapse(artwork: File) {
     }
 
     private fun export(out: File, picks: List<Int>, total: Int, going: (Float) -> Boolean): Boolean {
-        // all of it, as asked or too short to cut: the videos kept for packages, made where they
-        // don't reach yet, put end to end, nothing read back from them
+        // all of it, as asked or too short to cut: the intro, then the videos kept for packages,
+        // made where they don't reach yet, put end to end, nothing read back from them
         if (picks.size == total) joined(out, going)?.let { return it }
         // (a device with no HEVC encoder makes it H.264, rather than nothing)
-        return encode(out, picks, null, going = going, orH264 = true) != null
+        return encode(out, picks, null, going = going, orH264 = true, intro = true) != null
     }
 
     /** Why the last video wasn't made, for the log: the step it got to, the codec and size. */
@@ -352,9 +354,19 @@ class TimeLapse(artwork: File) {
         // a video a frame of which read back unfilled here (made before videos were read back as
         // they are made) isn't copied as it is: made afresh, with the frame before in its place
         if (synchronized(clipLock) { broken.isNotEmpty() }) return null.also { AppLog.i("ProCraft", "a time-lapse video reads back unfilled here: made afresh") }
-        val parts = core.forPackage().segments.map(::File)
-        if (parts.isNotEmpty() && VideoWriter.join(parts, out, FPS.toFloat())) return true
-        AppLog.w("ProCraft", "the time-lapse's ${parts.size} videos (${parts.sumOf { it.length() }} bytes) couldn't be put end to end: made afresh")
+        val kept = core.forPackage()
+        val parts = kept.segments.map(::File)
+        if (parts.isEmpty()) return null
+        // the intro made as the videos were, to go before them
+        val intro = File(out.parentFile, "intro-${out.name}")
+        val size = if (kept.width > 0u && kept.height > 0u) kept.width.toInt() to kept.height.toInt() else null
+        val introMade = encode(intro, emptyList(), size, kept.hevc, intro = true) != null
+        try {
+            if (introMade && VideoWriter.join(listOf(intro) + parts, out, FPS.toFloat())) return true
+        } finally {
+            intro.delete()
+        }
+        AppLog.w("ProCraft", "the time-lapse's ${parts.size} videos (${parts.sumOf { it.length() }} bytes) couldn't be put end to end after its intro: made afresh")
         return null
     }
 
@@ -365,7 +377,9 @@ class TimeLapse(artwork: File) {
      * can't be read shows the one before it again (counted in [unread]), so every frame keeps its
      * place. The video is read back, and made by the next encoder where its frames don't show what
      * they were given; one of frames in a row that reads back right is noted, its pictures free to
-     * go. [going] as for [export]: the frames after it says false are left out.
+     * go. [going] as for [export]: the frames after it says false are left out. With [intro], the
+     * intro's frames go first: the last frame, the finished artwork, with the first shown over it
+     * as [timeLapseIntro] says.
      */
     private fun encode(
         out: File,
@@ -373,15 +387,21 @@ class TimeLapse(artwork: File) {
         size: Pair<Int, Int>?,
         hevc: Boolean = settings.hevc,
         orH264: Boolean = false,
+        intro: Boolean = false,
         going: (Float) -> Boolean = { true },
     ): Pair<Int, Int>? {
         unread = 0
-        if (picks.isEmpty()) return null.also { failure = "no frames to make it of" }
+        val mixes = if (intro && count > 0) timeLapseIntro() else emptyList()
+        val frames = mixes.size + picks.size
+        if (frames == 0) return null.also { failure = "no frames to make it of" }
         val video = settings
         var mime = if (hevc) android.media.MediaFormat.MIMETYPE_VIDEO_HEVC else android.media.MediaFormat.MIMETYPE_VIDEO_AVC
+        // the intro's two pictures: the first frame and the last
+        val ends = if (mixes.isEmpty()) emptyList() else listOf(0, count - 1)
         val (w, h) = size ?: run {
-            val first = picks.asSequence().take(FIRST_TRIES).firstNotNullOfOrNull { frame(it) }
-                ?: return null.also { failure = "none of its first ${minOf(FIRST_TRIES, picks.size)} frames could be read (frame ${picks.first()}: ${core.frameFile(picks.first().toUInt()) != null} a picture, ${kept(picks.first())} kept)" }
+            val tries = (picks.asSequence() + ends.asSequence()).take(FIRST_TRIES)
+            val first = tries.firstNotNullOfOrNull { frame(it) }
+                ?: return null.also { failure = "none of its first ${minOf(FIRST_TRIES, frames)} frames could be read (frame ${tries.first()}: ${core.frameFile(tries.first().toUInt()) != null} a picture, ${kept(tries.first())} kept)" }
             val fitted = VideoWriter.fit(first.width, first.height, video.side, mime, ALIGN)
                 ?: if (hevc && orH264) {
                     AppLog.w("ProCraft", "no HEVC encoder here takes the time-lapse's ${first.width}x${first.height} frames: H.264 instead")
@@ -397,28 +417,53 @@ class TimeLapse(artwork: File) {
         } ?: return null
         val frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        // the intro's first and last frames fitted on white (white where one can't be read)
+        val fittedEnds = ends.map { i ->
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.WHITE)
+                frame(i)?.let { source ->
+                    fitOnWhite(this, source, paint)
+                    source.recycle()
+                }
+            }
+        }
         var missed = 0
         try {
-            val made = VideoWriter.make(out, w, h, FPS.toFloat(), picks.size, mime, video.bitsPerPixel, check = true) { n, pixels ->
-                if (!going(n / picks.size.toFloat())) return@make false
-                val source = frame(picks[n])
-                if (source == null) {
-                    missed++
+            val made = VideoWriter.make(out, w, h, FPS.toFloat(), frames, mime, video.bitsPerPixel, check = true) { n, pixels ->
+                if (!going(n / frames.toFloat())) return@make false
+                val mix = mixes.getOrNull(n)
+                if (mix != null) {
+                    introFrame(frameBitmap, fittedEnds, mix)
                 } else {
-                    fitOnWhite(frameBitmap, source, paint)
-                    source.recycle()
+                    val source = frame(picks[n - mixes.size])
+                    if (source == null) {
+                        missed++
+                    } else {
+                        fitOnWhite(frameBitmap, source, paint)
+                        source.recycle()
+                    }
                 }
                 frameBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
                 true
             }
-            if (missed > 0) AppLog.w("ProCraft", "$missed of ${picks.size} time-lapse frames couldn't be read: the one before each shows in its place")
+            if (missed > 0) AppLog.w("ProCraft", "$missed of $frames time-lapse frames couldn't be read: the one before each shows in its place")
             unread = missed
-            val inRow = picks.last() - picks.first() == picks.size - 1
-            if (made == VideoWriter.Made.CHECKED && missed == 0 && inRow) synchronized(clipLock) { checked += picks.first() to picks.size }
-            if (made == VideoWriter.Made.NONE) failure = "the ${w}x$h $mime video of ${picks.size} frames wasn't made (the encoders' lines above say why)"
+            val inRow = picks.isNotEmpty() && picks.last() - picks.first() == picks.size - 1
+            if (made == VideoWriter.Made.CHECKED && missed == 0 && inRow && mixes.isEmpty()) synchronized(clipLock) { checked += picks.first() to picks.size }
+            if (made == VideoWriter.Made.NONE) failure = "the ${w}x$h $mime video of $frames frames wasn't made (the encoders' lines above say why)"
             return if (made != VideoWriter.Made.NONE) w to h else null
         } finally {
             frameBitmap.recycle()
+            fittedEnds.forEach { it.recycle() }
+        }
+    }
+
+    /** An intro frame in [frame]: the last of [ends] (the finished artwork) with the first shown over it by [mix] (0..1). */
+    private fun introFrame(frame: Bitmap, ends: List<Bitmap>, mix: Float) {
+        val (first, last) = (ends.firstOrNull() ?: return) to (ends.lastOrNull() ?: return)
+        Canvas(frame).apply {
+            drawBitmap(last, 0f, 0f, null)
+            if (mix > 0f) drawBitmap(first, 0f, 0f, Paint().apply { alpha = (mix * 255f).toInt().coerceIn(0, 255) })
         }
     }
 

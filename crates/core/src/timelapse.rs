@@ -219,12 +219,60 @@ pub fn time_lapse_setting_names(s: TimeLapseSettings) -> Vec<String> {
     vec![quality.to_owned(), resolution.to_owned(), codec.to_owned()]
 }
 
-/// The frames a video `seconds` long takes out of `frames`, spread evenly; all of them when it
-/// is none, or they wouldn't fill it.
+/// The frames of the intro an exported time-lapse opens with ([`time_lapse_intro`]).
+pub const TIME_LAPSE_INTRO_FRAMES: u32 = 50;
+/// Of those, the frames the finished artwork shows alone, and then dissolving into the first frame.
+const INTRO_HELD: u32 = 31;
+const INTRO_DISSOLVE: u32 = 10;
+/// A video cut to a length ends with this many frames one after another, the last but one the
+/// recording's last but one (the frames before them eased over the rest).
+const CUT_TAIL: u32 = 19;
+
+/// The intro an exported time-lapse opens with, a frame each: how much of the recording's first
+/// frame shows over its last, the finished artwork (0 to 1). The finished artwork alone for 31
+/// frames, then dissolving into the first frame over 10 (the share eased in, squared), then the
+/// first frame for 9 more; the recording follows.
+#[uniffi::export]
+pub fn time_lapse_intro() -> Vec<f32> {
+    (0..TIME_LAPSE_INTRO_FRAMES)
+        .map(|i| match i.checked_sub(INTRO_HELD - 1) {
+            Some(d) if d > 0 && d <= INTRO_DISSOLVE => {
+                let t = d as f32 / INTRO_DISSOLVE as f32;
+                t * t
+            }
+            Some(d) if d > INTRO_DISSOLVE => 1.0,
+            _ => 0.0,
+        })
+        .collect()
+}
+
+/// The recording's frames an exported video shows after its intro, out of `frames`: all of them,
+/// or with `seconds` and a recording longer than that, the video `seconds` long with its intro:
+/// the frames eased over the recording, slow at first and quicker towards the end (a frame may
+/// show again), then the last [`CUT_TAIL`] one after another. Too short a length for its intro to
+/// fit: the frames spread evenly over it.
 #[uniffi::export]
 pub fn time_lapse_picks(frames: u32, seconds: Option<u32>) -> Vec<u32> {
     let wanted = seconds.map(|s| s.saturating_mul(TIME_LAPSE_FPS));
+    let tail = CUT_TAIL + 1;
     match wanted {
+        Some(n) if frames > n && n > TIME_LAPSE_INTRO_FRAMES + tail + 1 => {
+            // the frames eased over all but the last 21 (the intro's frames before them, the
+            // tail's after)
+            let eased = n - TIME_LAPSE_INTRO_FRAMES - CUT_TAIL;
+            let span = f64::from(eased - 1);
+            let reach = f64::from(frames - tail - 1);
+            let mut picks: Vec<u32> = (0..eased)
+                .map(|u| {
+                    let x = f64::from(u) / span;
+                    let along = 1.0 - (1.0 - x.powf(1.5)).max(0.0).powf(2.0 / 3.0);
+                    (along * reach) as u32
+                })
+                .collect();
+            let last = picks.last().copied().unwrap_or(0);
+            picks.extend((1..=CUT_TAIL).map(|k| (last + k).min(frames - 1)));
+            picks
+        }
         Some(n) if frames > n && n > 0 => {
             let last = u64::from(frames - 1);
             let gaps = u64::from(n - 1).max(1);
@@ -1493,10 +1541,47 @@ mod tests {
         assert_eq!(time_lapse_picks(5, None), [0, 1, 2, 3, 4]);
         // fewer frames than the seconds take: all of them
         assert_eq!(time_lapse_picks(5, Some(1)), [0, 1, 2, 3, 4]);
+        // a length too short for the intro: spread evenly
         let picks = time_lapse_picks(301, Some(1));
         assert_eq!(picks.len(), 30);
         assert_eq!((picks[0], picks[29]), (0, 300));
         assert!(picks.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// An export opens with 50 frames: the finished artwork alone for 31, dissolving into the
+    /// first frame over 10 (eased in, the share squared), then the first frame for 9.
+    #[test]
+    fn the_intro_shows_the_finished_artwork_then_dissolves_into_the_first_frame() {
+        let intro = time_lapse_intro();
+        assert_eq!(intro.len(), 50);
+        assert!(intro[..31].iter().all(|&m| m == 0.0), "{intro:?}");
+        let dissolve: Vec<f32> = (1..=10).map(|i| (i as f32 / 10.0).powi(2)).collect();
+        assert!(intro[31..41].iter().zip(&dissolve).all(|(a, b)| (a - b).abs() < 1e-6), "{intro:?}");
+        assert!(intro[41..].iter().all(|&m| m == 1.0), "{intro:?}");
+    }
+
+    /// Cut to 30 seconds, a longer recording makes 900 frames with its intro: 831 eased over it,
+    /// slow at first and quicker towards the end, then its last 19 one after another.
+    #[test]
+    fn thirty_seconds_of_a_longer_recording_ease_over_it_after_the_intro() {
+        let frames = 3000;
+        let picks = time_lapse_picks(frames, Some(30));
+        assert_eq!(picks.len() + time_lapse_intro().len(), 900);
+        assert_eq!(picks[0], 0);
+        assert!(picks.windows(2).all(|w| w[0] <= w[1]), "never back");
+        // the eased part reaches the 21st frame from the end, the tail runs on to the last but one
+        assert_eq!(picks[830], frames - 21);
+        assert_eq!(&picks[831..], (frames - 20..=frames - 2).collect::<Vec<_>>().as_slice());
+        // slow at first (frames shown again), quick at the end
+        assert!(picks[..100].windows(2).any(|w| w[0] == w[1]));
+        let step = |at: usize| picks[at + 1] - picks[at];
+        assert!(step(820) > step(415) && step(415) > step(10), "{} {} {}", step(10), step(415), step(820));
+        // the curve: halfway along, 1 - (1 - 0.5^1.5)^(2/3) of the way
+        let half = 1.0 - (1.0 - 0.5f64.powf(1.5)).powf(2.0 / 3.0);
+        assert_eq!(picks[415], (half * f64::from(frames - 21)) as u32);
+        // a recording of 30 seconds or less: all of it after the intro
+        assert_eq!(time_lapse_picks(900, Some(30)).len(), 900);
+        assert_eq!(time_lapse_picks(901, Some(30)).len(), 850);
     }
 
     #[test]

@@ -264,17 +264,18 @@ final class ArtworkTimeLapse {
         forgetClips()
     }
 
-    /// The frames as an MP4 at `url`: all of them, or (with `seconds`) spread evenly over that long.
-    /// `going` hears how far it has come (0..1) before each frame, and stops it by saying false. False
-    /// if there are none or it wasn't made.
+    /// The frames as an MP4 at `url`, opening with the intro (the finished artwork dissolving into
+    /// the first frame): all of them, or (with `seconds`) eased over that long. `going` hears how far
+    /// it has come (0..1) before each frame, and stops it by saying false. False if there are none or
+    /// it wasn't made.
     func export(to url: URL, seconds: Int?, going: (Float) -> Bool) -> Bool {
         let picks = timeLapsePicks(frames: core.count(), seconds: seconds.map { UInt32($0) }).map { Int($0) }
-        // all of it, as asked or too short to cut: the videos kept for packages, made where they
-        // don't reach yet, put end to end, nothing read back from them
+        // all of it, as asked or too short to cut: the intro, then the videos kept for packages,
+        // made where they don't reach yet, put end to end, nothing read back from them
         if picks.count == count, let done = joined(to: url, going: going) {
             return done
         }
-        return encode(to: url, picks: picks, size: nil, hevc: settings.hevc, going: going) != nil
+        return encode(to: url, picks: picks, size: nil, hevc: settings.hevc, going: going, intro: true) != nil
     }
 
     /// Every frame at `out` as the package's videos joined: the frames in none yet made into one
@@ -308,20 +309,34 @@ final class ArtworkTimeLapse {
         // a video that couldn't be noted (or one gone): the frames out of them are made afresh
         guard core.allInVideos() else { return nil }
         dropClipFrames()
-        let parts = core.forPackage().segments.map { URL(fileURLWithPath: $0) }
-        return !parts.isEmpty && VideoWriter.join(parts, to: out) ? true : nil
+        let kept = core.forPackage()
+        let parts = kept.segments.map { URL(fileURLWithPath: $0) }
+        guard !parts.isEmpty else { return nil }
+        // the intro made as the videos were, to go before them
+        let intro = out.deletingLastPathComponent().appendingPathComponent("intro-" + out.lastPathComponent)
+        defer { try? FileManager.default.removeItem(at: intro) }
+        let size = kept.width > 0 && kept.height > 0 ? (Int(kept.width), Int(kept.height)) : nil
+        guard encode(to: intro, picks: [], size: size, hevc: kept.hevc, intro: true) != nil else { return nil }
+        return VideoWriter.join([intro] + parts, to: out) ? true : nil
     }
 
     /// The frames `picks` as a video at `url`, each fitted on white into `size` (else into the first
     /// readable one's, within the settings' side); its size, or none if none can be read or it wasn't
     /// made. A frame that can't be read shows the one before it again (counted in `unread`), so every
-    /// frame keeps its place. `going` as for `export`.
+    /// frame keeps its place. `going` as for `export`. With `intro`, the intro's frames go first: the
+    /// last frame, the finished artwork, with the first shown over it as `timeLapseIntro` says.
     private func encode(
-        to url: URL, picks: [Int], size: (Int, Int)?, hevc: Bool, going: (Float) -> Bool = { _ in true }
+        to url: URL, picks: [Int], size: (Int, Int)?, hevc: Bool, going: (Float) -> Bool = { _ in true },
+        intro: Bool = false
     ) -> (Int, Int)? {
         unread = 0
-        guard !picks.isEmpty else { return nil }
+        let mixes = intro && count > 0 ? timeLapseIntro() : []
+        let frames = mixes.count + picks.count
+        guard frames > 0 else { return nil }
         let video = settings
+        // the intro's pictures: the first frame and the last, the finished artwork
+        let first = mixes.isEmpty ? nil : frame(0)?.cgImage
+        let finished = mixes.isEmpty ? nil : frame(count - 1)?.cgImage
         // the frame shown last: white until one is read
         var shown: CGImage?
         var fitted = size
@@ -332,33 +347,49 @@ final class ArtworkTimeLapse {
                     break
                 }
             }
-            guard let picture = shown else { return nil }
+            guard let picture = shown ?? finished ?? first else { return nil }
             fitted = VideoWriter.fit(width: picture.width, height: picture.height, maxSide: Int(timeLapseSide(s: video)))
         }
         guard let (width, height) = fitted else { return nil }
+        // `source` fitted on white, at `alpha`
+        func draw(_ source: CGImage, _ context: CGContext, alpha: CGFloat = 1) {
+            let scale = min(CGFloat(width) / CGFloat(source.width), CGFloat(height) / CGFloat(source.height))
+            let shownWidth = CGFloat(source.width) * scale
+            let shownHeight = CGFloat(source.height) * scale
+            context.interpolationQuality = .high
+            context.setAlpha(alpha)
+            context.draw(source, in: CGRect(
+                x: (CGFloat(width) - shownWidth) / 2, y: (CGFloat(height) - shownHeight) / 2,
+                width: shownWidth, height: shownHeight
+            ))
+            context.setAlpha(1)
+        }
         var missed = 0
         let made = VideoWriter.write(
-            to: url, width: width, height: height, count: picks.count, hevc: hevc,
+            to: url, width: width, height: height, count: frames, hevc: hevc,
             bitsPerPixel: Int(timeLapseBitsPerPixel(s: video))
         ) { n, context in
-            guard going(Float(n) / Float(picks.count)) else { return false }
-            if let source = frame(picks[n])?.cgImage {
+            guard going(Float(n) / Float(frames)) else { return false }
+            context.setFillColor(UIColor.white.cgColor)
+            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            // the intro: the finished artwork, the first frame shown over it as it dissolves in
+            if n < mixes.count {
+                if let finished {
+                    draw(finished, context)
+                }
+                if let first, mixes[n] > 0 {
+                    draw(first, context, alpha: CGFloat(mixes[n]))
+                }
+                return true
+            }
+            if let source = frame(picks[n - mixes.count])?.cgImage {
                 shown = source
             } else {
                 missed += 1
             }
             // fitted on white
-            context.setFillColor(UIColor.white.cgColor)
-            context.fill(CGRect(x: 0, y: 0, width: width, height: height))
             guard let source = shown else { return true }
-            let scale = min(CGFloat(width) / CGFloat(source.width), CGFloat(height) / CGFloat(source.height))
-            let shownWidth = CGFloat(source.width) * scale
-            let shownHeight = CGFloat(source.height) * scale
-            context.interpolationQuality = .high
-            context.draw(source, in: CGRect(
-                x: (CGFloat(width) - shownWidth) / 2, y: (CGFloat(height) - shownHeight) / 2,
-                width: shownWidth, height: shownHeight
-            ))
+            draw(source, context)
             return true
         }
         unread = missed
