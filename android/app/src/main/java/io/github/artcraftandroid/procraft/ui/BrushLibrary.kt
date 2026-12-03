@@ -297,6 +297,8 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     } else {
         shown?.brushes.orEmpty().map { it to false }
     }
+    // the brushes of the set shown that came with the app and are changed: their rows offer Reset
+    val resettable = remember(vm.previewRound, vm.shownSet) { if (recent) emptySet() else vm.resettableBrushes(vm.shownSet) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -314,6 +316,8 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    // a changed brush that came with the app, asked about before it is reset
+    var resetting by remember { mutableStateOf<io.github.artcraftandroid.procraft.core.BrushInfo?>(null) }
     // a brush held: its menu (by place, "set-index"); and one held nearly long enough, whose menu is
     // composed ahead of its time, unseen until then
     var brushMenu by remember { mutableStateOf<String?>(null) }
@@ -822,9 +826,11 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                         SwipeAction(PcIcons.SwipeClear, "Clear") { vm.clearRecentBrush(b) },
                                     )
                                 } else {
-                                    listOf(
+                                    listOfNotNull(
                                         SwipeAction(PcIcons.SwipeShare, "Share") { share(b) },
                                         SwipeAction(PcIcons.SwipeDuplicate, "Duplicate") { vm.duplicateBrush(b) },
+                                        // changed from how it came with the app: back to that
+                                        if (b.index in resettable) SwipeAction(PcIcons.SwipeReset, "Reset") { resetting = b } else null,
                                         SwipeAction(PcIcons.SwipeTrash, "Delete", SwipeDelete, Color.White) { deleting = "Delete this brush?" to { vm.deleteBrush(b) } },
                                     )
                                 },
@@ -1108,7 +1114,18 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     }
 
     // while the question is up, brushes read from a file wait to join the library
-    LaunchedEffect(deleting != null) { vm.brushQuestionOpen = deleting != null }
+    LaunchedEffect(deleting != null || resetting != null) { vm.brushQuestionOpen = deleting != null || resetting != null }
+    Alert(
+        resetting,
+        title = { "Reset brush?" },
+        message = { "Its settings go back to how it came. It can't be undone." },
+        action = "Reset",
+        onCancel = { resetting = null },
+        onAction = { b ->
+            resetting = null
+            vm.resetBrush(b)
+        },
+    )
     Alert(
         deleting,
         title = { (title, _) -> title },

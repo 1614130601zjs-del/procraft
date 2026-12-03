@@ -6771,6 +6771,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (session?.deleteBrush(b.set, b.index) == true) libraryChanged()
     }
 
+    /** The places in set [set] of the brushes that came with the app and are changed: their library rows offer Reset. */
+    fun resettableBrushes(set: Int): Set<UInt> = session?.resettableBrushes(set.toUInt())?.toSet() ?: emptySet()
+
+    /** A changed brush that came with the app back to how it came (its name kept); a tool using it paints so. */
+    fun resetBrush(b: BrushInfo) {
+        if (session?.resetBrush(b.set, b.index) != true) return
+        libraryChanged()
+        readSliders()
+    }
+
     /** The brush whose name is being edited in place, from its menu (its place, "set-index"). */
     var renamingBrush by mutableStateOf<String?>(null)
 

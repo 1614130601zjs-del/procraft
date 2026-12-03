@@ -1334,13 +1334,23 @@ private struct BrushRow: View {
                 SwipeAction(icon: PcIcons.swipeClear, label: "Clear") { model.clearRecentBrush(b) },
             ]
         }
-        return [
+        var list = [
             SwipeAction(icon: PcIcons.swipeShare, label: "Share") { model.shareBrush(b) },
             SwipeAction(icon: PcIcons.swipeDuplicate, label: "Duplicate") { model.duplicateBrush(b) },
-            SwipeAction(icon: PcIcons.swipeTrash, label: "Delete", fill: swipeDelete, ink: .white) {
-                model.question = Question(title: "Delete this brush?") { model.deleteBrush(b) }
-            },
         ]
+        // changed from how it came with the app: back to that
+        if model.resettableBrushes.contains(b.index) {
+            list.append(SwipeAction(icon: PcIcons.swipeReset, label: "Reset") {
+                model.question = Question(
+                    title: "Reset brush?", message: "Its settings go back to how it came. It can't be undone.",
+                    action: "Reset", icon: nil
+                ) { model.resetBrush(b) }
+            })
+        }
+        list.append(SwipeAction(icon: PcIcons.swipeTrash, label: "Delete", fill: swipeDelete, ink: .white) {
+            model.question = Question(title: "Delete this brush?") { model.deleteBrush(b) }
+        })
+        return list
     }
 
     var body: some View {

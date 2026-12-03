@@ -277,6 +277,8 @@ enum Deleting {
     Brush(u32, u32),
     Picked,
     Library(u32),
+    /// A changed brush that came with the app, back to how it came (asked as a reset, not a delete).
+    Reset(u32, u32),
 }
 
 #[derive(Default)]
@@ -1161,6 +1163,7 @@ impl Library {
                     }
                 }
                 Swiped::Delete => self.ask_delete(Deleting::Brush(key.0, key.1)),
+                Swiped::Reset => self.ask_delete(Deleting::Reset(key.0, key.1)),
                 // shown in its own set, chosen there
                 Swiped::Find => {
                     self.recent = false;
@@ -1208,7 +1211,11 @@ impl Library {
                     self.shown_set = None;
                     self.library_changed();
                 }
-                Some(Deleting::Brush(..) | Deleting::Library(_)) | None => {}
+                Some(Deleting::Reset(set, index)) if session.reset_brush(set, index) => {
+                    self.library_changed();
+                    self.changed = true;
+                }
+                Some(Deleting::Brush(..) | Deleting::Library(_) | Deleting::Reset(..)) | None => {}
             }
         }
         match hang {
@@ -1255,9 +1262,15 @@ impl Library {
             Deleting::Brush(..) => "Delete this brush?",
             Deleting::Picked => "Delete these brushes?",
             Deleting::Library(_) => "Delete this library?",
+            Deleting::Reset(..) => "Reset brush?",
         };
+        let reset = matches!(what, Deleting::Reset(..));
         self.delete_what = Some(what);
-        self.deleting.open(title, "It can't be brought back.", "Delete", Some(&icons::TRASH));
+        if reset {
+            self.deleting.open(title, "Its settings go back to how it came. It can't be undone.", "Reset", None);
+        } else {
+            self.deleting.open(title, "It can't be brought back.", "Delete", Some(&icons::TRASH));
+        }
     }
 
     /// The plus's menu, hanging below it, their right edges in line: a new brush, a new set, or
@@ -1868,7 +1881,9 @@ impl Library {
         let at = cell.translate(vec2(slide, 0.0));
         let mut chose = None;
         if slide < 0.0 {
-            chose = swipe_buttons(ui, look, cell, slide, key, pinned);
+            // a changed brush that came with the app offers Reset too
+            let resettable = pinned.is_none() && session.brush_resettable(key.0, key.1);
+            chose = swipe_buttons(ui, look, cell, slide, key, pinned, resettable);
         }
         // (only a click: a drag goes through to the list, which scrolls by itself)
         let response = ui.interact(at.intersect(cell), ui.scope_id().with(("brush", key)), Sense::click());
@@ -2242,6 +2257,7 @@ fn icon_grid(ui: &mut Ui, look: &mut Look, rect: Rect, own: usize, scrolled: boo
 enum Swiped {
     Share,
     Duplicate,
+    Reset,
     Delete,
     Find,
     Pin,
@@ -2249,8 +2265,9 @@ enum Swiped {
     Clear,
 }
 
-/// A slid brush's buttons, filling its cell: Share, Duplicate and Delete; in the Recent set
-/// (`pinned` there or not) Find, Pin or Unpin, and Clear. Returns the one tapped.
+/// A slid brush's buttons, filling its cell: Share, Duplicate, Reset (if `resettable`: a changed
+/// brush that came with the app) and Delete; in the Recent set (`pinned` there or not) Find, Pin or
+/// Unpin, and Clear. Returns the one tapped.
 /// The buttons of a brush slid `slide` points (left negative) off its `cell`, in their places there: only
 /// the part it has slid off shows, the rest under it hidden. (They showed whole under a brush slid at
 /// all, through its clear row: all but the brush in use's, so a slide showed them at once under its
@@ -2262,20 +2279,26 @@ fn swipe_buttons(
     slide: f32,
     key: (u32, u32),
     pinned: Option<bool>,
+    resettable: bool,
 ) -> Option<Swiped> {
     let shown = Rect::from_min_max(pos2((cell.right() + slide).max(cell.left()), cell.top()), cell.max);
     if shown.width() <= 0.0 {
         return None;
     }
     let painter = ui.painter_at(shown);
-    let w = (cell.width() - SWIPE_GAP * 2.0) / 3.0;
     let buttons = match pinned {
-        None => [
-            (&icons::SWIPE_SHARE, "Share", SWIPE_FILL, SWIPE_INK, Swiped::Share),
-            (&icons::SWIPE_DUPLICATE, "Duplicate", SWIPE_FILL, SWIPE_INK, Swiped::Duplicate),
-            (&icons::SWIPE_TRASH, "Delete", SWIPE_DELETE, 0xFFFFFFFF, Swiped::Delete),
-        ],
-        Some(pinned) => [
+        None => {
+            let mut list = vec![
+                (&icons::SWIPE_SHARE, "Share", SWIPE_FILL, SWIPE_INK, Swiped::Share),
+                (&icons::SWIPE_DUPLICATE, "Duplicate", SWIPE_FILL, SWIPE_INK, Swiped::Duplicate),
+            ];
+            if resettable {
+                list.push((&icons::SWIPE_RESET, "Reset", SWIPE_FILL, SWIPE_INK, Swiped::Reset));
+            }
+            list.push((&icons::SWIPE_TRASH, "Delete", SWIPE_DELETE, 0xFFFFFFFF, Swiped::Delete));
+            list
+        }
+        Some(pinned) => vec![
             (&icons::SWIPE_FIND, "Find", SWIPE_FILL, SWIPE_INK, Swiped::Find),
             if pinned {
                 (&icons::SWIPE_UNPIN, "Unpin", SWIPE_FILL, SWIPE_INK, Swiped::Unpin)
@@ -2285,6 +2308,8 @@ fn swipe_buttons(
             (&icons::SWIPE_CLEAR, "Clear", SWIPE_FILL, SWIPE_INK, Swiped::Clear),
         ],
     };
+    let n = buttons.len() as f32;
+    let w = (cell.width() - SWIPE_GAP * (n - 1.0)) / n;
     let mut chose = None;
     for (i, (icon, label, fill, ink, does)) in buttons.into_iter().enumerate() {
         let rect =

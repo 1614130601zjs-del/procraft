@@ -680,6 +680,28 @@ final class CanvasModel {
         }
     }
 
+    /// The places in the shown set of the brushes that came with the app and are changed: their
+    /// rows offer Reset. Asked of the core once a library change (or another set shown).
+    var resettableBrushes: Set<UInt32> {
+        guard shownSet != Self.recentSet, shownSet >= 0 else { return [] }
+        if let kept = resettableKept, kept.set == shownSet, kept.made == previewsMade {
+            return kept.places
+        }
+        let places = Set(session.resettableBrushes(set: UInt32(shownSet)))
+        resettableKept = (shownSet, previewsMade, places)
+        return places
+    }
+
+    @ObservationIgnored private var resettableKept: (set: Int, made: Int, places: Set<UInt32>)?
+
+    /// A changed brush that came with the app back to how it came (its name kept); a tool using it
+    /// paints so.
+    func resetBrush(_ b: BrushInfo) {
+        if session.resetBrush(set: b.set, index: b.index) {
+            libraryChanged()
+        }
+    }
+
     /// A brush of the shown set slid right: picked, or no longer.
     func togglePickedBrush(_ b: BrushInfo) {
         let key = Self.brushKey(b)
