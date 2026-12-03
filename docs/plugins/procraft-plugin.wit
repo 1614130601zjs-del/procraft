@@ -45,6 +45,51 @@ interface app {
     }
 
     info: func() -> result<info, error>;
+
+    /// A value of the app's own features a plugin may hold.
+    record app-value {
+        key: string,
+        words: string,
+        /// switch or whole.
+        kind: string,
+        least: option<s64>,
+        most: option<s64>,
+        /// The app's own value, as JSON.
+        usual: string,
+        held: bool,
+        value: option<string>,
+    }
+
+    /// Every value a plugin may hold, and whether this one holds each.
+    values: func() -> result<list<app-value>, error>;
+    /// Holds the value `key` (as JSON) while the plugin runs.
+    hold: func(key: string, value: string) -> result<_, error>;
+    /// Lets go of the value `key`.
+    release: func(key: string) -> result<_, error>;
+}
+
+/// Doors: where the app asks the plugin's code directly, on its own paths, through a copy of it of
+/// its own (the exports version 1's hook of the same name calls).
+interface doors {
+    use types.{error};
+
+    open: func(door: string) -> result<_, error>;
+    close: func(door: string) -> result<_, error>;
+    %list: func() -> result<list<string>, error>;
+}
+
+/// How the canvas shows on the screen.
+interface view {
+    use types.{error};
+
+    record view-info {
+        /// Radians, anticlockwise from upright.
+        turn: f32,
+    }
+
+    get: func() -> result<view-info, error>;
+    /// Turns the canvas to `turn` radians.
+    set: func(turn: option<f32>) -> result<_, error>;
 }
 
 interface commands {
@@ -292,6 +337,8 @@ interface guest {
 world plugin {
     import app;
     import commands;
+    import doors;
+    import view;
     import document;
     import layers;
     import pixels;

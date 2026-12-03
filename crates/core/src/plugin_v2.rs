@@ -55,6 +55,84 @@ struct RawManifest {
     funding_url: Option<String>,
 }
 
+/// What a version 2 manifest may carry of a version 1 manifest's card, as written there
+/// (`docs/plugins.md`): its controls (features, switches under them, places, presses, what is kept
+/// with each artwork), actions, filters, layer kinds, brush engines, set of brushes, menu, and the
+/// plugins it takes the place of. The app shows and keeps them as it does version 1's; the plugin
+/// is told their values (`settings.get`, `setting` messages, and its doors by place).
+const CARD: [&str; 11] = [
+    "controls",
+    "brush_controls",
+    "actions",
+    "kinds",
+    "layer_kinds",
+    "brush_engines",
+    "filters",
+    "replaces",
+    "takes",
+    "brushes",
+    "menu",
+];
+
+/// The card version 2 manifest `text` carries, if it carries one, read as version 1's is: the
+/// manifest version 1 would have, with the same id, name, version, author and description, its
+/// `files`, and what of the card it gives.
+fn card_of(text: &[u8], files: &[Listed]) -> Result<Option<Manifest>, Refusal> {
+    let value: serde_json::Value = serde_json::from_slice(text).map_err(|_| Refusal::Described)?;
+    let given = value.as_object().ok_or(Refusal::Described)?;
+    if !CARD.iter().any(|key| given.contains_key(*key)) {
+        return Ok(None);
+    }
+    let field = |name: &str| given.get(name).cloned().unwrap_or(serde_json::Value::Null);
+    let has = |path: &str| files.iter().any(|f| f.path == path);
+    let mut holds = vec!["hooks"];
+    if given.contains_key("filters") || has(plugin_file::FILTER_CODE) {
+        holds.push("filter");
+    }
+    if has(plugin_file::BRUSH_SET) {
+        holds.push("brushes");
+    }
+    let listed: Vec<serde_json::Value> =
+        files.iter().map(|f| serde_json::json!({ "path": f.path, "sha256": f.sha256, "size": f.size })).collect();
+    let serde_json::Value::Object(mut v1) = serde_json::json!({
+        "schema": 1,
+        "id": field("id"),
+        "name": field("name"),
+        "version": field("version"),
+        "holds": holds,
+        "publisher": { "name": field("author") },
+        "description": field("description"),
+        "experimental": false,
+        "compat": { "procraft": { "interface": plugin_file::INTERFACE } },
+        "permissions": [],
+        "hooks": [],
+        "files": listed,
+    }) else {
+        return Err(Refusal::Described);
+    };
+    for key in CARD {
+        if let Some(part) = given.get(key) {
+            v1.insert(key.into(), part.clone());
+        }
+    }
+    // the hooks its features name, read as version 1 reads them (a version 2 plugin opens doors
+    // and holds values as it runs instead: the hooks read here go unused); one standing for its
+    // code when none does, as version 1 refuses code that steps in nowhere
+    let mut hooks: Vec<serde_json::Value> = Vec::new();
+    let named = given.get("controls").and_then(serde_json::Value::as_array).into_iter().flatten();
+    for hook in named.filter_map(|c| c.get("hooks")).filter_map(serde_json::Value::as_array).flatten() {
+        if !hooks.contains(hook) {
+            hooks.push(hook.clone());
+        }
+    }
+    if hooks.is_empty() {
+        hooks.push("stroke_kept".into());
+    }
+    v1.insert("hooks".into(), serde_json::Value::Array(hooks));
+    let text = serde_json::to_vec(&serde_json::Value::Object(v1)).map_err(|_| Refusal::Described)?;
+    plugin_file::read_manifest(&text).map(Some)
+}
+
 /// A web address a manifest gives: http or https, plain, at most 200 characters.
 fn web_address(url: &str) -> bool {
     let after = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
@@ -102,24 +180,48 @@ pub(crate) fn read_manifest(text: &[u8], files: Vec<Listed>) -> Result<Manifest,
     if raw.api > API || version_parts(APP_VERSION).is_some_and(|app| needs > app) {
         return Err(Refusal::Newer);
     }
+    let card = card_of(text, &files)?;
+    let digest = plugin_file::content_digest(text, Some(&files));
+    let (holds, controls, brush_controls, actions, kinds, layer_kinds, brush_engines, shape) = match card {
+        Some(card) => (
+            card.holds,
+            card.controls,
+            card.brush_controls,
+            card.actions,
+            card.kinds,
+            card.layer_kinds,
+            card.brush_engines,
+            Shape { digest, card: true, ..card.shape },
+        ),
+        None => (
+            vec![PluginPart::Hooks],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Shape { digest, ..Shape::default() },
+        ),
+    };
     Ok(Manifest {
         id: raw.id,
         name: raw.name,
-        holds: vec![PluginPart::Hooks],
+        holds,
         version: raw.version,
         publisher: raw.author,
         description: raw.description,
         experimental: false,
         interface: 0,
         hooks: Vec::new(),
-        controls: Vec::new(),
-        brush_controls: Vec::new(),
-        actions: Vec::new(),
-        kinds: Vec::new(),
-        layer_kinds: Vec::new(),
-        brush_engines: Vec::new(),
+        controls,
+        brush_controls,
+        actions,
+        kinds,
+        layer_kinds,
+        brush_engines,
         permissions: Vec::new(),
-        shape: Shape::default(),
+        shape,
         files,
         api: raw.api,
         min_app: Some(raw.min_app_version),

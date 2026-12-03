@@ -146,7 +146,8 @@ fn every_plugin_the_app_comes_with_on_answers_the_same_with_a_version_2_plugin_b
     // every card still on, nothing stopped, the version 1 ones as version 1
     for name in &names {
         let shown = card(&plugins, &bundled_id(name));
-        assert!(shown.on && shown.problem.is_none() && shown.api == 0, "{name}: {:?}", shown.problem);
+        let moved = crate::plugin_migrate_tests::MOVED.iter().any(|(n, _)| n == name);
+        assert!(shown.on && shown.problem.is_none() && shown.api == u32::from(moved), "{name}: {:?}", shown.problem);
     }
     assert_eq!(plugins.hooks().take_stopped(), []);
     plugins.set_on(EXAMPLE.into(), false);
@@ -313,6 +314,7 @@ fn after_a_crash_safe_mode_asks_about_the_app_s_own_plugins_too_and_holds_them_u
     assert_eq!(second.kept_lines().len(), lines.len());
     // kept on: back as they were
     assert!(second.answer_safe_mode(false).is_empty());
+    until("radial segments started", || second.hooks().radial_segments().is_some());
     assert_eq!(second.interface_scale(2560.0, 1600.0), scale_on);
     assert_eq!(second.hooks().radial_segments(), radial_on);
     second.set_foreground(false);
@@ -400,7 +402,7 @@ fn a_file_using_the_id_of_a_plugin_the_app_comes_with_is_held_by_restricted_mode
         assert_eq!(next.install(own.to_vec()), None);
         assert!(next.set_on(id.clone(), true));
         let shown = card(&next, &id);
-        assert_eq!((shown.on, shown.problem, shown.api), (true, None, 0), "the app's own runs with Restricted mode on");
+        assert_eq!((shown.on, shown.problem, shown.api), (true, None, 1), "the app's own runs with Restricted mode on");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -434,6 +436,7 @@ fn an_update_finds_a_plugin_from_elsewhere_running_and_the_app_s_own_as_they_wer
     drop(before);
     let after = restarted_from(&dir, &lines);
     assert!(after.restricted());
+    until("radial segments started", || after.hooks().radial_segments().is_some());
     assert_eq!(after.hooks().radial_segments(), Some(8));
     let _ = std::fs::remove_dir_all(&dir);
 }

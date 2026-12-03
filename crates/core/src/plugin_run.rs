@@ -426,6 +426,23 @@ const KEY_FUEL: u64 = TOUCH_FUEL;
 const TOLD_FUEL: u64 = 20_000_000;
 const MOST_TOLD_TIME: Duration = Duration::from_secs(2);
 
+/// What a plugin's code is given to import: version 1's functions its permissions give, or, for the
+/// copy of a version 2 plugin's code its doors go through, `procraft@1` as a door has it.
+#[derive(Clone, Copy, Debug)]
+enum Linkage<'a> {
+    Version1(&'a [PluginPermission]),
+    Door,
+}
+
+/// Whether `bytes`, a version 2 plugin's module, exports what each of `hooks` calls (its doors).
+pub(crate) fn doors_fit(bytes: &[u8], hooks: &[Hook]) -> bool {
+    guarded(|| {
+        let module = Module::new(&engine(), bytes).map_err(|_| Stop::Damaged)?;
+        Ok(hooks.iter().all(|hook| hook.fits(&module)))
+    })
+    .unwrap_or(false)
+}
+
 /// What a plugin may step into, by the name a manifest gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hook {
@@ -508,7 +525,43 @@ pub(crate) enum Hook {
     ViewSmooth,
 }
 
+/// The doors a version 2 plugin may open (`doors.open`), by name: each a place the app asks a
+/// plugin for data or computation it uses the same way whoever answers, the plugin's code answering
+/// as version 1's does on the hook of the same name. Only ever added to.
+pub(crate) const DOORS: &[(&str, Hook)] = &[
+    ("position", Hook::Position),
+    ("pressure", Hook::Pressure),
+    ("quickshape_curve", Hook::QuickshapeCurve),
+    ("fill_mask", Hook::FillMask),
+    ("paste_mask", Hook::PasteMask),
+    ("inbetween", Hook::Inbetween),
+    ("stroke_sound", Hook::StrokeSound),
+    ("stroke_fill", Hook::StrokeFill),
+    ("picker", Hook::Picker),
+    ("paper", Hook::Paper),
+    ("view_look", Hook::ViewLook),
+    ("view_dim_others", Hook::ViewDimOthers),
+    ("layer_label", Hook::LayerLabel),
+    ("key_shortcut", Hook::KeyShortcut),
+    ("randomise_brush", Hook::RandomiseBrush),
+    ("interface_scale", Hook::InterfaceScale),
+    ("interface_part_scale", Hook::InterfacePartScale),
+    ("interface_colour", Hook::InterfaceColour),
+    ("slider_look", Hook::SliderLook),
+    ("brush_preview_colour", Hook::BrushPreviewColour),
+];
+
 impl Hook {
+    /// The door of that name a version 2 plugin may open.
+    pub(crate) fn door_named(name: &str) -> Option<Hook> {
+        DOORS.iter().find(|(door, _)| *door == name).map(|(_, hook)| *hook)
+    }
+
+    /// Its name as a door, if a version 2 plugin may open it.
+    pub(crate) fn door_name(self) -> Option<&'static str> {
+        DOORS.iter().find(|(_, hook)| *hook == self).map(|(door, _)| *door)
+    }
+
     pub(crate) fn named(name: &str) -> Option<Hook> {
         match name {
             "position" => Some(Hook::Position),
@@ -1253,6 +1306,21 @@ impl Running {
         most_memory: usize,
         permissions: &[PluginPermission],
     ) -> Result<Running, Stop> {
+        Running::start_linked(bytes, controls, most_memory, Linkage::Version1(permissions))
+    }
+
+    /// A version 2 plugin's code started as the copy of its own its doors go through
+    /// (`doors.open`, `docs/plugins/v2.md`), under the caps of a plugin on `hooks`, told `controls`
+    /// (its settings, in their order): `procraft@1` as a door has it, reaching nothing of the app's.
+    pub(crate) fn start_door(bytes: &[u8], controls: &[f32], hooks: &[Hook]) -> Result<Running, Stop> {
+        let mut running = Running::start_linked(bytes, controls, memory_on(hooks), Linkage::Door)?;
+        if hooks.contains(&Hook::KeyShortcut) {
+            running.tell_shortcuts(&crate::keys::shortcuts_told(crate::keys::DESKTOP, crate::keys::MAC))?;
+        }
+        Ok(running)
+    }
+
+    fn start_linked(bytes: &[u8], controls: &[f32], most_memory: usize, linkage: Linkage<'_>) -> Result<Running, Stop> {
         let mut running = guarded(|| {
             let engine = engine();
             let module = Module::new(&engine, bytes).map_err(|_| Stop::Damaged)?;
@@ -1269,7 +1337,11 @@ impl Running {
             store.set_fuel(START_FUEL).map_err(|_| Stop::Damaged)?;
             // the app's functions its permissions give, and nothing else
             let mut linker = Linker::new(&engine);
-            crate::plugin_commands::link(&mut linker, permissions).map_err(|_| Stop::Damaged)?;
+            match linkage {
+                Linkage::Version1(permissions) => crate::plugin_commands::link(&mut linker, permissions),
+                Linkage::Door => crate::plugin_host::link_door(&mut linker),
+            }
+            .map_err(|_| Stop::Damaged)?;
             let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| stop_of(&e))?;
             let position = instance.get_typed_func(&store, POSITION).ok();
             let pick_layer = instance.get_typed_func(&store, PICK_LAYER).ok();

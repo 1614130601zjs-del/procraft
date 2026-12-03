@@ -155,6 +155,132 @@ pub mod app {
     pub fn info() -> Result<Info> {
         call_as("app.info", &Value::Null)
     }
+
+    /// A value of the app's own features a plugin may hold.
+    #[derive(Clone, Debug, serde::Deserialize)]
+    pub struct AppValue {
+        pub key: String,
+        pub words: String,
+        /// `switch` or `whole`.
+        pub kind: String,
+        #[serde(default)]
+        pub least: Option<i64>,
+        #[serde(default)]
+        pub most: Option<i64>,
+        /// The app's own value, without any plugin.
+        pub usual: Value,
+        /// Whether this plugin holds it, and at what.
+        pub held: bool,
+        #[serde(default)]
+        pub value: Option<Value>,
+    }
+
+    /// Every value of the app's own features a plugin may hold (`guide.radial_segments`,
+    /// `view.smooth`, …), and whether this one holds each.
+    pub fn values() -> Result<Vec<AppValue>> {
+        call_as("app.values", &Value::Null)
+    }
+
+    /// Holds the app's value `key` at `value` while this plugin runs: the app's own features use it
+    /// as they would their usual one, which comes back when the plugin lets go or stops.
+    pub fn hold(key: &str, value: Value) -> Result<()> {
+        call("app.hold", &json!({ "key": key, "value": value })).map(|_| ())
+    }
+
+    /// Lets go of the app's value `key`: the app's usual comes back.
+    pub fn release(key: &str) -> Result<()> {
+        call("app.release", &json!({ "key": key })).map(|_| ())
+    }
+}
+
+/// Doors: where the app asks the plugin's code directly, on its own paths (each sample of a stroke,
+/// a key, a fill), through a copy of the code of its own (`docs/plugins/v2.md`). A door calls the
+/// exports version 1's hook of the same name calls (`docs/plugins.md`), written with
+/// `#[unsafe(no_mangle)] pub extern "C" fn procraft_position(x: f32, y: f32) -> i64 { … }` and so on.
+/// That copy is told the plugin's settings by their place, through [`door_settings!`]; it calls
+/// nothing of the app's.
+pub mod doors {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    /// Opens door `door` (`position`, `pressure`, `fill_mask`, …).
+    pub fn open(door: &str) -> Result<()> {
+        call("doors.open", &json!({ "door": door })).map(|_| ())
+    }
+
+    pub fn close(door: &str) -> Result<()> {
+        call("doors.close", &json!({ "door": door })).map(|_| ())
+    }
+
+    /// The doors open.
+    pub fn list() -> Result<Vec<String>> {
+        call_as("doors.list", &Value::Null)
+    }
+
+    /// The plugin's settings as the copy behind its doors is told them, by their place in
+    /// `ui::settings` (a switch is 1 or 0): `static SETTINGS: Settings<2> = Settings::new([0.0, 1.0]);`
+    pub struct Settings<const N: usize> {
+        values: [AtomicU32; N],
+    }
+
+    impl<const N: usize> Settings<N> {
+        pub const fn new(starts: [f32; N]) -> Settings<N> {
+            let mut values = [const { AtomicU32::new(0) }; N];
+            let mut i = 0;
+            while i < N {
+                values[i] = AtomicU32::new(starts[i].to_bits());
+                i += 1;
+            }
+            Settings { values }
+        }
+
+        pub fn get(&self, at: usize) -> f32 {
+            self.values.get(at).map_or(0.0, |v| f32::from_bits(v.load(Ordering::Relaxed)))
+        }
+
+        pub fn on(&self, at: usize) -> bool {
+            self.get(at) != 0.0
+        }
+
+        pub fn set(&self, at: i32, value: f32) {
+            if let Some(v) = usize::try_from(at).ok().and_then(|at| self.values.get(at)) {
+                v.store(value.to_bits(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// A point as a door answers one (`procraft_position`, a picker's): `x` in the low half.
+    pub fn point(x: f32, y: f32) -> i64 {
+        (u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32)) as i64
+    }
+}
+
+/// Exports `procraft_control`, by which the copy behind a plugin's doors is told its settings, into
+/// the [`doors::Settings`] `$settings`.
+#[macro_export]
+macro_rules! door_settings {
+    ($settings:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn procraft_control(index: i32, value: f32) {
+            $settings.set(index, value);
+        }
+    };
+}
+
+/// How the canvas shows on the screen.
+pub mod view {
+    use super::*;
+
+    /// How far the canvas is turned on the screen, radians (anticlockwise from upright).
+    pub fn turn() -> Result<f32> {
+        let reply = call("view.get", &Value::Null)?;
+        Ok(reply.get("turn").and_then(Value::as_f64).unwrap_or(0.0) as f32)
+    }
+
+    /// Turns the canvas to `radians` on the screen, about the window's middle.
+    pub fn set_turn(radians: f32) -> Result<()> {
+        call("view.set", &json!({ "turn": radians })).map(|_| ())
+    }
 }
 
 /// Every app action by name, and commands of the plugin's own.
@@ -571,6 +697,18 @@ pub mod ui {
         pub fn slider(key: &str, label: &str, least: f32, most: f32, step: f32, value: f32, unit: &str) -> Setting {
             Setting(json!({ "type": "slider", "key": key, "label": label, "least": least, "most": most,
                 "step": step, "value": value, "unit": unit }))
+        }
+
+        /// A slider shown as its value times `times` (a share as a percentage: 100).
+        pub fn shown_times(mut self, times: f32) -> Setting {
+            self.0["shown_times"] = json!(times);
+            self
+        }
+
+        /// A slider with a word shown in place of its least value ("None").
+        pub fn least_label(mut self, words: &str) -> Setting {
+            self.0["least_label"] = json!(words);
+            self
         }
     }
 

@@ -60,11 +60,14 @@ impl ApiError {
 
 type Answer = Result<Value, ApiError>;
 
-/// What a plugin stores and its settings' values, kept whole in `storage.json` beside its versions.
+/// What a plugin stores and its settings' values, kept whole in `storage.json` beside its versions,
+/// with its settings' rows as it last gave them (`ui.settings`), so its card shows them while it is
+/// off and a value set then is kept for it.
 #[derive(Debug, Default)]
 pub(crate) struct Kept {
     pub settings: Map<String, Value>,
     pub storage: Map<String, Value>,
+    pub rows: Vec<Value>,
 }
 
 /// The most bytes of all a plugin stores.
@@ -106,15 +109,27 @@ impl Kept {
         let read = store.and_then(|store| crate::plugin_file::read_capped(&storage_path(store, id), MOST_KEPT * 2));
         let value: Value = read.and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or(Value::Null);
         let part = |name: &str| value.get(name).and_then(Value::as_object).cloned().unwrap_or_default();
-        Kept { settings: part("settings"), storage: part("storage") }
+        let rows = value.get("rows").and_then(Value::as_array).cloned().unwrap_or_default();
+        Kept { settings: part("settings"), storage: part("storage"), rows }
     }
 
     fn bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&json!({ "settings": self.settings, "storage": self.storage })).unwrap_or_default()
+        let mut all = Map::new();
+        all.insert("settings".into(), Value::Object(self.settings.clone()));
+        all.insert("storage".into(), Value::Object(self.storage.clone()));
+        if !self.rows.is_empty() {
+            all.insert("rows".into(), Value::Array(self.rows.clone()));
+        }
+        serde_json::to_vec(&Value::Object(all)).unwrap_or_default()
+    }
+
+    /// Plugin `id`'s settings as its card shows them, of the rows it last gave, at the values kept.
+    pub(crate) fn controls(&self, id: &str) -> Vec<PluginControl> {
+        self.rows.iter().filter_map(|row| setting_control(id, row, &self.settings).ok()).collect()
     }
 
     /// Kept whole in `store` for `id`; false if it couldn't be.
-    fn write(&self, store: Option<&Path>, id: &str) -> bool {
+    pub(crate) fn write(&self, store: Option<&Path>, id: &str) -> bool {
         let Some(store) = store else { return true };
         write_whole(&storage_path(store, id), &self.bytes())
             .map_err(|e| log::warn!("a plugin's storage couldn't be kept: {id}: {e}"))
@@ -226,6 +241,18 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             "api": [crate::plugin_v2::API],
             "platform": std::env::consts::OS,
         })),
+        "app.values" => {
+            let registry = state.shared.registry();
+            let values: Vec<Value> =
+                crate::app_values::VALUES.iter().map(|v| v.described(registry.held.get(v.key))).collect();
+            Ok(json!(values))
+        }
+        "app.hold" | "app.release" => app_hold(state, method, &args),
+        "doors.open" | "doors.close" => doors_change(state, method, &args),
+        "doors.list" => {
+            let names: Vec<&str> = state.shared.registry().doors.iter().filter_map(|d| d.door_name()).collect();
+            Ok(json!(names))
+        }
         "commands.list" => commands_list(state),
         "commands.run" => commands_run(state, &args),
         "commands.register" => commands_register(state, &args),
@@ -297,6 +324,19 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             mark(state);
             Ok(json!({}))
         }
+        "view.get" => {
+            let session = state.reading().ok_or_else(ApiError::no_document)?;
+            Ok(json!({ "turn": session.view_turn() }))
+        }
+        "view.set" => {
+            let turn = opt_number(&args, "turn")?;
+            let session = state.reading().ok_or_else(ApiError::no_document)?;
+            if let Some(turn) = turn.filter(|t| t.is_finite()) {
+                session.turn_view_to(turn as f32);
+            }
+            mark(state);
+            Ok(json!({}))
+        }
         "tool.get" => {
             let session = state.reading().ok_or_else(ApiError::no_document)?;
             Ok(json!({ "tool": tool_name(session.info().tool) }))
@@ -340,9 +380,10 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
         }
         "ui.settings" => ui_settings(state, &args),
         "settings.get" => {
-            let registry = state.shared.registry();
             let mut values = Map::new();
-            for control in &registry.settings {
+            let card = state.shared.plugins.upgrade().map(|p| p.card_controls(&state.shared.id)).unwrap_or_default();
+            let registry = state.shared.registry();
+            for control in registry.settings.iter().chain(&card) {
                 let short = control.key().rsplit('.').next().unwrap_or_default().to_owned();
                 values.insert(short, setting_value(control));
             }
@@ -424,6 +465,57 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
         "http.request" => http_request(state, &args),
         _ => Err(ApiError::new("unknown_method", format!("this app has no method `{method}`"))),
     }
+}
+
+/// A value of the app's own feature held (`app.hold { key, value }`) or let go (`app.release { key }`):
+/// it lasts while the plugin runs, the app's usual coming back as it stops.
+fn app_hold(state: &HostState, method: &str, args: &Value) -> Answer {
+    let key = text(args, "key")?;
+    let feature = crate::app_values::named(key).ok_or_else(|| ApiError::not_found(format!("no value `{key}`")))?;
+    let changed = {
+        let mut registry = state.shared.registry();
+        if method == "app.hold" {
+            let value = arg(args, "value")
+                .and_then(|v| feature.take(v))
+                .ok_or_else(|| ApiError::bad(format!("`value` isn't one `{key}` takes: see app.values")))?;
+            registry.held.insert(key.to_owned(), value.clone()) != Some(value)
+        } else {
+            registry.held.remove(key).is_some()
+        }
+    };
+    if changed && let Some(plugins) = state.shared.plugins.upgrade() {
+        plugins.held_changed();
+    }
+    mark(state);
+    Ok(json!({}))
+}
+
+/// A door opened (`doors.open { door }`) or closed (`doors.close { door }`): the copy of the plugin's
+/// code its doors go through started again on those open, told its settings.
+fn doors_change(state: &HostState, method: &str, args: &Value) -> Answer {
+    let name = text(args, "door")?;
+    let door =
+        crate::plugin_run::Hook::door_named(name).ok_or_else(|| ApiError::not_found(format!("no door `{name}`")))?;
+    let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+    let doors = {
+        let registry = state.shared.registry();
+        let mut doors = registry.doors.clone();
+        if method == "doors.open" {
+            if doors.contains(&door) {
+                return Ok(json!({}));
+            }
+            doors.push(door);
+        } else {
+            if !doors.contains(&door) {
+                return Ok(json!({}));
+            }
+            doors.retain(|d| *d != door);
+        }
+        doors
+    };
+    plugins.open_doors(&state.shared, doors).map_err(ApiError::refused)?;
+    mark(state);
+    Ok(json!({}))
 }
 
 /// Something the interface shows changed: it is woken once the message is done.
@@ -733,54 +825,110 @@ fn ui_settings(state: &HostState, args: &Value) -> Answer {
     let mut seen = std::collections::HashSet::new();
     for row in rows {
         let short = text(row, "key")?;
-        if !valid_key(short) || !seen.insert(short.to_owned()) {
+        if !seen.insert(short.to_owned()) {
             return Err(ApiError::bad("each setting has a key of its own: lowercase letters, digits and _"));
         }
-        let key = format!("{id}.{short}");
-        let label = labelled(row, "label", 40)?;
-        let was = kept.get(short);
-        let control = match text(row, "type")? {
-            "switch" => {
-                let starts = flag(row, "value")?.unwrap_or(false);
-                let on = was.and_then(Value::as_bool).unwrap_or(starts);
-                PluginControl::Switch { control: PluginSwitch { key, label, on, starts } }
-            }
-            "slider" => {
-                let (least, most) = (number(row, "least")?, number(row, "most")?);
-                let step = opt_number(row, "step")?.unwrap_or(1.0);
-                if least >= most || step <= 0.0 || (most - least) / step > 100_000.0 {
-                    return Err(ApiError::bad("a slider runs from `least` to `most` in steps"));
-                }
-                let unit = opt_text(row, "unit")?.unwrap_or_default().to_owned();
-                if !shows_plainly(&unit, 8) {
-                    return Err(ApiError::bad("`unit` is a few plain characters"));
-                }
-                let mut slider = PluginSlider {
-                    key,
-                    label,
-                    least: least as f32,
-                    most: most as f32,
-                    step: step as f32,
-                    value: 0.0,
-                    starts: 0.0,
-                    shown_times: 1.0,
-                    unit,
-                    at_least: None,
-                    names: Vec::new(),
-                    live: false,
-                };
-                slider.starts = slider.stepped(opt_number(row, "value")?.unwrap_or(least) as f32);
-                let value = was.and_then(Value::as_f64).map_or(slider.starts, |v| slider.stepped(v as f32));
-                slider.value = value;
-                PluginControl::Slider { control: slider }
-            }
-            other => return Err(ApiError::bad(format!("no kind of setting `{other}`: switch or slider"))),
-        };
-        controls.push(control);
+        controls.push(setting_control(id, row, &kept)?);
     }
-    state.shared.registry().settings = controls;
+    // the rows kept, for its card while it is off
+    if let Ok(mut kept) = state.shared.kept.lock()
+        && kept.rows != *rows
+    {
+        kept.rows.clone_from(rows);
+        kept.write(state.shared.store.as_deref(), id);
+    }
+    let doors = {
+        let mut registry = state.shared.registry();
+        registry.settings = controls;
+        registry.doors.clone()
+    };
+    if !doors.is_empty()
+        && let Some(plugins) = state.shared.plugins.upgrade()
+    {
+        plugins.open_doors(&state.shared, doors).map_err(ApiError::refused)?;
+    }
     mark(state);
     Ok(json!({}))
+}
+
+/// Plugin `id`'s setting `row` (of `ui.settings`) as its card shows it, at the value `kept` for it if
+/// there is one of its kind.
+pub(crate) fn setting_control(id: &str, row: &Value, kept: &Map<String, Value>) -> Result<PluginControl, ApiError> {
+    let short = text(row, "key")?;
+    if !valid_key(short) {
+        return Err(ApiError::bad("each setting has a key of its own: lowercase letters, digits and _"));
+    }
+    let key = format!("{id}.{short}");
+    let label = labelled(row, "label", 40)?;
+    let was = kept.get(short);
+    Ok(match text(row, "type")? {
+        "switch" => {
+            let starts = flag(row, "value")?.unwrap_or(false);
+            let on = was.and_then(Value::as_bool).unwrap_or(starts);
+            PluginControl::Switch { control: PluginSwitch { key, label, on, starts } }
+        }
+        "slider" => {
+            let (least, most) = (number(row, "least")?, number(row, "most")?);
+            let step = opt_number(row, "step")?.unwrap_or(1.0);
+            if least >= most || step <= 0.0 || (most - least) / step > 100_000.0 {
+                return Err(ApiError::bad("a slider runs from `least` to `most` in steps"));
+            }
+            let unit = opt_text(row, "unit")?.unwrap_or_default().to_owned();
+            if !shows_plainly(&unit, 8) {
+                return Err(ApiError::bad("`unit` is a few plain characters"));
+            }
+            // shown as its value times this (a share as a percentage), 1 to 1000
+            let shown_times = opt_number(row, "shown_times")?.unwrap_or(1.0);
+            if !(1.0..=1000.0).contains(&shown_times) {
+                return Err(ApiError::bad("`shown_times` is 1 to 1000"));
+            }
+            // a word shown in place of its least value ("None")
+            let at_least = match opt_text(row, "least_label")? {
+                Some(words) if plain(words, 20) => Some(words.to_owned()),
+                Some(_) => return Err(ApiError::bad("`least_label` is a word or two")),
+                None => None,
+            };
+            let mut slider = PluginSlider {
+                key,
+                label,
+                least: least as f32,
+                most: most as f32,
+                step: step as f32,
+                value: 0.0,
+                starts: 0.0,
+                shown_times: shown_times as f32,
+                unit,
+                at_least,
+                names: Vec::new(),
+                live: false,
+            };
+            slider.starts = slider.stepped(opt_number(row, "value")?.unwrap_or(least) as f32);
+            let value = was.and_then(Value::as_f64).map_or(slider.starts, |v| slider.stepped(v as f32));
+            slider.value = value;
+            PluginControl::Slider { control: slider }
+        }
+        other => return Err(ApiError::bad(format!("no kind of setting `{other}`: switch or slider"))),
+    })
+}
+
+/// `value` set for plugin `id`'s setting `key` while it is off, as [`set_setting`] sets one while it
+/// runs: kept in `store` for it, to read as it next starts. The value it is set to; none if it isn't
+/// one of its settings or not of its kind.
+pub(crate) fn set_kept_setting(store: Option<&Path>, id: &str, key: &str, value: Value) -> Option<Value> {
+    let short = key.strip_prefix(id)?.strip_prefix('.')?;
+    let mut kept = Kept::read(store, id);
+    let row = kept.rows.iter().find(|row| row.get("key").and_then(Value::as_str) == Some(short))?.clone();
+    let mut control = setting_control(id, &row, &kept.settings).ok()?;
+    match (&mut control, &value) {
+        (PluginControl::Switch { control }, Value::Bool(on)) => control.on = *on,
+        (PluginControl::Slider { control }, Value::Number(n)) => {
+            control.value = control.stepped(n.as_f64().unwrap_or(f64::from(control.value)) as f32);
+        }
+        _ => return None,
+    }
+    let set = setting_value(&control);
+    kept.settings.insert(short.to_owned(), set.clone());
+    kept.write(store, id).then_some(set)
 }
 
 /// A setting of plugin `shared` set from its card (kept under `key`): kept, and the plugin told.
@@ -803,6 +951,15 @@ pub(crate) fn set_setting(shared: &HostShared, key: &str, value: Value) -> Optio
     if let Ok(mut kept) = shared.kept.lock() {
         kept.settings.insert(short.clone(), set.clone());
         kept.write(shared.store.as_deref(), &shared.id);
+    }
+    // its doors told it, by its place among the settings, as version 1's controls are
+    let told = {
+        let registry = shared.registry();
+        let at = registry.settings.iter().position(|c| c.key() == key).filter(|_| !registry.doors.is_empty());
+        at.and_then(|at| Some((at, registry.settings.get(at)?.number())))
+    };
+    if let (Some((at, number)), Some(plugins)) = (told, shared.plugins.upgrade()) {
+        plugins.tell_doors(&shared.id, at, number);
     }
     shared.post(json!({ "type": "setting", "key": short, "value": set }));
     Some(set)

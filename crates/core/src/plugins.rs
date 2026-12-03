@@ -17,10 +17,18 @@ use crate::plugin_file::{self, Added, Manifest, Refusal, Replaced, Shape, Taken}
 use crate::plugin_run::{Hook, Running, Stop};
 
 #[cfg(test)]
+mod doors_tests;
+#[cfg(test)]
+mod import_path_tests;
+#[cfg(test)]
 mod migrate_tests;
+#[cfg(test)]
+mod moved_tests;
 mod v2;
 #[cfg(test)]
 mod v2_tests;
+#[cfg(test)]
+mod wasm_cost_tests;
 pub use v2::{FULL_ACCESS_WARNING, PluginHeader, PluginPlatform, PluginRequest, PluginResponse, SafeModeOffer};
 
 /// A setting the app used to have and a plugin now brings: what it was kept under, as it started
@@ -416,7 +424,7 @@ impl PluginControl {
     }
 
     /// Its value as kept, read back with [`Plugins::read_kept`].
-    fn kept(&self) -> String {
+    pub(crate) fn kept(&self) -> String {
         match self {
             PluginControl::Switch { control } => control.on.to_string(),
             PluginControl::Slider { control } => control.value.to_string(),
@@ -613,6 +621,21 @@ fn read_chosen(store: &std::path::Path, plugin: &mut PluginInfo) {
             control.chosen = control.location.as_ref().map(|_| text(&name).unwrap_or_else(|| "Folder".to_owned()));
         }
     }
+}
+
+/// The app's own file of each plugin of `files` (those it comes with), by id: what its file holds
+/// ([`plugin_file::Shape::digest`]). Restricted mode trusts a plugin by this alone.
+pub(crate) fn shipped_digests(files: &[(&str, &[u8])]) -> HashMap<String, String> {
+    let mut shipped = HashMap::new();
+    for (name, bytes) in files {
+        match plugin_file::read_package(bytes) {
+            Ok(package) => {
+                shipped.insert(package.manifest.id, package.manifest.shape.digest);
+            }
+            Err(refusal) => log::warn!("{name}, which comes with the app, doesn't hold up: {refusal:?}"),
+        }
+    }
+    shipped
 }
 
 fn from_file(manifest: Manifest) -> (PluginInfo, Shape) {
@@ -948,9 +971,9 @@ struct Listed {
     order_unkept_said: bool,
     /// The plugins from outside the app someone has on, held off while Restricted mode is on.
     restricted_on: HashSet<String>,
-    /// The plugins the app comes with that someone imported a file of their own over: from outside
-    /// the app, for Restricted mode, until the app's own file is back.
-    imported_over: HashSet<String>,
+    /// The app's own file of each plugin it comes with, by id: its [`plugin_file::Shape::digest`].
+    /// A plugin kept from any other file, whatever its id, is from outside the app.
+    shipped: HashMap<String, String>,
 }
 
 impl Listed {
@@ -1091,11 +1114,19 @@ impl Plugins {
                 plugin.on = false;
                 plugin.problem = Some(stop.text().to_owned());
             }
+            // a version 2 plugin whose door stopped stops whole
+            self.hooks.take_off_v2(&id);
         }
         list
     }
 
     fn kept_in(store: Option<PathBuf>) -> Arc<Plugins> {
+        Plugins::kept_shipping(store, HashMap::new())
+    }
+
+    /// Every file kept in `store` that holds up, for an app that comes with the files `shipped`
+    /// knows (see [`shipped_digests`]).
+    fn kept_shipping(store: Option<PathBuf>, shipped: HashMap<String, String>) -> Arc<Plugins> {
         let manifests = store.as_deref().map(plugin_file::read_all).unwrap_or_default();
         let (mut files, mut shapes) = (Vec::new(), HashMap::new());
         for manifest in manifests {
@@ -1131,7 +1162,7 @@ impl Plugins {
             order,
             order_unkept_said: false,
             restricted_on: HashSet::new(),
-            imported_over: store.as_deref().map(v2::read_imported_over).unwrap_or_default(),
+            shipped,
         };
         // what one here takes the place of goes, once, if it is still here
         if let Some(store) = &store {
@@ -1181,6 +1212,17 @@ impl Plugins {
         Some(crate::folders::Target { key: control.key.clone(), location, records })
     }
 
+    /// The plugins kept in `store`, for an app that comes with `files`: those added first, each
+    /// through the same door an import goes by ([`Plugins::add_bundled`]), then Restricted mode
+    /// decided the first time (after, so a plugin of the app's kept from an older app's file and
+    /// brought up to date here counts as the app's own).
+    pub(crate) fn shipping(store: Option<PathBuf>, files: &[(&str, &[u8])]) -> Arc<Plugins> {
+        let plugins = Plugins::kept_shipping(store, shipped_digests(files));
+        plugins.add_bundled(files);
+        plugins.settle_restricted_default();
+        plugins
+    }
+
     /// Adds each of `files`, which the app comes with, the first time it comes with it: as if
     /// imported, but off, and from then on like any other plugin. One the store holds older takes
     /// the newer file, as an import of it would, keeping what was set. It is written down that each
@@ -1225,13 +1267,9 @@ impl Plugins {
         }
         let mut failed = Vec::new();
         for (name, bytes, id, new) in taking {
-            // the app's own file: the app's again, if someone had imported another over it
-            let noted = self.note_import(bytes);
-            if let Err(refusal) = self.take_in(bytes) {
-                log::warn!("{name}, which comes with the app, couldn't be added: {refusal:?}");
-                if let Some(noted) = noted {
-                    self.unnote_import(noted);
-                }
+            // imported as any file is, by the same door
+            if let Some(refusal) = self.install(bytes.to_vec()) {
+                log::warn!("{name}, which comes with the app, couldn't be added: {refusal}");
                 if new {
                     failed.push(id);
                 }
@@ -1369,6 +1407,10 @@ impl Plugins {
     /// the memory its hooks give, its files handed to it. One that can't start takes the whole
     /// plugin off, and says why.
     fn start_feature(&self, plugin: &mut PluginInfo, shape: &Shape, f: usize) {
+        // (a version 2 plugin's features are its own to follow, as it runs)
+        if plugin.api > 0 {
+            return;
+        }
         let Some(feature) = shape.features.get(f) else { return };
         let on = matches!(plugin.controls.get(feature.at), Some(PluginControl::Switch { control }) if control.on);
         let ready = plugin.on && plugin.problem.is_none() && !feature.hooks.is_empty();
@@ -1586,6 +1628,10 @@ impl Plugins {
         let mut kept = None;
         if let Some(control) = plugin.controls.get(at) {
             self.hooks.control(&plugin.id, at, control.number());
+            // a version 2 plugin's card: the plugin told
+            if plugin.api > 0 {
+                self.tell_card_setting(&plugin.id, control);
+            }
             if shapes.get(&plugin.id).is_some_and(|shape| shape.artwork.get(at) == Some(&true)) {
                 kept = Some((key.to_owned(), control.number()));
             }
@@ -1664,9 +1710,12 @@ impl Plugins {
     pub fn kept_lines(&self) -> Vec<String> {
         let list = self.listed();
         // (a file picked is kept with its plugin)
+        // (a version 2 plugin's settings are kept with it, in its storage, but a card's)
+        let card = |p: &PluginInfo| list.shapes.get(&p.id).is_some_and(|shape| shape.card);
         let values = list
             .files
             .iter()
+            .filter(|p| p.api == 0 || card(p))
             .flat_map(|p| &p.controls)
             .filter(|c| !matches!(c, PluginControl::File { .. } | PluginControl::Folder { .. }));
         let values = values.map(|c| format!("{} {}", c.key(), c.kept()));
@@ -1890,10 +1939,7 @@ impl Plugins {
     /// comes with added there first if it never added them before.
     #[uniffi::constructor]
     pub fn with_bundled(dir: String) -> Arc<Plugins> {
-        let plugins = Plugins::kept_in(Some(PathBuf::from(dir)));
-        plugins.settle_restricted_default();
-        plugins.add_bundled(crate::bundled::BUNDLED);
-        plugins
+        Plugins::shipping(Some(PathBuf::from(dir)), crate::bundled::BUNDLED)
     }
 
     /// What the Plugins page shows: every plugin imported, each as its card shows it (what comes
@@ -2143,6 +2189,11 @@ impl Plugins {
         if let Some((plugin, at)) = held {
             if let Some(control) = plugin.controls.get_mut(at) {
                 control.read(&value);
+                // a version 2 plugin's card: told, should it be running already
+                if plugin.api > 0 {
+                    self.hooks.control(&plugin.id, at, control.number());
+                    self.tell_card_setting(&plugin.id, control);
+                }
             }
             read.insert(key.clone());
             let added_off = added.iter().any(|added| added.off && added.id == plugin.id);
@@ -2206,6 +2257,9 @@ impl Plugins {
         if let Some(host) = self.v2_setting_host(&key) {
             return crate::plugin_api::set_setting(&host, &key, serde_json::Value::Bool(on)).is_some();
         }
+        if let Some(set) = self.set_off_v2_setting(&key, serde_json::Value::Bool(on)) {
+            return set.as_bool().is_some();
+        }
         self.change(&key, |control| match control {
             PluginControl::Switch { control } => {
                 control.on = on;
@@ -2221,6 +2275,11 @@ impl Plugins {
         if let Some(host) = self.v2_setting_host(&key) {
             let number = serde_json::Number::from_f64(f64::from(value))?;
             let set = crate::plugin_api::set_setting(&host, &key, serde_json::Value::Number(number))?;
+            return set.as_f64().map(|v| v as f32);
+        }
+        if let Some(number) = serde_json::Number::from_f64(f64::from(value))
+            && let Some(set) = self.set_off_v2_setting(&key, serde_json::Value::Number(number))
+        {
             return set.as_f64().map(|v| v as f32);
         }
         self.change(&key, |control| match control {
@@ -2441,8 +2500,9 @@ impl Plugins {
     }
 
     fn run_action_from(&self, key: String, session: Arc<crate::CanvasSession>, at: Option<crate::PanelPoint>) -> bool {
-        // a version 2 plugin's menu item: what it runs goes to it, to take in turn
-        if self.run_v2_action(&key, at) {
+        // a version 2 plugin's menu item, or its card's action: what it runs goes to it, to take in
+        // turn
+        if self.run_v2_action(&key, at) || self.run_card_action(&key, at) {
             return true;
         }
         let found = {
@@ -2681,7 +2741,7 @@ impl Plugins {
             Ok(manifest) => {
                 let publisher = if manifest.publisher.is_empty() { "none given" } else { &manifest.publisher };
                 let mut sentence = can_do(&manifest);
-                if let Some(restricted) = self.restricted_offer(&manifest.id) {
+                if let Some(restricted) = self.restricted_offer(&manifest) {
                     sentence.push_str(restricted);
                 }
                 // what it takes the place of, by name, if it is here
@@ -2711,16 +2771,9 @@ impl Plugins {
     /// why not, if it wasn't. It shows at once, no restart. A file of a plugin already here
     /// replaces it, keeping what was set, unless it is older.
     pub fn install(&self, bytes: Vec<u8>) -> Option<String> {
-        // a file of the id of a plugin the app comes with: from outside the app from now on unless
-        // it is the app's own file, decided before it can start
-        let noted = self.note_import(&bytes);
-        let taken = self.take_in(&bytes);
-        if taken.is_err()
-            && let Some(noted) = noted
-        {
-            self.unnote_import(noted);
-        }
-        taken.err().map(|refusal| {
+        // (a file of the id of a plugin the app comes with is the app's own only if it is the app's
+        // file, byte for byte: see `v2::community`)
+        self.take_in(&bytes).err().map(|refusal| {
             log::warn!("a plugin file wasn't imported: {refusal:?}");
             refusal.text().to_owned()
         })
@@ -3851,8 +3904,8 @@ mod tests {
 
     /// The app's plugins kept in `dir`, as an app that comes with `files` adds them.
     fn app_with(dir: &str, files: &[(&str, Vec<u8>)]) -> Arc<Plugins> {
-        let plugins = Plugins::kept_in(Some(PathBuf::from(dir)));
         let files: Vec<(&str, &[u8])> = files.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
+        let plugins = Plugins::kept_shipping(Some(PathBuf::from(dir)), shipped_digests(&files));
         plugins.add_bundled(&files);
         plugins
     }
@@ -4001,7 +4054,9 @@ mod tests {
             let on = self::card(&plugins, &card.id);
             assert!(on.on && on.problem.is_none(), "{on:?}");
             if card.holds.contains(&PluginPart::Hooks) {
-                assert!(plugins.hooks().is_on(&card.id), "{}", card.name);
+                // (a version 2 plugin runs on a thread of its own)
+                let runs = plugins.hooks().is_on(&card.id) || plugins.hooks.v2_host(&card.id).is_some();
+                assert!(runs, "{}", card.name);
             }
         }
         // each filter there while its switch is on, and each opens
@@ -4978,6 +5033,8 @@ mod tests {
         assert_eq!(ours.rows.iter().map(|r| r.does.as_str()).collect::<Vec<_>>(), ["Reset rotation"]);
         // run on a turned canvas: upright, or the nearest right angle, the middle staying put
         let s = viewed();
+        // (the artwork open, which a version 2 plugin's command acts on)
+        s.use_plugins(Arc::clone(&plugins));
         s.view_gesture(200.0, 200.0, 0.0, 0.0, 2.0, 1.2);
         let middle = s.shared.lock().view.unwrap().screen_to_canvas(procraft_engine::geom::Vec2::new(200.0, 200.0));
         let settled = |s: &crate::CanvasSession| {
@@ -4986,6 +5043,7 @@ mod tests {
             st.view.unwrap()
         };
         assert!(plugins.run_action(reset.clone(), Arc::clone(&s)));
+        crate::plugin_migrate_tests::settled(&plugins);
         let v = settled(&s);
         assert!(
             v.rotation().abs() < 1e-5
@@ -4998,16 +5056,20 @@ mod tests {
         assert!(plugins.set_slider(format!("{ROTATION}.to"), 1.0).is_some());
         s.view_gesture(200.0, 200.0, 0.0, 0.0, 1.0, 1.2);
         assert!(plugins.run_action(reset, Arc::clone(&s)));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!((settled(&s).rotation() - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
         // the switch keeps two fingers from turning the canvas
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!plugins.hooks().gesture_lock(crate::hooks::GESTURE_TURN) && !s.gesture_turn_locked());
         assert!(plugins.set_switch(format!("{ROTATION}.lock"), true));
         s.use_plugins(Arc::clone(&plugins));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(plugins.hooks().gesture_lock(crate::hooks::GESTURE_TURN) && s.gesture_turn_locked());
         // asked as each finger lands, and each key that isn't the app's: quick
         let hooks = plugins.hooks();
         let t = std::time::Instant::now();
         for _ in 0..1000 {
+            crate::plugin_migrate_tests::settled(&plugins);
             assert!(hooks.gesture_lock(crate::hooks::GESTURE_TURN));
         }
         let asked = t.elapsed() / 1000;
@@ -5018,11 +5080,15 @@ mod tests {
         let pressed = t.elapsed() / 200;
         println!("the gesture lock asked in {asked:?}, a plugin's press found in {pressed:?}");
         // its other switch keeps a quick pinch from fitting the canvas, the turn's lock aside
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!hooks.gesture_lock(crate::hooks::GESTURE_FIT));
         assert!(plugins.set_switch(format!("{ROTATION}.no_fit"), true));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(hooks.gesture_lock(crate::hooks::GESTURE_FIT) && hooks.gesture_lock(crate::hooks::GESTURE_TURN));
         assert!(plugins.set_switch(format!("{ROTATION}.lock"), false));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(hooks.gesture_lock(crate::hooks::GESTURE_FIT) && !hooks.gesture_lock(crate::hooks::GESTURE_TURN));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!hooks.gesture_lock(2), "a part it doesn't know");
         assert!(asked < std::time::Duration::from_micros(200), "{asked:?}");
         assert!(pressed < std::time::Duration::from_millis(1), "{pressed:?}");
@@ -5038,12 +5104,14 @@ mod tests {
         s.use_plugins(Arc::clone(&plugins));
         assert!(plugins.set_on(VALUES.to_owned(), true));
         // on, but its switch off: the colours as they are
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.hooks().view_look(), None);
         // Alt+G flips it: each colour the grey of its luminance, on the screen alone
         let flipped = press(&plugins, "alt+g");
         assert!(
             matches!(flipped, Some(PluginPressed::Switched { control: PluginControl::Switch { ref control } }) if control.on)
         );
+        crate::plugin_migrate_tests::settled(&plugins);
         let grey = plugins.hooks().view_look().unwrap();
         assert_eq!(grey, procraft_gpu::GREY_LOOK);
         s.use_plugins(Arc::clone(&plugins));
@@ -5059,11 +5127,13 @@ mod tests {
         assert!(asked < std::time::Duration::from_millis(1), "{asked:?}");
         // stronger contrast spreads the greys from a middle grey; the grey view goes on top
         assert!(plugins.set_slider(format!("{VALUES}.contrast"), 2.0).is_some());
+        crate::plugin_migrate_tests::settled(&plugins);
         let strong = plugins.hooks().view_look().unwrap();
         let mid = crate::view_look::through(&strong, [0.18; 3]);
         assert!(mid.iter().all(|v| (v - 0.18).abs() < 1e-5), "{mid:?}");
         // and off again: nothing shown through
         assert!(matches!(press(&plugins, "alt+g"), Some(PluginPressed::Switched { .. })));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.hooks().view_look(), None);
         s.use_plugins(Arc::clone(&plugins));
         assert_eq!(s.shared.lock().shown_look(), None);
@@ -5276,20 +5346,25 @@ mod tests {
         const WINDOWS: &str = VIEW_TOOLS;
         let dir = store("bundled-references");
         let plugins = featured_app(&dir, WINDOWS, "reference_windows");
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.reference_windows(), 1);
         assert!(plugins.set_on(WINDOWS.to_owned(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.reference_windows(), 3);
         assert!(plugins.set_slider(format!("{WINDOWS}.windows"), 6.0).is_some());
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.reference_windows(), 6);
         // asked each frame on a desktop: quick
         let t = std::time::Instant::now();
         for _ in 0..1000 {
+            crate::plugin_migrate_tests::settled(&plugins);
             assert_eq!(plugins.reference_windows(), 6);
         }
         let asked = t.elapsed() / 1000;
         println!("how many reference windows asked in {asked:?}");
         assert!(asked < std::time::Duration::from_micros(200), "{asked:?}");
         assert!(plugins.set_on(WINDOWS.to_owned(), false));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.reference_windows(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5305,18 +5380,24 @@ mod tests {
         s.use_plugins(Arc::clone(&plugins));
         // it comes off, its switch too: each canvas pixel a square from 100%, as the app has it
         assert!(!card(&plugins, SMOOTH).on && !switch_of(&plugins, &key));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!plugins.hooks().view_smooth());
         assert_eq!(crisp_from(&s), 2.0);
         // its switch on, the plugin not yet: still as the app has it
         assert!(plugins.set_switch(key.clone(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!plugins.hooks().view_smooth());
         // both: smoothed however far it is zoomed in, and nothing else of View tools changes
         assert!(plugins.set_on(SMOOTH.to_owned(), true));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(plugins.hooks().view_smooth());
         s.use_plugins(Arc::clone(&plugins));
         assert_eq!(crisp_from(&s), f32::INFINITY);
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.hooks().view_look(), None);
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(plugins.reference_windows(), 1);
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!plugins.hooks().gesture_lock(crate::hooks::GESTURE_TURN));
         // asked as the plugins change: quick
         let hooks = plugins.hooks();
@@ -5333,9 +5414,11 @@ mod tests {
         let next = app_at(&dir);
         read_lines(&next, &lines);
         assert!(card(&next, SMOOTH).on && switch_of(&next, &key));
+        crate::plugin_migrate_tests::settled(&next);
         assert!(next.hooks().view_smooth());
         // its switch off: as the app has it again
         assert!(plugins.set_switch(key.clone(), false));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(!plugins.hooks().view_smooth());
         s.use_plugins(Arc::clone(&plugins));
         assert_eq!(crisp_from(&s), 2.0);
@@ -5345,10 +5428,12 @@ mod tests {
     #[test]
     fn smooth_when_zoomed_comes_off_to_those_who_had_view_tools_before_with_the_rest_as_it_was() {
         // View tools as it came before Smooth when zoomed: without it, written to interface 16
-        let (_, bytes) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "view-tools").unwrap();
-        let package = plugin_file::read_package(bytes).unwrap();
+        // (its version 1 file: the app now comes with it on version 2)
+        let bytes = crate::plugin_migrate_tests::moved_file("view-tools", "1.2.0");
+        let package = plugin_file::read_package(&bytes).unwrap();
         let mut manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
-        let now_version = package.manifest.version.clone();
+        let (_, now) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "view-tools").unwrap();
+        let now_version = plugin_file::read_package(now).unwrap().manifest.version;
         manifest["version"] = json!("1.1.0");
         manifest["compat"]["procraft"]["interface"] = json!(16);
         manifest["hooks"].as_array_mut().unwrap().retain(|hook| hook != "view_smooth");
@@ -5374,8 +5459,10 @@ mod tests {
         assert_eq!((card_now.version.as_str(), card_now.on), (now_version.as_str(), true));
         assert_ne!(now_version, "1.1.0");
         assert!(switch_of(&now, &format!("{VIEW_TOOLS}.values")));
+        crate::plugin_migrate_tests::settled(&now);
         assert_eq!(now.hooks().view_look(), Some(procraft_gpu::GREY_LOOK));
         assert!(!switch_of(&now, &format!("{VIEW_TOOLS}.smooth_zoom")));
+        crate::plugin_migrate_tests::settled(&now);
         assert!(!now.hooks().view_smooth());
         let _ = std::fs::remove_dir_all(&dir);
     }

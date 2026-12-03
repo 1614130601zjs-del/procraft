@@ -7,14 +7,13 @@
 //!   ([`Plugins::take_commands`]) and do as its QuickMenu or keyboard does them.
 //! - The app hands over a [`PluginPlatform`]: woken when a plugin changed something off the
 //!   interface's thread, and making requests and showing pickers for plugins.
-//! - **Restricted mode**: while it's on, plugins from outside the app (anything the app didn't come
-//!   with) don't run. It's on as the app is installed; an install that already had imported plugins
+//! - **Restricted mode**: while it's on, plugins from outside the app (anything kept from a file
+//!   other than the app's own file of it, known by what the file holds) don't run. It's on as the app is installed; an install that already had imported plugins
 //!   finds it off, decided once and kept.
 //! - **Safe mode**: while the app is in the foreground with plugins running, a note in the plugin
 //!   folder names them. Found on a start, the app ended in the foreground with them running; until
 //!   the app asks whether to start with them off ([`Plugins::safe_mode_offer`]), they don't start.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -92,9 +91,6 @@ const RESTRICTED_OFFER: &str = " Restricted mode is on: turn it off on the Plugi
 const RESTRICTED_FILE: &str = "restricted";
 /// Where the plugins running in the foreground are noted, an id a line.
 const LIVE_FILE: &str = "live";
-/// Where the plugins the app comes with that someone imported another file over are written down,
-/// an id a line.
-const IMPORTED_OVER_FILE: &str = "imported-over";
 
 /// The app's platform, held for plugins.
 pub(crate) struct Platform(pub(crate) Arc<dyn PluginPlatform>);
@@ -130,33 +126,6 @@ fn write_restricted(store: &Path, on: bool) -> bool {
     written.map_err(|e| log::warn!("Restricted mode couldn't be kept: {e}")).is_ok()
 }
 
-/// The plugins the app comes with that someone imported another file over, as `store` has them.
-pub(crate) fn read_imported_over(store: &Path) -> HashSet<String> {
-    let text = crate::plugin_file::read_capped(&store.join(IMPORTED_OVER_FILE), 64 << 10).unwrap_or_default();
-    let ids = String::from_utf8_lossy(&text).lines().map(str::trim).map(str::to_owned).collect::<Vec<_>>();
-    ids.into_iter().filter(|id| crate::plugin_file::valid_id(id)).collect()
-}
-
-fn write_imported_over(store: &Path, ids: &HashSet<String>) -> bool {
-    let mut lines: Vec<&str> = ids.iter().map(String::as_str).collect();
-    lines.sort_unstable();
-    let written = crate::plugin_api::write_whole(&store.join(IMPORTED_OVER_FILE), lines.join("\n").as_bytes());
-    written.map_err(|e| log::warn!("the plugins imported over the app's couldn't be noted: {e}")).is_ok()
-}
-
-/// The id of the plugin the app comes with that file `bytes` takes the place of, if it is one of
-/// theirs, and whether it is the app's own file of it (byte for byte).
-fn of_the_apps(bytes: &[u8]) -> Option<(String, bool)> {
-    let id = crate::plugin_file::read_package(bytes).ok()?.manifest.id;
-    let mut theirs = crate::bundled::BUNDLED
-        .iter()
-        .filter(|(_, file)| crate::plugin_file::read_package(file).is_ok_and(|package| package.manifest.id == id))
-        .peekable();
-    theirs.peek()?;
-    let own = theirs.any(|(_, file)| *file == bytes);
-    Some((id, own))
-}
-
 /// The plugins noted as running in the foreground when the app last ended, as `store` has them.
 pub(crate) fn read_live(store: &Path) -> Vec<String> {
     let text = crate::plugin_file::read_capped(&store.join(LIVE_FILE), 64 << 10).unwrap_or_default();
@@ -164,10 +133,17 @@ pub(crate) fn read_live(store: &Path) -> Vec<String> {
     ids.into_iter().filter(|id| crate::plugin_file::valid_id(id)).collect()
 }
 
-/// Whether plugin `id` is from outside the app: one the app didn't come with, or one it did that
-/// someone imported a file of their own over.
+/// Whether plugin `id` is from outside the app: kept from any file but the app's own file of it,
+/// known by what the file holds ([`crate::plugin_file::Shape::digest`]) and nothing else, whatever
+/// its id or where it came from.
 pub(super) fn community(list: &Listed, id: &str) -> bool {
-    !list.added.iter().any(|a| a.id == id) || list.imported_over.contains(id)
+    let kept = list.shapes.get(id).map(|shape| shape.digest.as_str());
+    !apps_own(list, id, kept)
+}
+
+/// Whether a file of plugin `id` holding `digest` is the app's own file of it.
+fn apps_own(list: &Listed, id: &str, digest: Option<&str>) -> bool {
+    matches!((list.shipped.get(id), digest), (Some(own), Some(digest)) if !own.is_empty() && own == digest)
 }
 
 impl Plugins {
@@ -212,45 +188,6 @@ impl Plugins {
         self.restricted.store(on, Ordering::Relaxed);
         let mut list = self.listed();
         self.hold_community(&mut list);
-    }
-
-    /// File `bytes`, about to go in, taking the id of a plugin the app added: that id is from
-    /// outside the app from now on unless `bytes` is the app's own file, in which case it is the
-    /// app's again (written down at once, before the file can start). The id and whether it was from
-    /// outside before, to put back if the file doesn't go in.
-    pub(super) fn note_import(&self, bytes: &[u8]) -> Option<(String, bool)> {
-        let (id, own) = of_the_apps(bytes)?;
-        let mut list = self.listed();
-        if !list.added.iter().any(|a| a.id == id) {
-            return None;
-        }
-        let was = list.imported_over.contains(&id);
-        if was == own {
-            if own {
-                list.imported_over.remove(&id);
-            } else {
-                list.imported_over.insert(id.clone());
-            }
-            if let Some(store) = self.store.as_deref() {
-                write_imported_over(store, &list.imported_over);
-            }
-        }
-        Some((id, was))
-    }
-
-    /// What [`Plugins::note_import`] noted, put back: the file didn't go in.
-    pub(super) fn unnote_import(&self, (id, was): (String, bool)) {
-        let mut list = self.listed();
-        if list.imported_over.contains(&id) != was {
-            if was {
-                list.imported_over.insert(id);
-            } else {
-                list.imported_over.remove(&id);
-            }
-            if let Some(store) = self.store.as_deref() {
-                write_imported_over(store, &list.imported_over);
-            }
-        }
     }
 
     // ---- safe mode
@@ -328,6 +265,59 @@ impl Plugins {
         self.hooks.v2_rehook();
     }
 
+    /// Version 2 plugin `host`'s doors, `doors` open now (`doors.open`): a copy of its code of its
+    /// own put on the hooks they are, told its settings in their order, in place of the one before;
+    /// none open, none. Why not, if they can't be: its code doesn't answer one, or doesn't start.
+    pub(crate) fn open_doors(&self, host: &Arc<HostShared>, doors: Vec<crate::plugin_run::Hook>) -> Result<(), String> {
+        // its card's controls, as version 1's are told them, or the settings it gave
+        let card = self.card_controls(&host.id);
+        let values: Vec<f32> = if card.is_empty() {
+            host.registry().settings.iter().map(super::PluginControl::number).collect()
+        } else {
+            card.iter().map(super::PluginControl::number).collect()
+        };
+        let started = if doors.is_empty() {
+            None
+        } else {
+            let store = self.store.as_deref().ok_or("there is no plugin folder")?;
+            let (_, bytes) = crate::plugin_file::read_code(store, &host.id, &host.version)
+                .ok_or("its code couldn't be read again")?;
+            if !crate::plugin_run::doors_fit(&bytes, &doors) {
+                return Err("its code doesn't answer that door: see the exports each door calls".to_owned());
+            }
+            let mut running = crate::plugin_run::Running::start_door(&bytes, &values, &doors)
+                .map_err(|stop| format!("its doors couldn't start: {}", stop.text()))?;
+            running.own(&host.id);
+            running.own_marks(&host.id);
+            Some(running)
+        };
+        host.registry().doors.clone_from(&doors);
+        self.hooks.take_off(&host.id);
+        if let Some(running) = started {
+            let copy = crate::hooks::OnCopy {
+                id: host.id.clone(),
+                feature: None,
+                features: Arc::from([]),
+                marks: host.id.clone(),
+            };
+            self.hooks.put_on_copy(copy, running, &doors);
+        }
+        self.note_live();
+        Ok(())
+    }
+
+    /// Version 2 plugin `id`'s doors told its setting at `at` is `value` now.
+    pub(crate) fn tell_doors(&self, id: &str, at: usize, value: f32) {
+        self.hooks.control(id, at, value);
+    }
+
+    /// A value of the app's own a version 2 plugin holds changed: gathered again, and what was
+    /// worked out from the plugins worked out again.
+    pub(crate) fn held_changed(&self) {
+        self.hooks.v2_rehook();
+        self.hooks.bump();
+    }
+
     /// The plugin command `name` (`<plugin id>:<name>`) sent to the plugin that registered it, with
     /// `args`; false if no plugin that runs has it.
     pub(crate) fn run_plugin_command(&self, name: &str, args: Value) -> bool {
@@ -387,6 +377,23 @@ impl Plugins {
         ran
     }
 
+    /// `value` set for a version 2 plugin's setting `key` while it isn't running, kept for it: the
+    /// value it is set to, if `key` is one of a version 2 plugin's settings.
+    pub(crate) fn set_off_v2_setting(&self, key: &str, value: Value) -> Option<Value> {
+        let id = {
+            let list = self.listed();
+            let plugin = list.files.iter().find(|p| {
+                let card = list.shapes.get(&p.id).is_some_and(|shape| shape.card);
+                p.api > 0 && !card && key.strip_prefix(&p.id).is_some_and(|k| k.starts_with('.'))
+            });
+            plugin.map(|p| p.id.clone())?
+        };
+        if self.hooks.v2_host(&id).is_some() {
+            return None;
+        }
+        crate::plugin_api::set_kept_setting(self.store.as_deref(), &id, key, value)
+    }
+
     /// The version 2 plugin running that has the setting kept under `key`.
     pub(crate) fn v2_setting_host(&self, key: &str) -> Option<Arc<HostShared>> {
         let id = key.rsplit_once('.').map(|(id, _)| id)?;
@@ -397,19 +404,69 @@ impl Plugins {
 
     /// Each version 2 plugin's card, as its plugin has it now: its settings, and its menu items.
     pub(crate) fn overlay_v2(&self, shown: &mut [PluginInfo]) {
+        let cards: std::collections::HashSet<String> = {
+            let list = self.listed();
+            list.shapes.iter().filter(|(_, shape)| shape.card).map(|(id, _)| id.clone()).collect()
+        };
         for plugin in shown.iter_mut().filter(|p| p.api > 0) {
+            // a card's controls and actions are its manifest's, as version 1's; menu items it adds
+            // as it runs come after
+            let card = cards.contains(&plugin.id);
             match self.hooks.v2_host(&plugin.id).filter(|_| plugin.on) {
                 Some(host) => {
                     let registry = host.registry();
-                    plugin.controls = registry.settings.clone();
-                    plugin.actions = registry.menu_items.iter().map(|m| m.action.clone()).collect();
+                    let items = registry.menu_items.iter().map(|m| m.action.clone());
+                    if card {
+                        plugin.actions.extend(items);
+                    } else {
+                        plugin.controls = registry.settings.clone();
+                        plugin.actions = items.collect();
+                    }
                 }
+                None if card => {}
                 None => {
-                    plugin.controls.clear();
+                    // off: its settings as it last gave them, at the values kept
+                    let kept = crate::plugin_api::Kept::read(self.store.as_deref(), &plugin.id);
+                    plugin.controls = kept.controls(&plugin.id);
                     plugin.actions.clear();
                 }
             }
         }
+    }
+
+    /// Version 2 plugin `id`'s card's controls (none without a card), at their values.
+    pub(crate) fn card_controls(&self, id: &str) -> Vec<super::PluginControl> {
+        let list = self.listed();
+        let card = list.shapes.get(id).is_some_and(|shape| shape.card);
+        let plugin = list.files.iter().find(|p| p.id == id && card);
+        plugin.map(|p| p.controls.clone()).unwrap_or_default()
+    }
+
+    /// One of a version 2 plugin's card's controls changed (`at` among them, `control` as it is
+    /// now): the plugin told, as a `setting` message.
+    pub(crate) fn tell_card_setting(&self, id: &str, control: &super::PluginControl) {
+        if let Some(host) = self.hooks.v2_host(id) {
+            let short = control.key().rsplit('.').next().unwrap_or_default();
+            host.post(json!({ "type": "setting", "key": short, "value": crate::plugin_api::setting_value(control) }));
+        }
+    }
+
+    /// A version 2 plugin's card's action `key`, run: sent to it as a command of its action's key
+    /// (with where it came from, window pixels); false if `key` is no action of a version 2 plugin
+    /// running.
+    pub(crate) fn run_card_action(&self, key: &str, at: Option<crate::PanelPoint>) -> bool {
+        let Some((id, short)) = key.rsplit_once('.') else { return false };
+        let Some(host) = self.hooks.v2_host(id) else { return false };
+        let card =
+            self.listed().files.iter().any(|p| p.id == id && p.api > 0 && p.actions.iter().any(|a| a.key == key));
+        if !card {
+            return false;
+        }
+        host.registry().at = at;
+        let args = at.map_or(Value::Null, |at| json!({ "x": at.x, "y": at.y }));
+        host.post(json!({ "type": "command", "command": format!("{id}:{short}"), "args": args }));
+        self.wake();
+        true
     }
 
     /// The menu items in `place` of the version 2 plugins running.
@@ -542,10 +599,11 @@ impl Plugins {
         }
     }
 
-    /// What the import screen adds about Restricted mode, for a plugin from outside the app.
-    pub(crate) fn restricted_offer(&self, id: &str) -> Option<&'static str> {
+    /// What the import screen adds about Restricted mode, for a file from outside the app.
+    pub(crate) fn restricted_offer(&self, manifest: &crate::plugin_file::Manifest) -> Option<&'static str> {
         let list = self.listed();
-        (self.is_restricted() && community(&list, id)).then_some(RESTRICTED_OFFER)
+        let own = apps_own(&list, &manifest.id, Some(&manifest.shape.digest));
+        (self.is_restricted() && !own).then_some(RESTRICTED_OFFER)
     }
 }
 

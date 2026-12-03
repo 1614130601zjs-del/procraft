@@ -23,6 +23,7 @@ mod adjust_menu;
 mod adjusting;
 mod animation;
 mod app_log;
+mod app_values;
 #[cfg(test)]
 mod artwork_size_tests;
 mod auto_bars;
@@ -208,6 +209,8 @@ mod trail_tests;
 mod transform;
 mod turn;
 mod tween;
+#[cfg(test)]
+mod vendored_tests;
 mod view_look;
 mod watch_notes;
 #[cfg(target_os = "android")]

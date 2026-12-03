@@ -89,8 +89,53 @@ pub(crate) fn every_switch_on(plugins: &Plugins, id: &str) {
     }
 }
 
+/// The plugins the app comes with that moved to version 2 since the goldens were made, by folder,
+/// each with the version of its version 1 file, kept in `moved-plugins/`. A moved
+/// plugin's card is compared with that file's version, experimental flag and permissions (what
+/// packing it again for version 2 changes: a newer version, and neither the flag nor permissions,
+/// which version 2 has none of); all it answers and every other field of its card, its settings and
+/// their values included, are compared as they are.
+pub(crate) const MOVED: &[(&str, &str)] = &[("radial-segments", "1.2.0"), ("view-tools", "1.2.0")];
+
+/// The version 1 file of the plugin of the app's in folder `name` that moved, as it was.
+pub(crate) fn moved_file(name: &str, version: &str) -> Vec<u8> {
+    let path = format!("moved-plugins/{name}-{version}.procraft-plugin");
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap()
+}
+
+/// `p` as its version 1 file's card had it, if it is a plugin of the app's that moved.
+fn moved_from(p: &PluginInfo) -> Option<PluginInfo> {
+    let (name, version) = MOVED.iter().find(|(name, _)| bundled_id(name) == p.id)?;
+    if p.api == 0 {
+        return None;
+    }
+    let before = crate::plugin_file::read_package(&moved_file(name, version)).ok()?.manifest;
+    Some(PluginInfo {
+        version: before.version,
+        experimental: before.experimental,
+        permissions: before.permissions,
+        ..p.clone()
+    })
+}
+
+/// Waits (up to 30 seconds) until every version 2 plugin running has done what it was told.
+pub(crate) fn settled(plugins: &Plugins) {
+    let started = std::time::Instant::now();
+    while plugins.hooks().v2_hosts().iter().any(|h| !h.idle()) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "a version 2 plugin never settled");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// How a plugin's card shows it, field by field: what an older and a newer app both have.
 fn card_text(p: &PluginInfo) -> String {
+    match moved_from(p) {
+        Some(before) => card_text_as_is(&before),
+        None => card_text_as_is(p),
+    }
+}
+
+fn card_text_as_is(p: &PluginInfo) -> String {
     format!(
         "card {} {:?} {} {:?} {:?} on={} {} {:?}\n  controls {:?}\n  brush {:?}\n  actions {:?}\n  kinds {:?} {:?}\n  permissions {:?}\n  features {:?}\n  top {:?}\n  {:?} {:?} {}",
         p.id,
@@ -377,8 +422,10 @@ pub(crate) fn turned_on(dir: &str, on: &[&str], switches: bool) -> Arc<Plugins> 
     for name in on {
         let id = bundled_id(name);
         assert!(plugins.set_on(id.clone(), true), "{name}");
+        settled(&plugins);
         if switches {
             every_switch_on(&plugins, &id);
+            settled(&plugins);
         }
         let shown = card(&plugins, &id);
         assert!(shown.on && shown.problem.is_none(), "{name} doesn't run: {:?}", shown.problem);
@@ -432,6 +479,39 @@ fn each_plugin_the_app_comes_with_answers_as_it_did_before_version_2() {
 // ---- on the GPU
 
 /// Whether there is a step to undo.
+/// The same digests, every plugin of the app's imported by hand into a folder the app knows none of
+/// its own in, as a file from anywhere would be: the app's plugins answer by what their files hold
+/// alone, exactly as when the app adds them.
+#[test]
+fn each_plugin_the_app_comes_with_answers_the_same_imported_by_hand_as_any_file() {
+    let kept = goldens("plugin_migrate_goldens.txt");
+    let mut differ = Vec::new();
+    for (name, on, switches) in configurations() {
+        let dir = store(&format!("imported-{}", name.replace('/', "-")));
+        let plugins = Plugins::with_store(dir.clone());
+        for (file, bytes) in crate::bundled::BUNDLED {
+            assert_eq!(plugins.install(bytes.to_vec()), None, "{file}");
+        }
+        assert!(!plugins.restricted());
+        for folder in &on {
+            let id = bundled_id(folder);
+            assert!(plugins.set_on(id.clone(), true), "{folder}");
+            settled(&plugins);
+            if switches {
+                every_switch_on(&plugins, &id);
+                settled(&plugins);
+            }
+        }
+        let (sum, _) = digest(&plugins);
+        if kept.get(&name) != Some(&sum) {
+            differ.push(name.clone());
+        }
+        drop(plugins);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    assert!(differ.is_empty(), "imported by hand, these answer otherwise: {differ:?}");
+}
+
 pub(crate) fn can_undo(s: &crate::CanvasSession) -> bool {
     s.shared.lock().canvas.as_ref().is_some_and(|c| c.can_undo())
 }
@@ -517,7 +597,9 @@ fn drawn(name: &str) -> Option<String> {
     let library_before: Vec<String> = s.brush_library().into_iter().map(|set| set.name).collect();
     let id = bundled_id(name);
     assert!(plugins.set_on(id.clone(), true));
+    settled(&plugins);
     every_switch_on(&plugins, &id);
+    settled(&plugins);
     s.use_plugins(Arc::clone(&plugins));
     let _ = writeln!(log, "on {}", artwork_sum(&s, SIDE));
     // a stroke with it on
@@ -536,6 +618,8 @@ fn drawn(name: &str) -> Option<String> {
         .collect();
     for action in &mine {
         let ran = plugins.run_action(action.key.clone(), Arc::clone(&s));
+        // (a version 2 plugin's comes to it as a command, done on its thread)
+        settled(&plugins);
         let panel = plugins.panel().map(|p| format!("{p:?}"));
         let _ = writeln!(
             log,
@@ -1028,5 +1112,39 @@ fn what_drawing_costs_with_every_plugin_on() {
     println!("{}:\n{said}", this_version());
     if let Some(out) = goldens_out() {
         std::fs::write(out.join(format!("drawing-{}.txt", this_version())), &said).unwrap();
+    }
+}
+
+/// What a moved plugin's version 1 file and its version 2 file answer and list with every switch on,
+/// line by line where they differ (`--ignored --nocapture`).
+#[test]
+#[ignore]
+fn moved_plugins_line_by_line() {
+    for (name, version) in MOVED {
+        let texts: Vec<String> =
+            [moved_file(name, version), crate::bundled::BUNDLED.iter().find(|(n, _)| n == name).unwrap().1.to_vec()]
+                .into_iter()
+                .enumerate()
+                .map(|(at, bytes)| {
+                    let dir = store(&format!("line-{name}-{at}"));
+                    let plugins = Plugins::with_store(dir);
+                    assert_eq!(plugins.install(bytes), None);
+                    let id = bundled_id(name);
+                    assert!(plugins.set_on(id.clone(), true));
+                    settled(&plugins);
+                    every_switch_on(&plugins, &id);
+                    settled(&plugins);
+                    digest(&plugins).1
+                })
+                .collect();
+        for (a, b) in texts[0].lines().zip(texts[1].lines()) {
+            if a != b {
+                println!(
+                    "{name}
+  v1 {a}
+  v2 {b}"
+                );
+            }
+        }
     }
 }

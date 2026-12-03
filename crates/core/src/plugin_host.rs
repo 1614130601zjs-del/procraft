@@ -214,6 +214,10 @@ pub(crate) struct Registry {
     /// Where the action that came last came from (a pen's button), window pixels: where a ring
     /// shows.
     pub at: Option<crate::PanelPoint>,
+    /// The values of the app's own features it holds (`app.hold`, [`crate::app_values`]), by name.
+    pub held: std::collections::BTreeMap<String, serde_json::Value>,
+    /// The doors it opened (`doors.open`), in the order it opened them.
+    pub doors: Vec<crate::plugin_run::Hook>,
 }
 
 /// A timer a plugin set: when it is due, and how often after (none: once).
@@ -252,6 +256,9 @@ pub(crate) struct HostShared {
     next: AtomicU64,
     /// What it stores (`storage.*`) and its settings' values, as kept in `storage.json`.
     pub(crate) kept: Mutex<crate::plugin_api::Kept>,
+    /// Its start is done, and it is on a message now.
+    started: AtomicBool,
+    busy: AtomicBool,
 }
 
 impl std::fmt::Debug for HostShared {
@@ -280,7 +287,18 @@ impl HostShared {
             dirty: AtomicBool::new(false),
             next: AtomicU64::new(1),
             kept: Mutex::new(kept),
+            started: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
         })
+    }
+
+    /// Whether it started, and has no message waiting or on: what it does as it starts, or for
+    /// what was posted to it, is done.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn idle(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+            && !self.busy.load(Ordering::Acquire)
+            && locked(&self.queue).waiting.is_empty()
     }
 
     pub(crate) fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -390,9 +408,12 @@ impl HostShared {
                 if let Some(every) = timer.every {
                     queue.timers.push(Timer { due: now + every, ..timer });
                 }
+                // (on it from here, under the queue's lock: never idle between)
+                self.busy.store(true, Ordering::Release);
                 return Some(json!({ "type": "timer", "timer": timer.id }).to_string());
             }
             if let Some((_, text)) = queue.waiting.pop_front() {
+                self.busy.store(true, Ordering::Release);
                 return Some(text);
             }
             let wait = queue.timers.iter().map(|t| t.due.saturating_duration_since(now)).min();
@@ -531,6 +552,50 @@ fn write_bytes(caller: &mut Caller<'_, HostState>, at: i32, bytes: &[u8]) -> boo
 fn rect_on(size: (u32, u32), x: i32, y: i32, w: i32, h: i32) -> Option<(procraft_engine::geom::IRect, usize)> {
     let (rect, bytes) = crate::plugin_commands::rect_on(size, x, y, w, h)?;
     (u64::try_from(bytes / 4).ok()? <= MOST_PIXELS).then_some((rect, bytes / 4))
+}
+
+/// `procraft@1`'s functions as the copy of a plugin's code its doors go through has them: a door
+/// is called on the app's own paths (a pen's sample, a stroke, a key), so it reaches nothing of the
+/// app's. A method answers the error `refused`, the pixel and mask doors nothing; it may write to
+/// the log.
+pub(crate) fn link_door(linker: &mut Linker<crate::plugin_commands::Host>) -> Result<(), wasmi::Error> {
+    type DoorCaller<'a> = Caller<'a, crate::plugin_commands::Host>;
+    linker.func_wrap(INTERFACE_1, "call", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32| -> i32 { -1 })?;
+    linker.func_wrap(INTERFACE_1, "reply", |_: DoorCaller<'_>, _: i32| -> i32 { 0 })?;
+    linker.func_wrap(
+        INTERFACE_1,
+        "read_pixels",
+        |_: DoorCaller<'_>, _: i64, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 },
+    )?;
+    linker.func_wrap(
+        INTERFACE_1,
+        "write_pixels",
+        |_: DoorCaller<'_>, _: i64, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 },
+    )?;
+    linker.func_wrap(INTERFACE_1, "read_mask", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 {
+        0
+    })?;
+    linker.func_wrap(
+        INTERFACE_1,
+        "write_mask",
+        |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 },
+    )?;
+    linker.func_wrap(INTERFACE_1, "log", |caller: DoorCaller<'_>, level: i32, at: i32, len: i32| {
+        let memory = caller.get_export(MEMORY).and_then(wasmi::Extern::into_memory);
+        let (Some(memory), Ok(at), Ok(len)) = (memory, usize::try_from(at), usize::try_from(len)) else { return };
+        let mut bytes = vec![0_u8; len.min(4096)];
+        if memory.read(&caller, at, &mut bytes).is_err() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let id = &caller.data().owner;
+        match level {
+            2 => log::error!("plugin {id} (a door): {text}"),
+            1 => log::warn!("plugin {id} (a door): {text}"),
+            _ => log::info!("plugin {id} (a door): {text}"),
+        }
+    })?;
+    Ok(())
 }
 
 /// `procraft@1`'s functions, put in `linker`.
@@ -702,9 +767,12 @@ pub(crate) fn run(shared: Arc<HostShared>, bytes: Vec<u8>, ended: Box<dyn FnOnce
     let spawned = std::thread::Builder::new().name(name).stack_size(8 << 20).spawn(move || {
         let outcome = (|| {
             let mut running = guarded(|| Running::start(&bytes, Arc::clone(&shared)))?;
+            shared.started.store(true, Ordering::Release);
             shared.wake_if_dirty();
             while let Some(text) = shared.next_message() {
-                guarded(|| running.deliver(&text))?;
+                let delivered = guarded(|| running.deliver(&text));
+                shared.busy.store(false, Ordering::Release);
+                delivered?;
                 shared.wake_if_dirty();
             }
             running.stop();

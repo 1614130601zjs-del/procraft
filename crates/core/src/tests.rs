@@ -25945,6 +25945,8 @@ fn smooth_when_zoomed_shows_the_canvas_smoothed_at_400_percent_and_what_is_expor
     assert!(plugins.set_on(VIEW_TOOLS.to_owned(), true));
     let smooth = |on: bool| {
         assert!(plugins.set_switch(format!("{VIEW_TOOLS}.smooth_zoom"), on));
+        // (a version 2 plugin: what it holds, once it has taken the change)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(std::sync::Arc::clone(&plugins));
     };
     // what is shown, exported and picked

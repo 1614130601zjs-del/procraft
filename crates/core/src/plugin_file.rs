@@ -24,7 +24,7 @@ pub(crate) const MANIFEST: &str = "craft-extension.json";
 /// The manifest format read here: a newer one may mean anything, so it is refused.
 const SCHEMA: u64 = 1;
 /// What a plugin's code is written to, see [`crate::plugin_run`]: a newer one is refused too.
-const INTERFACE: u32 = 23;
+pub(crate) const INTERFACE: u32 = 23;
 /// The first interface with features (several plugins' worth in one, each a switch of its own).
 const FEATURES_FROM: u32 = 16;
 /// The interface filter layers came in.
@@ -229,6 +229,13 @@ pub(crate) struct Shape {
     /// The plugin it takes the place of whose set of brushes its own is (interface 19): one given
     /// before as that one's isn't given again.
     pub brushes_from: Option<String>,
+    /// What its file holds, as a SHA-256 of its manifest and every file the manifest stands for
+    /// ([`content_digest`]): the same for the file and for the plugin kept from it, and what the
+    /// app's own plugins are known by.
+    pub digest: String,
+    /// A version 2 plugin whose manifest carries a card (controls, actions, filters…, as version 1's
+    /// do): its settings are those controls, kept by the app as version 1's are.
+    pub card: bool,
 }
 
 /// One of the features of a plugin made of several (interface 16): a switch at the top of its list,
@@ -1178,7 +1185,7 @@ fn checked_control(id: &str, raw: RawControl) -> Result<PluginControl, Refusal> 
 }
 
 /// `text` as a manifest, if it holds up.
-fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
+pub(crate) fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
     if text.len() > MOST_MANIFEST {
         return Err(Refusal::TooBig);
     }
@@ -1270,6 +1277,7 @@ fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
     let controls = raw.controls.into_iter().map(|c| checked_control(&id, c)).collect::<Result<Vec<_>, _>>()?;
     // a menu of its own, setting its controls
     shape.menu = menu_of(&id, raw.menu, &keys, &controls, holds.contains(&PluginPart::Hooks), menu_under)?;
+    shape.digest = content_digest(text, None);
     if id.starts_with(OWN_PREFIX) {
         return Err(Refusal::Described);
     }
@@ -1738,6 +1746,8 @@ fn shape_of(
         features: Vec::new(),
         brushes_under,
         brushes_from,
+        digest: String::new(),
+        card: false,
     };
     shape.features = features_of(controls, &shape, actions.len())?;
     Ok((shape, menu_under))
@@ -2461,6 +2471,39 @@ pub(crate) fn read_all(dir: &Path) -> Vec<Manifest> {
 }
 
 /// SHA-256 of `data`, in lowercase hex.
+/// What a plugin's file holds, as one SHA-256: of its manifest's text, and for a version 2 plugin,
+/// whose manifest lists no files, of the list of its files the app makes (each path, size and
+/// SHA-256, in path order). A version 1 manifest lists its files' SHA-256 itself. The same for a
+/// file and for the plugin kept from it, so a plugin is known as the app's own by it alone.
+pub(crate) fn content_digest(manifest: &[u8], files: Option<&[Listed]>) -> String {
+    let Some(files) = files else { return sha256(manifest) };
+    let mut listed: Vec<&Listed> = files.iter().collect();
+    listed.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut all = Vec::with_capacity(manifest.len() + 80 * listed.len());
+    all.extend_from_slice(
+        format!(
+            "{}
+",
+            manifest.len()
+        )
+        .as_bytes(),
+    );
+    all.extend_from_slice(manifest);
+    for f in listed {
+        all.extend_from_slice(
+            format!(
+                "
+{}
+{}
+{}",
+                f.path, f.size, f.sha256
+            )
+            .as_bytes(),
+        );
+    }
+    sha256(&all)
+}
+
 pub(crate) fn sha256(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a_2f98,

@@ -169,7 +169,10 @@ fn restricted_mode_keeps_plugins_from_outside_the_app_from_running_and_lets_the_
         assert!(plugins.set_on(id.clone(), true), "{id}");
         let shown = card(&plugins, id);
         assert!(shown.on && shown.problem.is_none(), "{id}: {:?}", shown.problem);
-        assert_eq!(shown.api, 0, "{id} is a version 1 plugin, working as it did");
+        // (those moved to version 2 run as version 2 plugins)
+        let moved =
+            crate::plugin_migrate_tests::MOVED.iter().any(|(n, _)| crate::plugin_migrate_tests::bundled_id(n) == *id);
+        assert_eq!(shown.api, u32::from(moved), "{id} runs as it should");
     }
     // off: it was on, so it starts
     assert!(plugins.set_restricted(false));
@@ -439,7 +442,8 @@ fn the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_even
     assert!(plugins.set_on(EXAMPLE.into(), false));
     assert!(!runs(&plugins, EXAMPLE));
     assert!(plugins.actions_in(PluginPlace::Layers).is_empty());
-    assert!(card(&plugins, EXAMPLE).controls.is_empty());
+    // its settings stay on its card, as it last gave them, to set while it is off
+    assert_eq!(card(&plugins, EXAMPLE).controls.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

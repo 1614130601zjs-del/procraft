@@ -141,6 +141,9 @@ pub(crate) struct Hooks {
     v2: Mutex<Vec<Arc<crate::plugin_host::HostShared>>>,
     /// The events any of them subscribed to, as bits: all a change with none listening pays for.
     v2_events: AtomicU64,
+    /// Whether any of them holds a value of the app's (`app.hold`, [`crate::app_values`]): all a
+    /// feature asking pays for while none does.
+    v2_holds: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Hooks {
@@ -254,15 +257,17 @@ impl Hooks {
     /// The pick hook: whether the eyedropper reads the current layer, not the canvas as it is
     /// composited. It only asks: reading either is the app's, and it is a read like any other.
     pub(crate) fn pick_layer(&self) -> bool {
-        self.has(Hook::PickLayer)
-            && self.through(Hook::PickLayer, false, |running, said| Ok(said | running.pick_layer()?))
+        (self.has(Hook::PickLayer)
+            && self.through(Hook::PickLayer, false, |running, said| Ok(said | running.pick_layer()?)))
+            || self.held_on("eyedropper.current_layer")
     }
 
     /// The fill-by-all hook: whether ColorDrop measures what it fills on the canvas as composited
     /// (every layer seen) rather than on the current layer or the reference layer. It only asks.
     pub(crate) fn fill_all_layers(&self) -> bool {
-        self.has(Hook::FillAllLayers)
-            && self.through(Hook::FillAllLayers, false, |running, said| Ok(said | running.fill_all_layers()?))
+        (self.has(Hook::FillAllLayers)
+            && self.through(Hook::FillAllLayers, false, |running, said| Ok(said | running.fill_all_layers()?)))
+            || self.held_on("colordrop.all_layers")
     }
 
     /// The colour hook: the colour (0xRRGGBB) the interface draws `role` in, if a plugin says (the
@@ -406,15 +411,17 @@ impl Hooks {
     /// The opacity hook: whether a layer's opacity changed while it is one of several picked sets
     /// every picked layer's.
     pub(crate) fn opacity_together(&self) -> bool {
-        self.has(Hook::OpacityTogether)
-            && self.through(Hook::OpacityTogether, false, |running, said| Ok(said | running.opacity_together()?))
+        (self.has(Hook::OpacityTogether)
+            && self.through(Hook::OpacityTogether, false, |running, said| Ok(said | running.opacity_together()?)))
+            || self.held_on("layers.opacity_together")
     }
 
     /// The pin hook: whether a touch on the canvas with a panel open paints at once and leaves the
     /// panel up, rather than closing it (a tap) or fading it (a drag).
     pub(crate) fn pin_panels(&self) -> bool {
-        self.has(Hook::PinPanels)
-            && self.through(Hook::PinPanels, false, |running, said| Ok(said | running.pin_panels()?))
+        (self.has(Hook::PinPanels)
+            && self.through(Hook::PinPanels, false, |running, said| Ok(said | running.pin_panels()?)))
+            || self.held_on("panels.stay_open")
     }
 
     /// The clear hook: whether the interface keeps clear of the status bar and the screen's cutouts
@@ -427,20 +434,23 @@ impl Hooks {
     /// The undo notice hook: whether undo and redo go by without the notice naming what they took
     /// back or brought back.
     pub(crate) fn hide_undo_notice(&self) -> bool {
-        self.has(Hook::HideUndoNotice)
-            && self.through(Hook::HideUndoNotice, false, |running, said| Ok(said | running.hide_undo_notice()?))
+        (self.has(Hook::HideUndoNotice)
+            && self.through(Hook::HideUndoNotice, false, |running, said| Ok(said | running.hide_undo_notice()?)))
+            || self.held_on("notices.undo_hidden")
     }
 
     /// The radial hook: how many parts radial symmetry makes, if a plugin says (the first that
     /// does); the guide's usual eight otherwise.
     pub(crate) fn radial_segments(&self) -> Option<u32> {
-        if !self.has(Hook::RadialSegments) {
-            return None;
-        }
-        self.through(Hook::RadialSegments, None, |running, said| match said {
-            Some(n) => Ok(Some(n)),
-            None => running.radial_segments(),
-        })
+        let said = if self.has(Hook::RadialSegments) {
+            self.through(Hook::RadialSegments, None, |running, said| match said {
+                Some(n) => Ok(Some(n)),
+                None => running.radial_segments(),
+            })
+        } else {
+            None
+        };
+        said.or_else(|| self.held_whole("guide.radial_segments").and_then(|n| u32::try_from(n).ok()))
     }
 
     /// The scale hook: how big the interface shows in a window `width` × `height` points at 1. The
@@ -726,8 +736,14 @@ impl Hooks {
     /// The gesture lock's hook: whether a two-finger gesture leaves part `part` of the view (by
     /// [`GESTURE_TURN`] and [`GESTURE_FIT`]) as it is, as any plugin on it says.
     pub(crate) fn gesture_lock(&self, part: i32) -> bool {
-        self.has(Hook::GestureLock)
-            && self.through(Hook::GestureLock, false, |running, said| Ok(said || running.gesture_lock(part)?))
+        let held = match part {
+            GESTURE_TURN => "gesture.keep_turn",
+            GESTURE_FIT => "gesture.keep_fit",
+            _ => "",
+        };
+        (self.has(Hook::GestureLock)
+            && self.through(Hook::GestureLock, false, |running, said| Ok(said || running.gesture_lock(part)?)))
+            || self.held_on(held)
     }
 
     /// The view look's hook: the matrix the canvas's colours go through on the screen, each
@@ -761,10 +777,11 @@ impl Hooks {
     /// The reference windows' hook: how many Reference windows may be open at once, the most any
     /// plugin on it says (1 with none).
     pub(crate) fn reference_windows(&self) -> u32 {
+        let held = self.held_whole("reference.windows").and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
         if !self.has(Hook::ReferenceWindows) {
-            return 1;
+            return held;
         }
-        self.through(Hook::ReferenceWindows, 1, |running, most| Ok(most.max(running.reference_windows()?)))
+        self.through(Hook::ReferenceWindows, held, |running, most| Ok(most.max(running.reference_windows()?)))
     }
 
     /// The pressure hook: the pressure a stroke's sample draws with, as the plugins on it say in
@@ -844,8 +861,9 @@ impl Hooks {
     /// The smoothing hook (interface 23): whether the canvas shows smoothed between its pixels
     /// however far it is zoomed in, on the screen alone, as any plugin on it says.
     pub(crate) fn view_smooth(&self) -> bool {
-        self.has(Hook::ViewSmooth)
-            && self.through(Hook::ViewSmooth, false, |running, said| Ok(said || running.view_smooth()?))
+        (self.has(Hook::ViewSmooth)
+            && self.through(Hook::ViewSmooth, false, |running, said| Ok(said || running.view_smooth()?)))
+            || self.held_on("view.smooth")
     }
 
     /// The colour panel's hook (interface 12): whether a plugin on it says the panel does `part` of
@@ -1321,6 +1339,10 @@ impl Hooks {
         let ran = list.len() != was;
         drop(list);
         self.v2_rehook();
+        if ran {
+            // what it held goes with it
+            self.changed();
+        }
         if let (true, Some(stop)) = (ran, stop) {
             self.note_stop(&mut self.working(), host.id.clone(), stop);
         }
@@ -1328,8 +1350,31 @@ impl Hooks {
 
     /// The events the version 2 plugins subscribed to, gathered again.
     pub(crate) fn v2_rehook(&self) {
-        let bits = self.v2_list().iter().fold(0, |bits, h| bits | h.events());
+        let list = self.v2_list();
+        let bits = list.iter().fold(0, |bits, h| bits | h.events());
+        let holds = list.iter().any(|h| !h.registry().held.is_empty());
+        drop(list);
         self.v2_events.store(bits, Ordering::Relaxed);
+        self.v2_holds.store(holds, Ordering::Relaxed);
+    }
+
+    /// The value of the app's own feature `key` ([`crate::app_values`]) a version 2 plugin running
+    /// holds: the first by id that holds it. None while none does.
+    pub(crate) fn held(&self, key: &str) -> Option<serde_json::Value> {
+        if !self.v2_holds.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.v2_list().iter().find_map(|h| h.registry().held.get(key).cloned())
+    }
+
+    /// Whether a plugin holds the switch `key` on.
+    fn held_on(&self, key: &str) -> bool {
+        self.held(key).and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    /// The whole number a plugin holds `key` at.
+    fn held_whole(&self, key: &str) -> Option<i64> {
+        self.held(key).and_then(|v| v.as_i64())
     }
 
     /// Whether a version 2 plugin subscribed to `event`.
@@ -1683,6 +1728,8 @@ pub(crate) mod tests {
         for name in ANSWERING {
             assert!(plugins.set_on(id(name), true), "{name}");
         }
+        // (radial segments is a version 2 plugin: it starts on a thread of its own)
+        crate::plugin_migrate_tests::settled(&plugins);
         // each waits for its feature and its switch, and radial symmetry makes eight until its
         // slider moves
         assert_eq!(said(&hooks), ([false; 5], Some(8)));
@@ -1704,6 +1751,7 @@ pub(crate) mod tests {
             assert!(plugins.set_switch(format!("{}.{switch}", id(name)), true), "{switch}");
         }
         assert!(plugins.set_slider(format!("{}.parts", id("radial-segments")), 12.0).is_some());
+        crate::plugin_migrate_tests::settled(&plugins);
         assert_eq!(said(&hooks), ([true; 5], Some(12)));
         for name in ANSWERING {
             assert!(plugins.set_on(id(name), false), "{name}");

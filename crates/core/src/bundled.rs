@@ -73,15 +73,24 @@ mod tests {
     }
 
     /// What a plugin's packed file is made from, as `tools/pack_plugin.py` digests it: its folder,
-    /// and the plugin kit too when it is built with it.
+    /// and the plugin kit too when it is built with it, or for a version 2 plugin the SDK.
     fn source_digest(folder: &Path) -> String {
         let mine = digest(folder);
+        if is_v2(folder) {
+            let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/procraft-plugin");
+            return sha256(format!("{mine}{}", digest(&sdk)).as_bytes());
+        }
         let cargo = std::fs::read_to_string(folder.join("Cargo.toml")).unwrap_or_default();
         if cargo.contains("path = \"../kit\"") {
             sha256(format!("{mine}{}", digest(&plugins_folder().join("kit"))).as_bytes())
         } else {
             mine
         }
+    }
+
+    /// Whether `folder` is a version 2 plugin's: a manifest.json and no craft-extension.json.
+    fn is_v2(folder: &Path) -> bool {
+        folder.join(crate::plugin_v2::MANIFEST).is_file() && !folder.join("craft-extension.json").is_file()
     }
 
     #[test]
@@ -93,6 +102,16 @@ mod tests {
         for (name, bytes) in BUNDLED {
             let package = read_package(bytes).unwrap_or_else(|refusal| panic!("{name}: {refusal:?}"));
             let folder = root.join(name);
+            if is_v2(&folder) {
+                // a version 2 plugin's manifest goes in as it is, with its code
+                let text = std::fs::read(folder.join(crate::plugin_v2::MANIFEST)).unwrap();
+                assert_eq!(package.manifest_text(), text.as_slice(), "{name}'s manifest has changed: {REPACK}");
+                assert!(package.file(crate::plugin_run::MODULE).is_some(), "{name}");
+                let line = format!("{name} {}", source_digest(&folder));
+                assert!(sources.lines().any(|kept| kept == line), "plugins/{name} has changed: {REPACK}");
+                ids.push(package.manifest.id);
+                continue;
+            }
             // the manifest as packed is the folder's, with the files it lists added
             let text = std::fs::read(folder.join("craft-extension.json")).unwrap();
             let wanted: Value = serde_json::from_slice(&text).unwrap();
@@ -125,7 +144,7 @@ mod tests {
         let mut folders: Vec<String> = std::fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| root.join(name).join("craft-extension.json").is_file())
+            .filter(|name| root.join(name).join("craft-extension.json").is_file() || is_v2(&root.join(name)))
             .collect();
         folders.sort();
         let names: Vec<&str> = BUNDLED.iter().map(|(name, _)| *name).collect();

@@ -3,6 +3,13 @@
 > **New plugins: use version 2.** [`plugins/v2.md`](plugins/v2.md) describes the second plugin
 > system: full access to the app, one WebAssembly file for every platform, written in Rust with the
 > SDK in [`sdk/`](../sdk). Everything below is version 1, which goes on working unchanged.
+>
+> A version 2 plugin reaches what this page's hooks reach in two ways: the hooks that ask the plugin
+> for data or computation are its **doors** (`doors.open`, the same exports as the hook of the same
+> name, called on a copy of its code of its own), and the app's own features' values it **holds**
+> (`app.hold`: radial symmetry's segments, Reference windows, gesture locks, …). See
+> [Values of the app's own features](plugins/v2.md#values-of-the-apps-own-features) and
+> [Doors](plugins/v2.md#doors-the-app-asking-a-plugin-on-its-own-paths).
 
 A plugin is a `.procraft-plugin` file. Someone imports it on the Plugins page, and it has a card there
 with Turn on, Turn off and Remove. With none on, the app is as it always was.

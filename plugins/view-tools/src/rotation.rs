@@ -14,8 +14,8 @@ use crate::{CONTROLS, LOCK, NO_FIT, ROTATION_RESET as FEATURE, TO};
 
 /// The parts of the view the gesture lock's hook asks about: the turn, and the fit a quick pinch
 /// in makes.
-const TURN: i32 = 0;
-const FIT: i32 = 1;
+pub const TURN: i32 = 0;
+pub const FIT: i32 = 1;
 
 /// Where a canvas turned `turn` radians goes: upright, or to the right angle `nearest` it (half
 /// way between two, the one further round).
@@ -29,33 +29,13 @@ fn reset(turn: f32, nearest: bool) -> f32 {
 }
 
 /// The app's functions the `view` permission gives.
-#[cfg(target_arch = "wasm32")]
-mod view {
-    #[link(wasm_import_module = "procraft")]
-    unsafe extern "C" {
-        pub fn view_turn() -> f32;
-        pub fn turn_view(radians: f32);
-    }
-}
-
 /// Reset rotation tapped: the canvas turned as [`reset`] says.
 pub fn reset_rotation() {
-    if CONTROLS.on(FEATURE) {
-        turn_view(|turn| reset(turn, CONTROLS.on(TO)));
+    if CONTROLS.on(FEATURE)
+        && let Ok(turn) = procraft_plugin::view::turn()
+    {
+        let _ = procraft_plugin::view::set_turn(reset(turn, CONTROLS.on(TO)));
     }
-}
-
-/// The canvas turned from how far it is turned (radians) to where `to` says. Off the app (its tests
-/// on the computer) there is no canvas to turn.
-fn turn_view(to: fn(f32) -> f32) {
-    #[cfg(target_arch = "wasm32")]
-    // SAFETY: the app's own functions, as the `view` permission gives them; they take and give
-    // plain numbers
-    unsafe {
-        view::turn_view(to(view::view_turn()));
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = to;
 }
 
 /// Whether two fingers leave part `part` of the view as it is: the turn, or the fit, while its
