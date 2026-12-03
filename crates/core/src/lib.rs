@@ -318,8 +318,9 @@ pub use open_marks::{
 pub use palettes::{PaletteInfo, Palettes, colour_name};
 pub use pick::Pick;
 pub use pickers::{
-    disc_picture, disc_to_square, disc_to_square_point, harmony_wheel, p3_hsv_of, p3_hsv_to_rgb, rgb_to_p3_hsv,
-    square_to_disc, square_to_disc_point, triangle_picture, triangle_point, triangle_sv,
+    disc_picture, disc_pinch_scale, disc_pinch_settle, disc_ring_knob, disc_to_square, disc_to_square_point, disc_zoom,
+    harmony_wheel, p3_hsv_of, p3_hsv_to_rgb, rgb_to_p3_hsv, square_to_disc, square_to_disc_point, triangle_picture,
+    triangle_point, triangle_sv,
 };
 pub use plugin_canvas::{BadgeLine, PluginBadge, PluginCanvas, PluginExport, PluginKind, plugin_kind_badge};
 pub use plugin_file::read_plugin_file;

@@ -7,6 +7,7 @@
 use crate::scroll::{ScrollArea, ScrollOffset};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use procraft_core::{
     CanvasSession, ColourHistory, ColourModel, ColourPlace, HueControl, KeptColours, Palettes, Plugins, SLIDER_HUES,
@@ -1089,6 +1090,11 @@ pub struct Pickers {
     /// What a drag that started on the disc picker, or on a picker plugin's Classic, moves: the hue
     /// on a ring (true), or the rest.
     on_ring: Option<bool>,
+    /// The disc pinched open or springing back (none: at its own size, at rest).
+    disc_pinch: Option<DiscPinch>,
+    /// The colour as a press on the disc found it (put back if a second finger makes it a pinch),
+    /// and whether the press became a pinch (it picks nothing more then).
+    disc_press: Option<([f32; 3], bool)>,
     /// Classic's square for its hue (with the model it shows), and Harmony's wheel for its
     /// brightness.
     square: Option<(u32, usize, ColourModel, TextureHandle)>,
@@ -1105,10 +1111,127 @@ pub struct Pickers {
     harmony_held: Option<(u32, [f32; 3])>,
 }
 
+/// The disc picker pinched: how large its disc shows (1 its own size; the core's rule says how far
+/// a pinch takes it), the fingers' spread so far while they are down, and the spring it settles on
+/// once they lift.
+#[derive(Clone, Copy, Debug)]
+struct DiscPinch {
+    shown: f32,
+    fingers: Option<f32>,
+    target: f32,
+    speed: f32,
+    /// A touch screen's pinch (else a trackpad's, which ends once it has been still a moment).
+    touch: bool,
+    last: Instant,
+}
+
+/// How long a trackpad's pinch must be still to have ended.
+const PINCH_QUIET: Duration = Duration::from_millis(200);
+
+/// The disc's spring as a pinch lets go: about 0.3 s, half damped.
+const DISC_STIFFNESS: f32 = 438.6;
+const DISC_DAMPING: f32 = 0.5;
+
+impl DiscPinch {
+    /// A step of `dt` seconds along the spring toward its target; whether it has come to rest.
+    fn settle(&mut self, dt: f32) -> bool {
+        let damping = 2.0 * DISC_DAMPING * DISC_STIFFNESS.sqrt();
+        // a few small steps a frame keep the spring steady at any frame rate
+        let steps = (dt / 0.004).ceil().clamp(1.0, 32.0);
+        let h = dt / steps;
+        for _ in 0..steps as usize {
+            let pull = -DISC_STIFFNESS * (self.shown - self.target) - damping * self.speed;
+            self.speed += pull * h;
+            self.shown += self.speed * h;
+        }
+        let rest = (self.shown - self.target).abs() < 1e-3 && self.speed.abs() < 1e-2;
+        if rest {
+            self.shown = self.target;
+            self.speed = 0.0;
+        }
+        rest
+    }
+}
+
 impl Pickers {
+    /// The disc's scale now: pinched open it grows over the ring (1 at its own size).
+    fn disc_zoom(&self) -> f32 {
+        self.disc_pinch.map_or(1.0, |p| p.shown)
+    }
+
+    /// Two fingers pinching on the disc picker at `rect` (a touch screen's, or a trackpad's under
+    /// the pointer): the disc follows them, and once they lift springs to its own size or grown
+    /// over the ring, whichever it passed half of. A press that becomes a pinch has its colour put
+    /// back. Whether a pinch is under way.
+    fn follow_disc_pinch(&mut self, ctx: &egui::Context, rect: Rect, hsv: &mut [f32; 3]) -> bool {
+        let (touch, trackpad, pointer, dt) = ctx.input(|i| {
+            let zooms: Vec<f32> =
+                i.events.iter().filter_map(|e| if let egui::Event::Zoom(z) = e { Some(*z) } else { None }).collect();
+            let trackpad = (!zooms.is_empty()).then(|| zooms.iter().product::<f32>());
+            (i.multi_touch(), trackpad, i.pointer.hover_pos(), i.stable_dt.min(0.1))
+        });
+        let now = Instant::now();
+        let zoom = self.disc_zoom();
+        let started = |p: Option<Pos2>| p.is_some_and(|p| rect.contains(panel::in_panel(ctx, p)));
+        let (delta, by_touch) = match (touch, trackpad) {
+            (Some(t), _) if self.disc_pinch.is_some_and(|p| p.fingers.is_some()) || started(Some(t.start_pos)) => {
+                (Some(t.zoom_delta), true)
+            }
+            (None, Some(z)) if self.disc_pinch.is_some_and(|p| p.fingers.is_some()) || started(pointer) => {
+                (Some(z), false)
+            }
+            _ => (None, false),
+        };
+        if let Some(delta) = delta {
+            // a press that began picking is put back, and picks nothing more
+            if let Some((was, pinched)) = self.disc_press.as_mut()
+                && !*pinched
+            {
+                *hsv = *was;
+                *pinched = true;
+            }
+            let p = self.disc_pinch.get_or_insert(DiscPinch {
+                shown: zoom,
+                fingers: None,
+                target: zoom,
+                speed: 0.0,
+                touch: by_touch,
+                last: now,
+            });
+            let fingers = p.fingers.unwrap_or(p.shown) * delta;
+            p.fingers = Some(fingers);
+            p.shown = procraft_core::disc_pinch_scale(fingers);
+            p.speed = 0.0;
+            p.touch = by_touch;
+            p.last = now;
+            if !by_touch {
+                ctx.request_repaint_after(PINCH_QUIET);
+            }
+            return true;
+        }
+        let Some(p) = self.disc_pinch.as_mut() else { return false };
+        if let Some(fingers) = p.fingers {
+            // the fingers lifted (a trackpad's pinch still for a while): it settles
+            if !p.touch && p.last.elapsed() < PINCH_QUIET {
+                ctx.request_repaint_after(PINCH_QUIET.saturating_sub(p.last.elapsed()));
+                return true;
+            }
+            p.fingers = None;
+            p.target = procraft_core::disc_pinch_settle(fingers);
+        }
+        if p.settle(dt) {
+            if p.target <= 1.0 {
+                self.disc_pinch = None;
+            }
+        } else {
+            ctx.request_repaint();
+        }
+        false
+    }
+
     /// The disc picker in `rect` (364 square, or smaller and scaled alike): a hue ring (radii 124
     /// to 182, its hues running anticlockwise from the right) round the saturation/brightness disc
-    /// (radius 105). Returns whether it changed `hsv`.
+    /// (radius 105). Pinched open, the disc grows over the ring. Returns whether it changed `hsv`.
     pub fn disc(&mut self, ui: &Ui, hsv: &mut [f32; 3], rect: Rect) -> bool {
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
@@ -1117,9 +1240,21 @@ impl Pickers {
         let centre = rect.center();
         let before = *hsv;
         let response = ui.interact(rect, ui.scope_id().with("disc"), Sense::click_and_drag());
-        if let Some(p) = response.interact_pointer_pos() {
+        if response.is_pointer_button_down_on() {
+            self.disc_press.get_or_insert((before, false));
+        } else {
+            self.disc_press = None;
+        }
+        let pinching = self.follow_disc_pinch(&ctx, rect, hsv);
+        let zoom = self.disc_zoom();
+        // grown, the disc covers as much of the ring as it reaches; the ring keeps its size
+        // (both shrink a little together when pinched past the disc's own size)
+        let whole = zoom.min(1.0);
+        let (disc_radius, ring_inner, ring_outer) = (disc_radius * zoom, ring_inner * whole, ring_outer * whole);
+        let picks = !pinching && !self.disc_press.is_some_and(|(_, pinched)| pinched);
+        if let Some(p) = response.interact_pointer_pos().filter(|_| picks) {
             let d = p - centre;
-            let ring = *self.on_ring.get_or_insert(d.length() > (disc_radius + ring_inner) / 2.0);
+            let ring = *self.on_ring.get_or_insert(d.length() > ((disc_radius + ring_inner) / 2.0).max(disc_radius));
             if ring {
                 let turn = ((-d.y).atan2(d.x) / std::f32::consts::TAU + 1.0) % 1.0;
                 hsv[0] = self.model.ring_hue(turn);
@@ -1132,8 +1267,9 @@ impl Pickers {
         // a double-click (or double-tap) on the disc snaps the colour to the nearest of nine
         // places: the middle and eight round the edge, 45° apart
         if response.double_clicked()
+            && picks
             && let Some(p) = response.interact_pointer_pos()
-            && (p - centre).length() <= (disc_radius + ring_inner) / 2.0
+            && (p - centre).length() <= ((disc_radius + ring_inner) / 2.0).max(disc_radius)
         {
             let d = p - centre;
             *hsv = self.model.disc_snap(*hsv, [d.x / disc_radius, d.y / disc_radius]);
@@ -1148,9 +1284,12 @@ impl Pickers {
             let image = ring_image(side, ppp * k, model);
             self.ring = Some((side, model, ctx.load_texture("hue ring", image, TextureOptions::LINEAR)));
         }
-        // the disc is drawn for its hue (HSY′'s, all hues, for its linear luma)
+        // the disc is drawn for its hue (HSY′'s, all hues, for its linear luma), and as large as it
+        // is grown to once it settles there (scaled meanwhile)
         let hue_key = model.disc_key(*hsv);
-        let disc_side = (disc_radius * 2.0 * ppp).round() as usize;
+        let grown = self.disc_pinch.is_some_and(|p| p.fingers.is_none() && p.target > 1.0);
+        let drawn = if grown { DISC_RADIUS * k * procraft_core::disc_zoom() } else { DISC_RADIUS * k };
+        let disc_side = (drawn * 2.0 * ppp).round() as usize;
         if self.disc.as_ref().is_none_or(|(h, at, m, _)| *h != hue_key || *at != disc_side || *m != model) {
             let image = picture_image(&model.disc_picture(*hsv, disc_side as u32));
             self.disc =
@@ -1159,7 +1298,7 @@ impl Pickers {
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let painter = ui.painter();
         if let Some((_, _, t)) = &self.ring {
-            painter.image(t.id(), rect, uv, Color32::WHITE);
+            painter.image(t.id(), Rect::from_center_size(centre, rect.size() * whole), uv, Color32::WHITE);
         }
         if let Some((_, _, _, t)) = &self.disc {
             painter.image(
@@ -1169,12 +1308,17 @@ impl Pickers {
                 Color32::WHITE,
             );
         }
-        // the ring's knob sits on the middle of the ring, where the hue is
+        // the ring's knob sits on the middle of the ring, where the hue is, fading and shrinking as
+        // the disc covers the ring
         let turn = model.ring_turn(hsv[0]) * std::f32::consts::TAU;
         let mid = (ring_inner + ring_outer) / 2.0;
-        knob(ui, centre + vec2(turn.cos() * mid, -turn.sin() * mid), 26.2 * k, srgb(model.pure(hsv[0])));
+        let ring_knob = procraft_core::disc_ring_knob(zoom);
+        if ring_knob > 0.0 {
+            let at = centre + vec2(turn.cos() * mid, -turn.sin() * mid);
+            knob_faded(ui, at, 26.2 * k * whole * ring_knob, srgb(model.pure(hsv[0])), ring_knob);
+        }
         let [x, y] = model.disc_point(*hsv);
-        knob(ui, centre + vec2(x, y) * disc_radius, 10.75, srgb(model.to_rgb(*hsv)));
+        knob(ui, centre + vec2(x, y) * disc_radius, 10.75 * whole, srgb(model.to_rgb(*hsv)));
         *hsv != before
     }
 
@@ -2300,10 +2444,16 @@ pub(crate) fn hue_slider(ui: &Ui, rect: Rect, id: &str, hsv: &mut [f32; 3]) -> b
 
 /// A colour knob: `fill` inside a thin white ring, over a soft shadow.
 fn knob(ui: &Ui, at: Pos2, r: f32, fill: Color32) {
-    let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(0x59) };
+    knob_faded(ui, at, r, fill, 1.0);
+}
+
+/// [`knob`] at `alpha` (0..1).
+fn knob_faded(ui: &Ui, at: Pos2, r: f32, fill: Color32, alpha: f32) {
+    let shade = (0x59 as f32 * alpha).round() as u8;
+    let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(shade) };
     ui.painter().add(shadow.as_shape(Rect::from_center_size(at, vec2(r * 2.0, r * 2.0)), r));
-    ui.painter().circle_filled(at, r, fill);
-    ui.painter().circle_stroke(at, r - 0.6, egui::Stroke::new(1.2, Color32::WHITE));
+    ui.painter().circle_filled(at, r, fill.gamma_multiply(alpha));
+    ui.painter().circle_stroke(at, r - 0.6, egui::Stroke::new(1.2, Color32::WHITE.gamma_multiply(alpha)));
 }
 
 /// The hue ring, `side` pixels square (at `ppp` pixels a point), with soft edges, its hues as
@@ -2377,6 +2527,27 @@ pub fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Let go, the pinched disc springs to where it settles in about a third of a second, at any
+    /// frame rate, overshooting a little (half damped) and coming to rest exactly there.
+    #[test]
+    fn the_pinched_disc_springs_to_where_it_settles() {
+        let zoom = procraft_core::disc_zoom();
+        for dt in [1.0 / 120.0, 1.0 / 60.0, 1.0 / 30.0, 0.1] {
+            let mut p =
+                DiscPinch { shown: 1.4, fingers: None, target: zoom, speed: 0.0, touch: true, last: Instant::now() };
+            let (mut t, mut most) = (0.0f32, p.shown);
+            while !p.settle(dt) {
+                t += dt;
+                most = most.max(p.shown);
+                assert!(t < 1.5, "still moving after {t} s at {dt}");
+            }
+            assert_eq!(p.shown, zoom);
+            // at rest within 1.2 s, its swing past it under 30% of the way (a sixth for half damping)
+            assert!(t > 0.15 && t < 1.2, "settled after {t} s at {dt}");
+            assert!(most > zoom && most < zoom + (zoom - 1.4) * 0.3, "most {most} at {dt}");
+        }
+    }
 
     #[test]
     fn harmony_keeps_its_hue_and_saturation_through_black() {

@@ -1812,10 +1812,15 @@ private struct DiscPicker: View {
     /// The colour in the colour model chosen; none or HSB, the disc is HSB's own.
     var m: ModelColor?
     @Environment(\.displayScale) private var displayScale
-    /// The disc's picture for the hue it was made for.
-    @State private var disc: (hue: Float, image: UIImage)?
+    /// The disc's picture for the hue (and the size) it was made for.
+    @State private var disc: (hue: Float, side: Int, image: UIImage)?
     /// Whether the touch now held began on the ring.
     @State private var onRing: Bool?
+    /// Pinched open, the disc grows over the ring (1 its own size), and how large a pinch under way
+    /// found it; the colour as the touch found it, put back if a second finger makes it a pinch.
+    @State private var zoom: CGFloat = 1
+    @State private var pinchFrom: CGFloat?
+    @State private var pressBefore: (Float, Float, Float)?
 
     private static let ring: AngularGradient = {
         let hues = hueStops(control: .ring)
@@ -1840,10 +1845,16 @@ private struct DiscPicker: View {
         // compact, the whole picker is 240 across instead of 364
         let k: CGFloat = compact ? 240 / 364 : 1
         let across = 364 * k
-        let radius = discRadius * k
-        let inner = ringInner * k
-        let outer = ringOuter * k
-        let side = Int((radius * 2 * displayScale).rounded())
+        // pinched, the disc grows over the ring, which keeps its size (both shrink a little
+        // together when pinched past the disc's own size)
+        let whole = min(zoom, 1)
+        let radius = discRadius * k * zoom
+        let inner = ringInner * k * whole
+        let outer = ringOuter * k * whole
+        // drawn as large as it is grown to once it rests there
+        let grown = pinchFrom == nil && zoom > 1
+        let side = Int((discRadius * k * (grown ? CGFloat(discZoom()) : 1) * 2 * displayScale).rounded())
+        let ringKnob = CGFloat(discRingKnob(scale: Float(zoom)))
         let left: CGFloat = compact ? 10 : 6
         let top: CGFloat = compact ? 4 : short ? 0 : 8
         let bottom: CGFloat = compact ? 6 : short ? 3 : 17
@@ -1858,13 +1869,16 @@ private struct DiscPicker: View {
             if let picture = disc?.image {
                 context.draw(Image(uiImage: picture), in: CGRect(x: o.x - radius, y: o.y - radius, width: radius * 2, height: radius * 2))
             }
-            // the ring's knob sits on the middle of the ring, where the hue is
+            // the ring's knob sits on the middle of the ring, where the hue is, fading and shrinking
+            // as the disc covers the ring
             let turn = CGFloat(huePosition(control: .ring, hue: hue)) * 2 * .pi
-            drawKnob(&context, at: CGPoint(x: o.x + cos(turn) * mid, y: o.y - sin(turn) * mid), radius: 26.2 * k,
-                     fill: CanvasSpace.shared.color(CanvasModel.rgb(hue: hue, saturation: 1, brightness: 1)))
+            if ringKnob > 0 {
+                drawKnob(&context, at: CGPoint(x: o.x + cos(turn) * mid, y: o.y - sin(turn) * mid), radius: 26.2 * k * whole * ringKnob,
+                         fill: CanvasSpace.shared.color(CanvasModel.rgb(hue: hue, saturation: 1, brightness: 1)), opacity: ringKnob)
+            }
             let p = squareToDiscPoint(x: c.saturation * 2 - 1, y: 1 - c.brightness * 2)
             if p.count >= 2 {
-                drawKnob(&context, at: CGPoint(x: o.x + CGFloat(p[0]) * radius, y: o.y + CGFloat(p[1]) * radius), radius: 10.75,
+                drawKnob(&context, at: CGPoint(x: o.x + CGFloat(p[0]) * radius, y: o.y + CGFloat(p[1]) * radius), radius: 10.75 * whole,
                          fill: CanvasSpace.shared.color(c.rgb()))
             }
         }
@@ -1877,12 +1891,18 @@ private struct DiscPicker: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { drag in
+                    // (a pinch has the touch)
+                    if pinchFrom != nil {
+                        return
+                    }
                     // in the picker's own square (past its padding)
                     let centre = CGPoint(x: left + across / 2, y: top + across / 2)
                     let d = CGPoint(x: drag.location.x - centre.x, y: drag.location.y - centre.y)
                     if onRing == nil {
                         let start = CGPoint(x: drag.startLocation.x - centre.x, y: drag.startLocation.y - centre.y)
-                        onRing = hypot(start.x, start.y) > (radius + inner) / 2
+                        // grown, the disc covers as much of the ring as it reaches
+                        onRing = hypot(start.x, start.y) > max((discRadius * k + inner) / 2, radius)
+                        pressBefore = (c.hue, c.saturation, c.brightness)
                     }
                     if onRing == true {
                         var turn = Float(atan2(-d.y, d.x) / (2 * .pi))
@@ -1902,7 +1922,29 @@ private struct DiscPicker: View {
                         }
                     }
                 }
-                .onEnded { _ in onRing = nil }
+                .onEnded { _ in
+                    onRing = nil
+                    pressBefore = nil
+                }
+        )
+        // two fingers pinch the disc open over the ring, or back (the core's rule); the colour a
+        // first finger picked is put back
+        .simultaneousGesture(
+            MagnifyGesture()
+                .onChanged { value in
+                    if pinchFrom == nil {
+                        pinchFrom = zoom
+                        if let before = pressBefore {
+                            c.setHsv(before.0, before.1, before.2)
+                        }
+                    }
+                    zoom = CGFloat(discPinchScale(fingers: Float((pinchFrom ?? 1) * value.magnification)))
+                }
+                .onEnded { value in
+                    let target = CGFloat(discPinchSettle(fingers: Float((pinchFrom ?? 1) * value.magnification)))
+                    pinchFrom = nil
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { zoom = target }
+                }
         )
         // a double-tap on the disc snaps the colour to the nearest of nine places: the middle and
         // eight round the edge, 45° apart
@@ -1911,7 +1953,7 @@ private struct DiscPicker: View {
                 .onEnded { tap in
                     let centre = CGPoint(x: left + across / 2, y: top + across / 2)
                     let d = CGPoint(x: tap.location.x - centre.x, y: tap.location.y - centre.y)
-                    guard hypot(d.x, d.y) <= (radius + inner) / 2 else { return }
+                    guard hypot(d.x, d.y) <= max((discRadius * k + inner) / 2, radius) else { return }
                     let snapped = colourModelDiscSnap(
                         model: .hsb, h: c.hue, s: c.saturation, t: c.brightness, u: Float(d.x / radius), v: Float(d.y / radius)
                     )
@@ -1920,9 +1962,9 @@ private struct DiscPicker: View {
                     }
                 }
         )
-        .task(id: hue) {
+        .task(id: DiscPictureKey(hue: hue, side: side)) {
             // the saturation/brightness disc for the hue, with a soft edge, as the core draws it
-            if disc?.hue == hue {
+            if disc?.hue == hue, disc?.side == side {
                 return
             }
             let made = await Task.detached(priority: .userInitiated) { () -> UIImage? in
@@ -1930,26 +1972,36 @@ private struct DiscPicker: View {
                 return CanvasModel.image(ThumbnailImage(width: UInt32(side), height: UInt32(side), rgba: rgba))
             }.value
             if let made {
-                disc = (hue, made)
+                disc = (hue, side, made)
             }
         }
     }
 }
 
-/// A colour knob drawn into `context`: `fill` inside a thin white ring, over a soft shadow.
-private func drawKnob(_ context: inout GraphicsContext, at c: CGPoint, radius r: CGFloat, fill: Color) {
-    var shadowed = context
-    shadowed.addFilter(.blur(radius: 2))
-    shadowed.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r + 2, width: r * 2, height: r * 2)), with: .color(Color(argb: 0x5900_0000)))
-    context.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)), with: .color(fill))
-    let ring = r - 0.6
-    context.stroke(Path(ellipseIn: CGRect(x: c.x - ring, y: c.y - ring, width: ring * 2, height: ring * 2)), with: .color(.white), lineWidth: 1.2)
+/// What the disc's picture is made for: its hue and its size in pixels.
+private struct DiscPictureKey: Equatable {
+    let hue: Float
+    let side: Int
 }
 
-/// A picker's picture in a colour model, and what it was made for.
+/// A colour knob drawn into `context`: `fill` inside a thin white ring, over a soft shadow, at
+/// `opacity`.
+private func drawKnob(_ context: inout GraphicsContext, at c: CGPoint, radius r: CGFloat, fill: Color, opacity: CGFloat = 1) {
+    var faded = context
+    faded.opacity = opacity
+    var shadowed = faded
+    shadowed.addFilter(.blur(radius: 2))
+    shadowed.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r + 2, width: r * 2, height: r * 2)), with: .color(Color(argb: 0x5900_0000)))
+    faded.fill(Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)), with: .color(fill))
+    let ring = r - 0.6
+    faded.stroke(Path(ellipseIn: CGRect(x: c.x - ring, y: c.y - ring, width: ring * 2, height: ring * 2)), with: .color(.white), lineWidth: 1.2)
+}
+
+/// A picker's picture in a colour model, and what it was made for (and its size in pixels).
 private struct ModelPictureKey: Equatable {
     let model: ColourModel
     let key: UInt32
+    var side: Int = 0
 }
 
 /// The disc picker in another colour model, as the core works it out: the ring's hues as the model
@@ -1965,6 +2017,10 @@ private struct ModelDiscPicker: View {
     @State private var disc: (key: ModelPictureKey, image: UIImage)?
     /// Whether the touch now held began on the ring.
     @State private var onRing: Bool?
+    /// Pinched open, the disc grows over the ring, as HSB's does.
+    @State private var zoom: CGFloat = 1
+    @State private var pinchFrom: CGFloat?
+    @State private var pressBefore: [Float]?
 
     /// Each model's ring, made once.
     private static var rings: [ColourModel: AngularGradient] = [:]
@@ -1993,11 +2049,15 @@ private struct ModelDiscPicker: View {
         // compact, the whole picker is 240 across instead of 364
         let k: CGFloat = compact ? 240 / 364 : 1
         let across = 364 * k
-        let radius = discRadius * k
-        let inner = ringInner * k
-        let outer = ringOuter * k
-        let side = Int((radius * 2 * displayScale).rounded())
-        let key = ModelPictureKey(model: model, key: colourModelDiscKey(model: model, h: h, s: s, t: t))
+        // pinched, the disc grows over the ring, as HSB's does
+        let whole = min(zoom, 1)
+        let radius = discRadius * k * zoom
+        let inner = ringInner * k * whole
+        let outer = ringOuter * k * whole
+        let grown = pinchFrom == nil && zoom > 1
+        let side = Int((discRadius * k * (grown ? CGFloat(discZoom()) : 1) * 2 * displayScale).rounded())
+        let ringKnob = CGFloat(discRingKnob(scale: Float(zoom)))
+        let key = ModelPictureKey(model: model, key: colourModelDiscKey(model: model, h: h, s: s, t: t), side: side)
         let turn = CGFloat(colourModelRingTurn(model: model, hue: h)) * 2 * .pi
         let pure = colourModelPure(model: model, hue: h)
         let at = colourModelDiscPoint(model: model, h: h, s: s, t: t)
@@ -2020,11 +2080,14 @@ private struct ModelDiscPicker: View {
                 if let picture = disc?.image {
                     context.draw(Image(uiImage: picture), in: CGRect(x: o.x - radius, y: o.y - radius, width: radius * 2, height: radius * 2))
                 }
-                // the ring's knob sits on the middle of the ring, where the hue is
-                drawKnob(&context, at: CGPoint(x: o.x + cos(turn) * mid, y: o.y - sin(turn) * mid), radius: 26.2 * k,
-                         fill: CanvasSpace.shared.color(pure))
+                // the ring's knob sits on the middle of the ring, where the hue is, fading as the
+                // disc covers the ring
+                if ringKnob > 0 {
+                    drawKnob(&context, at: CGPoint(x: o.x + cos(turn) * mid, y: o.y - sin(turn) * mid), radius: 26.2 * k * whole * ringKnob,
+                             fill: CanvasSpace.shared.color(pure), opacity: ringKnob)
+                }
                 if at.count >= 2 {
-                    drawKnob(&context, at: CGPoint(x: o.x + CGFloat(at[0]) * radius, y: o.y + CGFloat(at[1]) * radius), radius: 10.75,
+                    drawKnob(&context, at: CGPoint(x: o.x + CGFloat(at[0]) * radius, y: o.y + CGFloat(at[1]) * radius), radius: 10.75 * whole,
                              fill: CanvasSpace.shared.color(current))
                 }
             }
@@ -2037,12 +2100,17 @@ private struct ModelDiscPicker: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
+                        // (a pinch has the touch)
+                        if pinchFrom != nil {
+                            return
+                        }
                         // in the picker's own square (past its padding)
                         let centre = CGPoint(x: left + across / 2, y: top + across / 2)
                         let d = CGPoint(x: drag.location.x - centre.x, y: drag.location.y - centre.y)
                         if onRing == nil {
                             let start = CGPoint(x: drag.startLocation.x - centre.x, y: drag.startLocation.y - centre.y)
-                            onRing = hypot(start.x, start.y) > (radius + inner) / 2
+                            onRing = hypot(start.x, start.y) > max((discRadius * k + inner) / 2, radius)
+                            pressBefore = m.coords()
                         }
                         let was = m.coords()
                         if onRing == true {
@@ -2055,7 +2123,28 @@ private struct ModelDiscPicker: View {
                             ))
                         }
                     }
-                    .onEnded { _ in onRing = nil }
+                    .onEnded { _ in
+                        onRing = nil
+                        pressBefore = nil
+                    }
+            )
+            // two fingers pinch the disc open over the ring, or back, as HSB's
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .onChanged { value in
+                        if pinchFrom == nil {
+                            pinchFrom = zoom
+                            if let before = pressBefore {
+                                m.set(before)
+                            }
+                        }
+                        zoom = CGFloat(discPinchScale(fingers: Float((pinchFrom ?? 1) * value.magnification)))
+                    }
+                    .onEnded { value in
+                        let target = CGFloat(discPinchSettle(fingers: Float((pinchFrom ?? 1) * value.magnification)))
+                        pinchFrom = nil
+                        withAnimation(.spring(response: 0.3, dampingFraction: 0.5)) { zoom = target }
+                    }
             )
             // a double-tap on the disc snaps the colour to the nearest of nine places: the middle
             // and eight round the edge, 45° apart
@@ -2064,7 +2153,7 @@ private struct ModelDiscPicker: View {
                     .onEnded { tap in
                         let centre = CGPoint(x: left + across / 2, y: top + across / 2)
                         let d = CGPoint(x: tap.location.x - centre.x, y: tap.location.y - centre.y)
-                        guard hypot(d.x, d.y) <= (radius + inner) / 2 else { return }
+                        guard hypot(d.x, d.y) <= max((discRadius * k + inner) / 2, radius) else { return }
                         let was = m.coords()
                         m.set(colourModelDiscSnap(
                             model: model, h: was[0], s: was[1], t: was[2], u: Float(d.x / radius), v: Float(d.y / radius)

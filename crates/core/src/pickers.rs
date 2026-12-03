@@ -271,9 +271,100 @@ pub fn triangle_picture(hue: f32, side: u32) -> Vec<u8> {
     })
 }
 
+/// How much larger the disc picker's disc grows when pinched open: to the hue ring's outer edge,
+/// covering the ring.
+pub const DISC_ZOOM: f32 = 1.736_519_3;
+
+/// [`DISC_ZOOM`], for the apps.
+#[uniffi::export]
+pub fn disc_zoom() -> f32 {
+    DISC_ZOOM
+}
+
+/// How far past [`DISC_ZOOM`] a pinch can stretch the disc, at most, and how far below its own size.
+const DISC_STRETCH_ABOVE: f32 = DISC_ZOOM * 0.1;
+const DISC_STRETCH_BELOW: f32 = 0.1;
+/// How hard the stretch past either end resists the fingers.
+const DISC_STRETCH_GIVE: f32 = 0.55;
+
+/// The disc picker's scale as a pinch on it stands at `fingers` (the fingers' spread as a share of
+/// where they began, times the scale it had then): as the fingers between its own size and
+/// [`DISC_ZOOM`], and past either end it gives ever less, never beyond a tenth of the way.
+#[uniffi::export]
+pub fn disc_pinch_scale(fingers: f32) -> f32 {
+    let f = if fingers.is_finite() { fingers } else { 1.0 };
+    // 1 - 1 / (x + 1): from nothing toward 1 as `x` grows, slower and slower
+    let eased = |past: f32, reach: f32| (1.0 - 1.0 / (past * DISC_STRETCH_GIVE / reach + 1.0)) * reach;
+    if f > DISC_ZOOM {
+        DISC_ZOOM + eased(f - DISC_ZOOM, DISC_STRETCH_ABOVE)
+    } else if f < 1.0 {
+        1.0 - eased(1.0 - f, DISC_STRETCH_BELOW)
+    } else {
+        f
+    }
+}
+
+/// Where the disc settles when a pinch on it ends at `fingers` (as [`disc_pinch_scale`] takes
+/// them): grown to [`DISC_ZOOM`] if they opened it half way or more, else back to its own size.
+#[uniffi::export]
+pub fn disc_pinch_settle(fingers: f32) -> f32 {
+    let f = if fingers.is_finite() { fingers } else { 1.0 };
+    if (f - 1.0) / (DISC_ZOOM - 1.0) >= 0.5 { DISC_ZOOM } else { 1.0 }
+}
+
+/// How the hue ring's knob shows with the disc grown to `scale`: its opacity and its size as a
+/// share of its own, both falling from 1 at the disc's own size to 0 once the disc covers the ring.
+#[uniffi::export]
+pub fn disc_ring_knob(scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 1.0 {
+        return 1.0;
+    }
+    (1.0 - (scale - 1.0) / (DISC_ZOOM - 1.0)).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pinch follows the fingers between the disc's own size and grown over the ring, gives
+    /// ever less past either (never a tenth beyond), and settles at whichever end it passed half of.
+    #[test]
+    fn the_disc_pinches_between_its_size_and_over_the_ring() {
+        // between the ends, as the fingers are
+        for f in [1.0, 1.2, 1.5, DISC_ZOOM] {
+            assert!((disc_pinch_scale(f) - f).abs() < 1e-6, "{f}");
+        }
+        // past them, less and less, toward a tenth more (of the grown size) or a tenth less
+        let mut last = DISC_ZOOM;
+        for f in [1.8, 2.0, 3.0, 6.0, 50.0] {
+            let s = disc_pinch_scale(f);
+            assert!(s > last && s < DISC_ZOOM * 1.1, "{f} gave {s}");
+            assert!(s - DISC_ZOOM < (f - DISC_ZOOM) * 0.55 + 1e-6);
+            last = s;
+        }
+        let mut last = 1.0;
+        for f in [0.95, 0.8, 0.5, 0.1, 0.0] {
+            let s = disc_pinch_scale(f);
+            assert!(s < last && s > 0.9, "{f} gave {s}");
+            last = s;
+        }
+        assert_eq!(disc_pinch_scale(f32::NAN), 1.0);
+        // let go: half way open or more, grown; less, back
+        let half = 1.0 + (DISC_ZOOM - 1.0) / 2.0;
+        assert_eq!(disc_pinch_settle(half), DISC_ZOOM);
+        assert_eq!(disc_pinch_settle(half - 0.01), 1.0);
+        assert_eq!(disc_pinch_settle(2.5), DISC_ZOOM);
+        assert_eq!(disc_pinch_settle(0.7), 1.0);
+        assert_eq!(disc_pinch_settle(f32::INFINITY), 1.0);
+        // the ring's knob fades and shrinks as the disc covers the ring
+        assert_eq!(disc_ring_knob(1.0), 1.0);
+        assert_eq!(disc_ring_knob(0.92), 1.0);
+        assert!((disc_ring_knob(half) - 0.5).abs() < 1e-5);
+        assert_eq!(disc_ring_knob(DISC_ZOOM), 0.0);
+        assert_eq!(disc_ring_knob(DISC_ZOOM * 1.05), 0.0);
+        // grown, the disc reaches the ring's outer edge (radius 105 within 182 as measured)
+        assert!((105.0 * DISC_ZOOM - 182.0).abs() < 1.0);
+    }
 
     #[test]
     fn the_triangle_takes_saturation_and_brightness_and_gives_them_back() {
