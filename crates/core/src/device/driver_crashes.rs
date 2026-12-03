@@ -58,7 +58,7 @@ pub fn gpu_last_runs(runs: Vec<EndedRun>, system: String) {
     let Some((dir, build)) = record() else {
         return log::warn!("how the last runs ended came before the GPU record's folder: not looked at");
     };
-    update_in(&dir, &build, &ended(&runs), system.trim(), Gpu::backends);
+    update_in(&dir, &build, &crate::app_log::build_commit(), &ended(&runs), system.trim(), Gpu::backends);
     // and what the layers' textures may take, by the runs that ended for their memory
     crate::memory_ceiling::update_in(&dir, &runs);
 }
@@ -456,12 +456,23 @@ fn decide(
 }
 
 /// [`decide`] on the record in `dir` (for `build`, the app's and the system's), written back if it
-/// changes.
-fn update_in(dir: &Path, build: &str, runs: &[Ended], system: &str, order: impl FnOnce() -> Vec<wgpu::Backends>) {
+/// changes. A try of Vulkan that never finished is noted first (see `start_crash`), the app built
+/// from `commit`: the start decided here no longer says it.
+fn update_in(
+    dir: &Path,
+    build: &str,
+    commit: &str,
+    runs: &[Ended],
+    system: &str,
+    order: impl Fn() -> Vec<wgpu::Backends>,
+) {
     let _writing = writing();
     let path = dir.join(RECORD);
     let saved = std::fs::read_to_string(&path).unwrap_or_default();
     let start = read(&saved);
+    if matches!(start, Some((_, Stage::Trying))) {
+        super::start_crash::crashed_if_unfinished(dir, &saved, &super::start_crash::key_of(build, commit), &order());
+    }
     let kept = after_build(&saved).lines().find_map(Crashes::parse);
     let Some(decided) = decide(start, kept, runs, system, order) else { return };
     // the pipeline a try that never finished was making, told here as the record is written
@@ -496,6 +507,32 @@ pub(super) fn vulkan_crashed(saved: &str) -> bool {
         .is_some_and(|c| c.left_vulkan && c.settled != Some(Driver::Vulkan))
 }
 
+/// Whether the record `saved` says both drivers crashed and OpenGL ES's, crashing less, was
+/// settled on (under the system it is kept for).
+pub(super) fn settled_on_opengl(saved: &str) -> bool {
+    after_build(saved).lines().find_map(Crashes::parse).is_some_and(|c| c.settled == Some(Driver::Gl))
+}
+
+/// Vulkan drew again after its driver's crash sent the app off it (see `start_crash`): the record
+/// in `dir` no longer keeps the app off Vulkan for it (its crashes still counted).
+pub(super) fn vulkan_forgiven_in(dir: &Path) {
+    let _writing = writing();
+    let path = dir.join(RECORD);
+    let saved = std::fs::read_to_string(&path).unwrap_or_default();
+    let rest = after_build(&saved);
+    let Some(mut crashes) = rest.lines().find_map(Crashes::parse) else { return };
+    if !crashes.left_vulkan {
+        return;
+    }
+    crashes.left_vulkan = false;
+    let rest: Vec<String> = rest
+        .lines()
+        .map(|line| if Crashes::parse(line).is_some() { crashes.line() } else { line.to_owned() })
+        .collect();
+    let first = saved.lines().next().unwrap_or_default().trim().to_owned();
+    write_record(&path, &first, built_by(&saved), &rest.join("\n"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{note_in, start_in};
@@ -505,6 +542,8 @@ mod tests {
     const BUILD: &str = "1795462404146 BLU/B160V/B160V:14/UP1A.231005.007/1746439500:user/release-keys";
     const SYSTEM: &str = "BLU/B160V/B160V:14/UP1A.231005.007/1746439500:user/release-keys";
     const UPDATED: &str = "BLU/B160V/B160V:14/UP1A.231005.007/1760000000:user/release-keys";
+    /// The commit the app was built from, in the tests.
+    const COMMIT: &str = "37847b53a";
 
     /// The tester's crash, as the log tells it: in the queue's submit, inside the GPU's Vulkan
     /// driver, under the Vulkan loader, called from the app.
@@ -595,7 +634,7 @@ mod tests {
     /// Hands the record in `dir` how the last runs ended, as `gpu_last_runs` does, on a device
     /// whose backends are `order`; the backend the next start begins from, and the record's crashes.
     fn start_after(dir: &Path, runs: &[EndedRun], system: &str, order: &[Backends]) -> (usize, Option<Crashes>) {
-        update_in(dir, BUILD, &ended(runs), system, || order.to_vec());
+        update_in(dir, BUILD, COMMIT, &ended(runs), system, || order.to_vec());
         let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap_or_default();
         (start_in(dir, order), after_build(&saved).lines().find_map(Crashes::parse))
     }
@@ -1009,8 +1048,9 @@ driver crashes: {crashes}, system {SYSTEM}"
             assert_eq!(start_after(&dir, &runs, SYSTEM, &VULKAN_FIRST).0, 1);
         }
         assert!(vulkan_crashed(&std::fs::read_to_string(dir.join(RECORD)).unwrap()));
-        // the app updated (the shader mended), its device made on OpenGL ES: still OpenGL ES under
-        // this system
+        // the app updated (the shader mended), its device made on OpenGL ES: the record alone still
+        // says OpenGL ES under this system (the new build's one try of Vulkan is `start_crash`'s,
+        // see the next test)
         note_in(&dir, "another build", 1, Stage::Trying);
         note_in(&dir, "another build", 1, Stage::Made);
         assert_eq!(start_after(&dir, &[closed(500), closed(400)], SYSTEM, &VULKAN_FIRST).0, 1);
@@ -1026,6 +1066,62 @@ driver crashes: {crashes}, system {SYSTEM}"
         assert_eq!(crashes.map(|c| (c.vulkan, c.gl, c.settled)), Some((2, 1, Some(Driver::Vulkan))));
         // a new system: Vulkan again
         assert_eq!(start_after(&dir, &[closed(800)], UPDATED, &VULKAN_FIRST).0, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The Pixel 8 again, as its starts go whole (`first_backend`): its Vulkan compiler's crash in
+    /// the try, counted from the system's trace, keeps it on OpenGL ES in that build; the next build
+    /// tries Vulkan once. Crashing again there, the crash is counted and the rest of that build is
+    /// on OpenGL ES; a canvas drawn there (the shader mended) keeps Vulkan from then on, the
+    /// record's crashes no longer keeping the app off it.
+    #[test]
+    fn the_pixel_8_tries_vulkan_once_in_each_build_after_its_compiler_crashed() {
+        use super::super::{noted_for, start_by_record};
+        let dir = folder("pixel8-builds");
+        let built = |installed: u64| format!("{installed} {SYSTEM}");
+        // each start: how the last runs ended handed over first, then the backend chosen
+        let start = |installed: u64, commit: &str, runs: &[EndedRun]| {
+            let build = built(installed);
+            update_in(&dir, &build, commit, &ended(runs), SYSTEM, || VULKAN_FIRST.to_vec());
+            start_by_record(Some(&(dir.clone(), build)), commit, &VULKAN_FIRST, None, false)
+        };
+        let draw = |installed: u64, commit: &str, backend: usize| {
+            for stage in [Stage::Trying, Stage::Made, Stage::Trying, Stage::Drew] {
+                noted_for(&dir, &built(installed), commit, &VULKAN_FIRST, backend, stage);
+            }
+        };
+        let crash_trying_vulkan = |installed: u64, commit: &str| {
+            noted_for(&dir, &built(installed), commit, &VULKAN_FIRST, 0, Stage::Trying);
+            super::super::making_in(&dir, "fs_liquified", "fs_liquified");
+        };
+        let saved = || std::fs::read_to_string(dir.join(RECORD)).unwrap();
+        let (a, b, c) = ("aaaaaaaa1", "bbbbbbbb2", "cccccccc3");
+        // build a: Vulkan's compiler crashes; the next start counts it and starts on OpenGL ES
+        assert_eq!(start(100, a, &[]), 0);
+        crash_trying_vulkan(100, a);
+        assert_eq!(start(100, a, &[crash(200, MALI_VULKAN_CRASH), closed(100)]), 1);
+        assert!(vulkan_crashed(&saved()));
+        draw(100, a, 1);
+        assert_eq!(start(100, a, &[closed(300), crash(200, MALI_VULKAN_CRASH)]), 1);
+        draw(100, a, 1);
+        // build b: Vulkan tried once, and crashes again: counted, the rest of b on OpenGL ES
+        assert_eq!(start(400, b, &[closed(400), closed(300), crash(200, MALI_VULKAN_CRASH)]), 0);
+        crash_trying_vulkan(400, b);
+        assert_eq!(start(400, b, &[crash(500, MALI_VULKAN_CRASH), closed(400), closed(300)]), 1);
+        let counted = after_build(&saved()).lines().find_map(Crashes::parse);
+        assert_eq!(counted.map(|c| (c.vulkan, c.gl, c.left_vulkan)), Some((2, 0, true)));
+        draw(400, b, 1);
+        assert_eq!(start(400, b, &[closed(600), crash(500, MALI_VULKAN_CRASH), closed(400)]), 1);
+        draw(400, b, 1);
+        // build c, the shader mended: tried, draws, and Vulkan is kept
+        assert_eq!(start(700, c, &[closed(700), closed(600), crash(500, MALI_VULKAN_CRASH)]), 0);
+        draw(700, c, 0);
+        let kept = after_build(&saved()).lines().find_map(Crashes::parse);
+        assert_eq!(kept.map(|c| (c.vulkan, c.left_vulkan)), Some((2, false)));
+        assert!(!vulkan_crashed(&saved()));
+        assert_eq!(start(700, c, &[closed(800), closed(700), closed(600)]), 0);
+        assert_eq!(start(900, "dddddddd4", &[closed(900), closed(800), closed(700)]), 0);
+        procraft_gpu::vulkan_crashed(false);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1053,7 +1149,7 @@ driver crashes: {crashes}, system {SYSTEM}"
         assert!(opengl_crashed(&std::fs::read_to_string(dir.join(RECORD)).unwrap()));
         // the start after (the app updated, or not): the logged run ended since
         let runs = [closed(crashed + 60_000), crash(crashed, MALI_VULKAN_CRASH), closed(crashed - 3_600_000)];
-        update_in(&dir, build, &ended(&runs), system, || VULKAN_FIRST.to_vec());
+        update_in(&dir, build, COMMIT, &ended(&runs), system, || VULKAN_FIRST.to_vec());
         let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap();
         assert_eq!(
             saved,
@@ -1066,7 +1162,7 @@ driver crashes: {crashes}, system {SYSTEM}"
         assert!(!opengl_crashed(&saved), "a Vulkan device lost may still go to OpenGL ES");
         assert_eq!(start_in(&dir, &VULKAN_FIRST), 1);
         // counted once: the same runs again change nothing
-        update_in(&dir, build, &ended(&runs), system, || VULKAN_FIRST.to_vec());
+        update_in(&dir, build, COMMIT, &ended(&runs), system, || VULKAN_FIRST.to_vec());
         assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), saved);
         // a crash told the same either way (in OpenGL ES's own library and function) stays as it was
         let dir = folder("pixel8-record-gl");
@@ -1075,7 +1171,7 @@ driver crashes: {crashes}, system {SYSTEM}"
             format!("1 drew\n{BUILD}\ndriver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 200, system {SYSTEM}"),
         )
         .unwrap();
-        update_in(&dir, BUILD, &ended(&[crash(200, GL_CRASH)]), SYSTEM, || VULKAN_FIRST.to_vec());
+        update_in(&dir, BUILD, COMMIT, &ended(&[crash(200, GL_CRASH)]), SYSTEM, || VULKAN_FIRST.to_vec());
         let saved = std::fs::read_to_string(dir.join(RECORD)).unwrap();
         assert!(
             saved.ends_with(&format!(
