@@ -431,11 +431,12 @@ pub enum Slider {
     Opacity,
 }
 
-/// What the side bar's buttons were asked: undo, redo, and the modify button tapped or held.
+/// What the side bar's buttons were asked: undo and redo (how many times this frame: held, they
+/// go on), and the modify button tapped or held.
 #[derive(Default)]
 pub struct SideTaps {
-    pub undo: bool,
-    pub redo: bool,
+    pub undo: u32,
+    pub redo: u32,
     pub modify_tapped: bool,
     pub modify_down: bool,
     /// A slider was let go or a notch saved or taken away: the brush's settings changed.
@@ -665,12 +666,13 @@ impl SideBar {
                 [(&icons::UNDO, info.can_undo, 430.5, true), (&icons::REDO, info.can_redo, 472.5, false)]
             {
                 let rect = at(5.0, y - shorter * 2.0, 40.0, 41.0);
-                let tapped = tapped_inside(ui, rect, ui.scope_id().with(("side", undo)));
-                if tapped && enabled {
+                // held, each goes on undoing or redoing until let go
+                let times = repeating(ui, rect, ui.scope_id().with(("side", undo)));
+                if times > 0 && enabled {
                     if undo {
-                        taps.undo = true;
+                        taps.undo = times;
                     } else {
-                        taps.redo = true;
+                        taps.redo = times;
                     }
                 }
                 // a 50 frame shown 36 across; turning on or off (a stroke kept, the last step
@@ -1035,6 +1037,40 @@ pub fn stamp_key(stamp: &[u8], side: usize) -> u64 {
 /// points as it taps (a small tablet makes each of its millimetres several of the screen's points),
 /// past what a click allows (6 points, and 0.8 s; held that long by touch, a click is a press and
 /// hold), so its taps on the side bar's undo and redo were lost.
+/// A button at `rect` that goes on while held (the side bar's Undo and Redo): how many times it is
+/// done this frame. A press let go soon inside it is done once as it is let go; held, it is done
+/// again as often as the shared core times it ([`procraft_core::button_repeats`]) until let go.
+fn repeating(ui: &Ui, rect: Rect, id: Id) -> u32 {
+    // (a drag too, so a press that slides stays down until it is let go: a pen's tap may slide a
+    // few points, and one slid off is none)
+    let response = ui.interact(rect, id, Sense::click_and_drag());
+    let (now, at) = ui.input(|i| (i.time, i.pointer.interact_pos()));
+    let key = id.with("held since");
+    let held = ui.data(|d| d.get_temp::<(f64, u32)>(key));
+    let down = response.is_pointer_button_down_on();
+    match held {
+        Some((since, done)) if down => {
+            let due = procraft_core::button_repeats(now - since);
+            ui.data_mut(|d| d.insert_temp(key, (since, due)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            due.saturating_sub(done)
+        }
+        None if down => {
+            ui.data_mut(|d| d.insert_temp(key, (now, 0u32)));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+            0
+        }
+        Some((since, _)) => {
+            ui.data_mut(|d| d.remove::<(f64, u32)>(key));
+            let to_local = ui.ctx().layer_transform_from_global(ui.layer_id()).unwrap_or_default();
+            let inside = at.is_some_and(|at| rect.contains(to_local * at));
+            u32::from(inside && procraft_core::button_tapped(now - since))
+        }
+        // pressed and let go between two frames
+        None => u32::from(response.clicked()),
+    }
+}
+
 pub(crate) fn tapped_inside(ui: &Ui, rect: Rect, id: Id) -> bool {
     let response = ui.interact(rect, id, Sense::click());
     let (pressed, released, at) =

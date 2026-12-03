@@ -156,6 +156,10 @@ pub struct Interface {
     named_layouts: Arc<procraft_core::NamedLayouts>,
     /// The interface is hidden (full screen).
     bars_hidden: bool,
+    /// Automatic Full Screen hid the bars (they come back after its delay; hidden by hand they
+    /// stay), and when a stroke was last laid (the input's clock, seconds).
+    auto_hid_bars: bool,
+    last_laid: f64,
     /// A layer copied or cut, to paste.
     clipboard: Option<procraft_core::ThumbnailImage>,
     /// The system's clipboard: what is copied here goes on it for other apps, and what they copy
@@ -316,6 +320,8 @@ impl Interface {
             editing_layout: false,
             bar_slides: [0.0; 4],
             bars_hidden: false,
+            auto_hid_bars: false,
+            last_laid: 0.0,
             clipboard: None,
             system_clipboard: SystemClipboard::new(is_picture),
             paste_shown: false,
@@ -581,6 +587,7 @@ impl Interface {
         self.library.after_frame(session);
         let ctx = ui.ctx();
         self.follow_held(ctx, session);
+        self.follow_auto_bars(ctx, session);
         if !typing && escape_untaken(ctx) && self.canvas_shown() && input.idle() {
             session.settle_upright();
         }
@@ -949,10 +956,10 @@ impl Interface {
             self.prefs.side_bar_centre = centre;
             self.prefs.keep();
         }
-        if taps.undo {
+        for _ in 0..taps.undo {
             self.undo(session);
         }
-        if taps.redo {
+        for _ in 0..taps.redo {
             self.redo(session);
         }
         // the modify button tapped does what Tap □ is set to (opens or closes the eyedropper at
@@ -2775,8 +2782,48 @@ impl Interface {
             return;
         }
         self.bars_hidden = !self.bars_hidden;
+        self.auto_hid_bars = false;
         if self.bars_hidden {
             self.open = None;
+        }
+    }
+
+    /// Automatic Full Screen, each frame: while a stroke is laid the bars step aside if they cover
+    /// any of the canvas; once none has been laid for the delay set they come back (the shared core
+    /// decides: [`procraft_core::auto_bars_step`]).
+    fn follow_auto_bars(&mut self, ctx: &egui::Context, session: &CanvasSession) {
+        use procraft_core::{BarsStep, GesturePurpose};
+        if !self.bars_hidden {
+            self.auto_hid_bars = false;
+        }
+        let on = self.gestures.is_on(GesturePurpose::FullScreen, "AUTO".into());
+        if !on && !self.auto_hid_bars {
+            return;
+        }
+        let painting = session.laying_stroke();
+        let now = ctx.input(|i| i.time);
+        if painting {
+            self.last_laid = now;
+        }
+        let delay = f64::from(self.gestures.delay(GesturePurpose::FullScreen));
+        let shown = !self.bars_hidden;
+        let cover = painting && shown && bars_cover_canvas(ctx, session);
+        match procraft_core::auto_bars_step(on, painting, shown, self.auto_hid_bars, cover, now - self.last_laid, delay)
+        {
+            BarsStep::Hide => {
+                self.bars_hidden = true;
+                self.auto_hid_bars = true;
+            }
+            BarsStep::Show => {
+                self.bars_hidden = false;
+                self.auto_hid_bars = false;
+            }
+            BarsStep::Stay => {}
+        }
+        // let go: looked at again once the delay has gone
+        if self.auto_hid_bars && !painting {
+            let left = (delay - (now - self.last_laid)).max(0.0) + 0.001;
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
         }
     }
 
@@ -4191,6 +4238,27 @@ fn read_insert(session: &CanvasSession, path: &std::path::Path, private: bool) -
 }
 
 /// A floating piece's name, on its tab.
+/// Whether the top bar or the side bar, where they show, cover any of the canvas on the window.
+fn bars_cover_canvas(ctx: &egui::Context, session: &CanvasSession) -> bool {
+    let info = session.info();
+    let (w, h) = (info.width as f32, info.height as f32);
+    let m = session.view_matrix();
+    let &[a, b, c, d, e, f] = m.as_slice() else { return false };
+    // the canvas's corners on the window, in points
+    let ppp = ctx.pixels_per_point().max(f32::EPSILON);
+    let corners =
+        [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| ((a * x + c * y + e) / ppp, (b * x + d * y + f) / ppp));
+    let low = |v: [f32; 4]| v.into_iter().fold(f32::INFINITY, f32::min);
+    let high = |v: [f32; 4]| v.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    let (xs, ys) = (corners.map(|p| p.0), corners.map(|p| p.1));
+    let canvas = vec![low(xs), low(ys), high(xs), high(ys)];
+    let top = ctx.content_rect().top() + crate::panel::bar_shown(ctx);
+    let side = crate::panel::side_bar_shown_at(ctx)
+        .map(|r| vec![r.left(), r.top(), r.right(), r.bottom()])
+        .unwrap_or_default();
+    procraft_core::bars_cover_canvas(canvas, top, side)
+}
+
 fn piece_title(piece: procraft_core::LayoutPiece) -> &'static str {
     use procraft_core::LayoutPiece;
     match piece {
@@ -4696,7 +4764,7 @@ mod tests {
         assert_eq!(w.steps(), (false, true));
         w.pen_slide(redo, vec2(3.0, -12.0), 3);
         assert_eq!(w.steps(), (true, false));
-        // held a second and a half
+        // held a second and a half: it goes on undoing (the one step there is)
         w.pen_slide(undo, vec2(1.0, 1.0), 90);
         assert_eq!(w.steps(), (false, true));
         // the pen moving the mouse (Windows Ink off), sliding 11 points
@@ -4706,6 +4774,31 @@ mod tests {
         w.pen_slide(undo, vec2(0.0, 40.0), 4);
         w.mouse_slide(undo, vec2(0.0, -40.0), 4);
         assert_eq!(w.steps(), (true, false));
+    }
+
+    /// The side bar's undo held goes on undoing: tapped, one step; held half a second (30 frames),
+    /// a step every 0.05 s from 0.25 s, 6 in all; let go, it stops.
+    #[test]
+    fn the_side_bar_s_undo_held_goes_on_undoing_until_let_go() {
+        let Some(mut w) = Window::open(vec2(1200.0, 800.0), false) else { return };
+        for _ in 0..10 {
+            w.stroke();
+        }
+        let (undo, _) = w.undo_redo(1.0, 1.0);
+        // a tap: one step; held 30 frames (0.5 s): 6 more; let go, none
+        w.pen_slide(undo, vec2(0.0, 0.0), 2);
+        w.pen_slide(undo, vec2(0.0, 0.0), 30);
+        for _ in 0..30 {
+            w.frame();
+        }
+        // seven steps undone (as many as can be redone), the rest of the ten strokes still there
+        assert_eq!(w.steps(), (true, true));
+        let mut undone = 0;
+        while w.steps().1 && undone < 20 {
+            w.session.redo();
+            undone += 1;
+        }
+        assert_eq!(undone, 7);
     }
 
     /// The brush's outline follows the mouse hovering over the canvas; the middle button held to

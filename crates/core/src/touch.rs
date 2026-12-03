@@ -1476,6 +1476,14 @@ impl CanvasSession {
         t.mode != Mode::Finger || t.outline_shows
     }
 
+    /// Whether touches lay a stroke now: a pen's (or a pointer's) from its start, a finger's once
+    /// it has painted alone for [`FINGER_CURSOR_MS`] (a pinch's first finger may yet turn out to
+    /// be one). Automatic Full Screen follows it ([`crate::auto_bars_step`]).
+    pub fn laying_stroke(&self) -> bool {
+        let t = self.touches();
+        t.mode == Mode::Pen || (t.mode == Mode::Finger && t.outline_shows)
+    }
+
     /// The selection tool closes: a freehand path still open is closed into the selection. With
     /// Color Fill on (`colour_fill`), what is selected is then filled with the paint colour and the
     /// selection ends with it, as one undo step that brings the selection back when undone; but a
@@ -4863,6 +4871,30 @@ mod tests {
             assert!(out.contains(&TouchCommand::Cursor { x: 100.0, y: 100.0 }), "{kind:?}: {out:?}");
             assert!(s.painting_outline_shows(), "{kind:?}");
         }
+    }
+
+    /// Automatic Full Screen follows the strokes laid: a pen's from its start, a finger's once it
+    /// has painted alone for 150 ms (none while it may yet be a pinch's first), none once lifted.
+    #[test]
+    fn a_stroke_is_laid_from_a_pens_start_and_a_lone_fingers_150_ms() {
+        let s = session();
+        assert!(!s.laying_stroke());
+        s.touch_down(1, PointerKind::Stylus, at(100.0, 100.0, 0.0));
+        assert!(s.laying_stroke());
+        s.touch_move(1, at(140.0, 100.0, 16.0));
+        assert!(s.laying_stroke());
+        s.touch_up(1, at(150.0, 100.0, 32.0));
+        assert!(!s.laying_stroke());
+        let s = session();
+        s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 1000.0));
+        assert!(!s.laying_stroke());
+        let first = (1..=30).map(|k| 8.0 * f64::from(k)).find(|&t| {
+            s.touch_move(1, at(100.0 + t as f32 * 0.5, 100.0, 1000.0 + t));
+            s.laying_stroke()
+        });
+        assert_eq!(first, Some(152.0));
+        s.touch_up(1, at(250.0, 100.0, 1300.0));
+        assert!(!s.laying_stroke());
     }
 
     #[test]

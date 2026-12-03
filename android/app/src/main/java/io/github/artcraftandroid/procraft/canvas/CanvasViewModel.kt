@@ -9982,7 +9982,65 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleBars() {
         if (!switchModes(ModeButton.Bars)) return
         barsHidden = !barsHidden
+        autoHidBars = false
         if (barsHidden) panel = Panel.NONE
+    }
+
+    /** Automatic Full Screen hid the bars (they come back after its delay; hidden by hand they stay). */
+    private var autoHidBars = false
+
+    /** When a stroke was last laid ([System.nanoTime]). */
+    private var lastLaid = 0L
+
+    /** The look, the delay after the last stroke, whether the bars come back. */
+    private var autoBarsBack: kotlinx.coroutines.Job? = null
+
+    /**
+     * Automatic Full Screen, after each touch: while a stroke is laid the bars step aside if they
+     * cover any of the canvas; once none has been laid for the delay set they come back (the shared
+     * core decides: [io.github.artcraftandroid.procraft.core.autoBarsStep]).
+     */
+    fun followAutoBars() {
+        val s = session ?: return
+        if (!barsHidden) autoHidBars = false
+        val on = gestures.isOn(GesturePurpose.FULL_SCREEN, "AUTO")
+        if (!on && !autoHidBars) return
+        val painting = s.layingStroke()
+        val now = System.nanoTime()
+        if (painting) lastLaid = now
+        val delay = gestures.delay(GesturePurpose.FULL_SCREEN).toDouble()
+        val step = io.github.artcraftandroid.procraft.core.autoBarsStep(
+            on, painting, !barsHidden, autoHidBars, painting && !barsHidden && barsCoverCanvas(), (now - lastLaid) / 1e9, delay,
+        )
+        when (step) {
+            io.github.artcraftandroid.procraft.core.BarsStep.HIDE -> {
+                barsHidden = true
+                autoHidBars = true
+            }
+            io.github.artcraftandroid.procraft.core.BarsStep.SHOW -> {
+                barsHidden = false
+                autoHidBars = false
+            }
+            io.github.artcraftandroid.procraft.core.BarsStep.STAY -> {}
+        }
+        // let go: looked at again once the delay has gone
+        autoBarsBack?.cancel()
+        if (autoHidBars && !painting) {
+            autoBarsBack = viewModelScope.launch {
+                kotlinx.coroutines.delay((delay * 1000).toLong().coerceAtLeast(0L) + 1L)
+                followAutoBars()
+            }
+        }
+    }
+
+    /** Whether the top bar or the side bar covers any of the canvas on the window. */
+    private fun barsCoverCanvas(): Boolean {
+        val (w, h) = canvasSize()
+        if (w <= 0 || h <= 0) return false
+        val corners = listOf(Offset(0f, 0f), Offset(w.toFloat(), 0f), Offset(0f, h.toFloat()), Offset(w.toFloat(), h.toFloat())).map(::canvasToWindow)
+        val box = listOf(corners.minOf { it.x }, corners.minOf { it.y }, corners.maxOf { it.x }, corners.maxOf { it.y })
+        val side = sideBarBounds?.let { listOf(it.left, it.top, it.right, it.bottom) }.orEmpty()
+        return io.github.artcraftandroid.procraft.core.barsCoverCanvas(box, io.github.artcraftandroid.procraft.ui.Pc.barShown.value * density, side)
     }
 
     /** A stroke finished: its layer's thumbnail and the undo state changed. */

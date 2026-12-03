@@ -20,6 +20,7 @@ mod animation;
 mod app_log;
 #[cfg(test)]
 mod artwork_size_tests;
+mod auto_bars;
 mod bars;
 mod big_pictures;
 #[cfg(test)]
@@ -38,6 +39,7 @@ mod brush_pictures;
 mod brush_quality_tests;
 mod brushes;
 mod bundled;
+mod button_repeat;
 mod clipboard;
 mod colour;
 mod colour_blob;
@@ -229,6 +231,7 @@ pub use animation::{
     export_fps_at, export_fps_fraction, export_fps_label, frame_rate,
 };
 pub use app_log::{build_commit, process_line};
+pub use auto_bars::{BarsStep, auto_bars_step, bars_cover_canvas};
 pub use bars::{BarHang, BarLayout, BarPlace, BarSides, EdgeCollapse, HangSide, LayoutBar, WindowEdge, bar_layout_key};
 pub use big_pictures::{big_pictures_left, wait_for_big_pictures};
 pub use blend_wheel::{
@@ -250,6 +253,7 @@ pub use brush_library::{
     drag_edge_way, prepare_brushes,
 };
 pub use brushes::{BrushInfo, BrushSetInfo, CursorLook, HoverFill, LibraryScroll, RecentBrush, brush_previews_kept};
+pub use button_repeat::{BUTTON_EVERY, BUTTON_HOLD, button_repeats, button_tapped};
 pub use clipboard::{COPY_PIXELS_A_METRE, copy_straight, picture_png, write_copy_png};
 pub use colour::{
     cmyk_profiles, color_profiles, colours_in_p3, convert_color, import_profile, is_cmyk_profile, set_profile_folder,

@@ -2509,9 +2509,75 @@ final class CanvasModel {
     func toggleBars() {
         guard switchModes(.bars) else { return }
         barsHidden.toggle()
+        autoHidBars = false
         if barsHidden {
             panel = .none
         }
+    }
+
+    /// Automatic Full Screen hid the bars (they come back after its delay; hidden by hand they
+    /// stay), when a stroke was last laid, and the look once the delay has gone.
+    @ObservationIgnored private var autoHidBars = false
+    @ObservationIgnored private var lastLaid = Date.distantPast
+    @ObservationIgnored private var autoBarsBack: DispatchWorkItem?
+
+    /// Automatic Full Screen, after each touch: while a stroke is laid the bars step aside if they
+    /// cover any of the canvas; once none has been laid for the delay set they come back (the
+    /// shared core decides: `autoBarsStep`).
+    func followAutoBars() {
+        if !barsHidden {
+            autoHidBars = false
+        }
+        let gestures = Gestures.shared
+        let on = gestures.isOn(.fullScreen, "AUTO")
+        guard on || autoHidBars else { return }
+        let painting = session.layingStroke()
+        let now = Date()
+        if painting {
+            lastLaid = now
+        }
+        let delay = Double(gestures.delay(.fullScreen))
+        let shown = !barsHidden
+        let cover = painting && shown && barsOverCanvas()
+        let step = autoBarsStep(
+            on: on, painting: painting, shown: shown, hidThem: autoHidBars, cover: cover,
+            idle: now.timeIntervalSince(lastLaid), delay: delay
+        )
+        switch step {
+        case .hide:
+            barsHidden = true
+            autoHidBars = true
+        case .show:
+            barsHidden = false
+            autoHidBars = false
+        case .stay:
+            break
+        }
+        // let go: looked at again once the delay has gone
+        autoBarsBack?.cancel()
+        if autoHidBars, !painting {
+            let back = DispatchWorkItem { [weak self] in self?.followAutoBars() }
+            autoBarsBack = back
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(delay, 0) + 0.001, execute: back)
+        }
+    }
+
+    /// Whether the top bar or the side bar covers any of the canvas on the window.
+    private func barsOverCanvas() -> Bool {
+        let info = session.info()
+        let (w, h) = (CGFloat(info.width), CGFloat(info.height))
+        let corners = [CGPoint(x: 0, y: 0), CGPoint(x: w, y: 0), CGPoint(x: 0, y: h), CGPoint(x: w, y: h)].map(canvasToWindow)
+        let xs = corners.map(\.x)
+        let ys = corners.map(\.y)
+        let canvas = [xs.min() ?? 0, ys.min() ?? 0, xs.max() ?? 0, ys.max() ?? 0].map { Float($0) }
+        // the side bar down its edge, where it is laid out
+        let points = max(pixels, 0.001)
+        let windowWidth = screenCentre.x * 2 / points
+        let fit = sideBarPlace(height: screenCentre.y * 2 / points)
+        let left = AppSettings.shared.rightHanded ? windowWidth - Pc.sideBarShown : 0
+        let tall = Pc.sideBarHeight * Look.shared.scale(.sideBar)
+        let side = [left, CGFloat(fit.top), left + Pc.sideBarShown, CGFloat(fit.top) + tall].map { Float($0) }
+        return barsCoverCanvas(canvas: canvas, top: Float(Pc.barShown), side: side)
     }
 
     func clearCurrentLayer() {

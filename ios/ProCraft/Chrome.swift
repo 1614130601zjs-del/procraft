@@ -339,6 +339,7 @@ struct SideBar: View {
             )
             .offset(x: x(sliderLeft, Pc.sliderWidth), y: opacityTrackTop)
 
+            // held, each goes on undoing or redoing until let go
             SideButton(icon: PcIcons.undo, enabled: model.canUndo) { model.undo() }
                 .offset(x: x(5, 40), y: 430.5)
             SideButton(icon: PcIcons.redo, enabled: model.canRedo) { model.redo() }
@@ -577,22 +578,61 @@ extension CanvasModel {
 /// The side bar settling into its width and place once its drag is let go.
 private let sideBarSettle = Motion.easeOut(0.15)
 
+/// A side bar button that goes on while held (Undo, Redo): a press let go soon is done once as it
+/// is let go; held, it is done again as often as the shared core times it until let go.
 private struct SideButton: View {
     let icon: PcIcon
     let enabled: Bool
     let action: () -> Void
+    @State private var press = HeldPress()
 
     var body: some View {
         // a 50 frame shown 36 across
         PcIconView(icon, size: 36, color: enabled ? Pc.sideGlyph : Pc.sideGlyphDisabled)
             .frame(width: 40, height: 41)
             .contentShape(Rectangle())
-            .onTapGesture {
-                if enabled {
-                    action()
-                }
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        guard enabled, press.since == nil else { return }
+                        let since = Date()
+                        let press = press
+                        let action = action
+                        press.since = since
+                        press.done = 0
+                        press.timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { _ in
+                            let due = buttonRepeats(held: Date().timeIntervalSince(since))
+                            while press.done < due {
+                                press.done += 1
+                                action()
+                            }
+                        }
+                    }
+                    .onEnded { value in
+                        press.timer?.invalidate()
+                        press.timer = nil
+                        guard let since = press.since else { return }
+                        press.since = nil
+                        let inside = CGRect(x: 0, y: 0, width: 40, height: 41).contains(value.location)
+                        if inside, buttonTapped(held: Date().timeIntervalSince(since)) {
+                            action()
+                        }
+                    }
+            )
+            .onDisappear {
+                press.timer?.invalidate()
+                press.timer = nil
+                press.since = nil
             }
     }
+}
+
+/// A side bar button's press under way: when it began, how many times it has repeated, and what
+/// times the repeats.
+private final class HeldPress {
+    var since: Date?
+    var done: UInt32 = 0
+    var timer: Timer?
 }
 
 /// What a slider's panel does: shown while it is dragged (`held` false), kept up when it is held

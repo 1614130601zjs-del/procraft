@@ -7,11 +7,14 @@ import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.foundation.layout.wrapContentHeight
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -96,6 +99,43 @@ internal fun overInterface(
 private fun Modifier.tap(enabled: Boolean = true, onClick: () -> Unit): Modifier = composed {
     clickable(remember { MutableInteractionSource() }, indication = null, enabled = enabled, onClick = onClick)
 }
+
+/**
+ * A press let go soon does [action] once, as it is let go; held, it does it again every twentieth
+ * of a second until let go (the shared core times it: [buttonRepeats], [buttonTapped]).
+ */
+private fun Modifier.repeating(enabled: Boolean, action: () -> Unit): Modifier = composed {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val act by rememberUpdatedState(action)
+    pointerInput(enabled) {
+        if (!enabled) return@pointerInput
+        awaitEachGesture {
+            awaitFirstDown().consume()
+            val start = System.nanoTime()
+            val held = { (System.nanoTime() - start) / 1e9 }
+            var done = 0u
+            val repeating = scope.launch {
+                while (true) {
+                    val due = io.github.artcraftandroid.procraft.core.buttonRepeats(held())
+                    while (done < due) {
+                        act()
+                        done++
+                    }
+                    delay(REPEAT_LOOK_MS)
+                }
+            }
+            val up = waitForUpOrCancellation()
+            repeating.cancel()
+            if (up != null && io.github.artcraftandroid.procraft.core.buttonTapped(held())) {
+                up.consume()
+                act()
+            }
+        }
+    }
+}
+
+/** How often a held button looks whether its next repeat is due, ms (a frame). */
+private const val REPEAT_LOOK_MS = 16L
 
 /**
  * The bar across the top of the canvas: artwork actions on the left, painting tools on the right; its
@@ -470,17 +510,18 @@ fun SideBar(
             val top = if (which == CanvasViewModel.SliderPanel.SIZE) SizeTrackTop else opacityTop
             SliderPanel(vm, which, Modifier.offset(x(SliderLeft + Pc.SliderWidth + SliderPanelGap, SliderPanelSide), top - SliderPanelRise))
         }
-        SideButton(PcIcons.Undo, "Undo", vm.canUndo, Modifier.offset(x(5.dp, 40.dp), 430.5.dp - shorter * 2)) { vm.undo() }
-        SideButton(PcIcons.Redo, "Redo", vm.canRedo, Modifier.offset(x(5.dp, 40.dp), 472.5.dp - shorter * 2)) { vm.redo() }
+        // held, each goes on undoing or redoing until let go
+        SideButton(PcIcons.Undo, "Undo", vm.canUndo, Modifier.offset(x(5.dp, 40.dp), 430.5.dp - shorter * 2), repeats = true) { vm.undo() }
+        SideButton(PcIcons.Redo, "Redo", vm.canRedo, Modifier.offset(x(5.dp, 40.dp), 472.5.dp - shorter * 2), repeats = true) { vm.redo() }
     }
 }
 
 @Composable
-private fun SideButton(icon: ImageVector, label: String, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun SideButton(icon: ImageVector, label: String, enabled: Boolean, modifier: Modifier, repeats: Boolean = false, onClick: () -> Unit) {
     // turning on or off (a stroke kept, the last step undone) fades over 0.15 s either way, linear,
     // as measured: the lit glyph over the unlit one
     val lit = androidx.compose.animation.core.animateFloatAsState(if (enabled) 1f else 0f, Motion.highlightOff(), label = "enabled").value
-    Box(modifier.size(40.dp, 41.dp).tap(enabled, onClick), contentAlignment = Alignment.Center) {
+    Box(modifier.size(40.dp, 41.dp).then(if (repeats) Modifier.repeating(enabled, onClick) else Modifier.tap(enabled, onClick)), contentAlignment = Alignment.Center) {
         // a 50 frame shown 36 across
         if (lit < 1f) Icon(icon, contentDescription = label.takeIf { lit <= 0f }, tint = Pc.SideGlyphDisabled, modifier = Modifier.requiredSize(36.dp))
         if (lit > 0f) Icon(icon, contentDescription = label, tint = Pc.SideGlyph.copy(alpha = Pc.SideGlyph.alpha * lit), modifier = Modifier.requiredSize(36.dp))

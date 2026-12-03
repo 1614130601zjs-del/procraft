@@ -337,6 +337,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             // Crop and Resize: the touch moved its frame or let it go
             TouchCommand.CropChanged -> vm.cropTouched()
         }
+        // Automatic Full Screen: the bars step aside while a stroke is laid
+        vm.followAutoBars()
     }
 
     // the shared touches' waits (a hold, a repeat, an airbrush held still), run when they run out;

@@ -1115,6 +1115,8 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
                 break
             }
         }
+        // Automatic Full Screen: the bars step aside while a stroke is laid
+        model.followAutoBars()
     }
 
     /// Back to the gallery, the artwork kept. An artwork is never left with work only in memory: one
