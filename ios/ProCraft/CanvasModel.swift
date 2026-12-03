@@ -2678,6 +2678,14 @@ final class CanvasModel {
         }
     }
 
+    /// The text layer a stroke landed on edited instead of rasterized.
+    func editCurrentText() {
+        askRasterize = false
+        if let l = layers.first(where: { $0.current }) {
+            text.edit(l)
+        }
+    }
+
     // MARK: the eyedropper
 
     /// How wide a window of the screen the eyedropper reads, in pixels (odd, so a pixel is in the

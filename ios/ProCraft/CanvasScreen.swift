@@ -428,11 +428,13 @@ struct CanvasScreen: View {
                     content: model.askRasterize ? AlertContent(
                         title: "Rasterize this text layer?",
                         message: "Its text can't be edited afterwards; you can paint on it.",
-                        action: "Rasterize",
-                        destructive: false
+                        action: "Edit Text",
+                        destructive: false,
+                        extra: "Rasterize"
                     ) : nil,
                     onCancel: { model.askRasterize = false },
-                    onAction: { model.rasterizeCurrent() }
+                    onAction: { model.editCurrentText() },
+                    onExtra: { model.rasterizeCurrent() }
                 )
             }
             // while a plugin lays the panels out, a panel may lie over a window, or a window over

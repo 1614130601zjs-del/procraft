@@ -316,19 +316,24 @@ private fun rememberKeyboardReach(): Int {
     return maxOf(ime, reach)
 }
 
-/** A stroke on a text layer: it takes paint once rasterized. */
+/** A stroke on a text layer: it takes paint once rasterized, or its text is edited instead. */
 @Composable
 fun RasterizePrompt(vm: CanvasViewModel) {
     Alert(
         if (vm.askRasterize) Unit else null,
         title = { "Rasterize this text layer?" },
         message = { "Its text can't be edited afterwards; you can paint on it." },
-        action = "Rasterize",
+        action = "Edit Text",
         destructive = false,
+        extra = "Rasterize",
+        onExtra = {
+            vm.askRasterize = false
+            vm.layers.firstOrNull { it.current }?.let(vm::rasterize)
+        },
         onCancel = { vm.askRasterize = false },
         onAction = {
             vm.askRasterize = false
-            vm.layers.firstOrNull { it.current }?.let(vm::rasterize)
+            vm.layers.firstOrNull { it.current }?.let(vm::editText)
         },
     )
 }
