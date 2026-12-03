@@ -821,7 +821,12 @@ mod tests {
     fn the_key_is_the_drawing_code_s() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut key = 0xcbf2_9ce4_8422_2325u64;
-        for path in ["../engine/src/textures.rs", "../engine/src/stock_tones.rs", "src/stand_ins.rs"] {
+        for path in [
+            "../engine/src/textures.rs",
+            "../engine/src/stock_tones.rs",
+            "../engine/src/stock_spectra.rs",
+            "src/stand_ins.rs",
+        ] {
             let text = std::fs::read(root.join(path)).unwrap();
             for byte in path.bytes().chain(text.into_iter().filter(|&b| b != b'\r')) {
                 key = (key ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);

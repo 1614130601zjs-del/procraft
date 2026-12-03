@@ -259,7 +259,18 @@ pub(crate) fn drawn_grain(s: &StandIn) -> (Option<u32>, Option<Source>) {
         pixels
     };
     let tones = textures::stock_grain_tones_of(key);
-    let source = if textures::drawn_by_octaves(i)
+    let source = if let Some(marks) = textures::stock_grain_marks_of(key) {
+        // a grain of separate marks: marks of ours, as many, as big, as soft and as evenly spaced
+        // as the stock image's, tiled at its own proportions (a big picture too, as big as it)
+        let most = sharpest(Some(marks.width.round() as usize));
+        Some(drawn(GRAIN, s, most, move |side| Some(invert(textures::marks_grain_at(&marks, side)))))
+    } else if let (Some(spectrum), Some(tones)) = (textures::spectral_stand_in(key), tones) {
+        // a grain whose spectrum was measured: noise of ours as strong at each size and way as the
+        // stock image is, with its tones, tiled at that image's own proportions (a big picture too,
+        // as big as the image, as far as it was measured)
+        let most = sharpest(Some(spectrum.width.round() as usize)).min(spectrum.side.max(TEXTURE_SIZE));
+        Some(drawn(GRAIN, s, most, move |side| Some(invert(textures::spectral_grain_at(&spectrum, &tones, side)))))
+    } else if textures::drawn_by_octaves(i)
         && let (Some((width, octaves)), Some(tones)) = (textures::stock_grain_octaves_of(key), tones)
     {
         // a paper or a wash: noise as strong at each size as the stock image is, with its tones
@@ -371,6 +382,78 @@ mod tests {
         }
     }
 
+    /// A stock grain whose spectrum or marks were measured stands in as noise or marks drawn from
+    /// them, tiled at the stock image's own proportions: fixed to the canvas, as wide as the image
+    /// times the file's scale over root two (as a brush file's own image is); moving, read as the
+    /// image is, stamp by stamp. Its big picture is as big as the image (as far as its spectrum was
+    /// measured), and it is the grain the engine draws, inverted for a brush that inverts it.
+    #[test]
+    fn a_grain_with_measured_spectrum_or_marks_stands_in_at_the_stock_image_s_proportions() {
+        use procraft_engine::brush::GrainMode;
+        let sets = crate::stock_library::shipped();
+        let (mut fixed, mut moving, mut marked) = (0, 0, 0);
+        for b in sets[crate::stock_library::LEGACY_SETS..].iter().flat_map(|s| &s.brushes) {
+            let Some(source) = &b.grain.source else { continue };
+            let Some(key) = source.stand_in_for else { continue };
+            let Some(width) = textures::measured_stand_in_width(key) else { continue };
+            assert!(b.grain.image.is_some(), "{}", b.name);
+            if b.grain.mode == GrainMode::Moving {
+                assert!((b.grain_tile() - b.grain.scale).abs() <= 1e-3 * b.grain.scale.max(1.0), "{}", b.name);
+                moving += 1;
+            } else {
+                let tile = width * b.grain.file_scale() / std::f32::consts::SQRT_2;
+                assert!(
+                    (b.grain_tile() - tile).abs() <= 1e-3 * tile.max(1.0),
+                    "{}: {} against {tile}",
+                    b.name,
+                    b.grain_tile()
+                );
+                fixed += 1;
+            }
+            let most = match textures::stock_grain_marks_of(key) {
+                Some(_) => {
+                    marked += 1;
+                    sharpest(Some(width.round() as usize))
+                }
+                None => {
+                    let side = textures::spectral_stand_in(key).map_or(TEXTURE_SIZE, |s| s.side);
+                    sharpest(Some(width.round() as usize)).min(side.max(TEXTURE_SIZE))
+                }
+            };
+            assert_eq!(source.pixels.most_side(), most, "{}", b.name);
+        }
+        assert!(fixed > 20 && moving > 20 && marked > 0, "{fixed} fixed, {moving} moving, {marked} as marks");
+        // drawn as the engine draws it, inverted for a brush that inverts it
+        let first = |marks: bool| {
+            crate::stock_brushes::SETS
+                .iter()
+                .flat_map(|set| set.brushes)
+                .filter_map(|b| b.grain)
+                .find(|s| {
+                    matches!(s.pick, Pick::Ours(Some(_)))
+                        && textures::stock_grain_marks_of(s.key).is_some() == marks
+                        && textures::measured_stand_in_width(s.key).is_some()
+                })
+                .unwrap()
+                .key
+        };
+        let key = first(false);
+        let (spectrum, tones) =
+            (textures::spectral_stand_in(key).unwrap(), textures::stock_grain_tones_of(key).unwrap());
+        let spectral = textures::spectral_grain_at(&spectrum, &tones, TEXTURE_SIZE);
+        let key_of_marks = first(true);
+        let marks = textures::marks_grain_at(&textures::stock_grain_marks_of(key_of_marks).unwrap(), TEXTURE_SIZE);
+        for (key, want) in [(key, spectral), (key_of_marks, marks)] {
+            for inverted in [false, true] {
+                let s = StandIn { pick: Pick::Ours(Some(textures::grain::MOTTLED)), key, inverted };
+                let (_, source) = drawn_grain(&s);
+                let got = source.unwrap().pixels.shared();
+                let flipped: Vec<u8> = want.iter().map(|&v| if inverted { 255 - v } else { v }).collect();
+                assert!(*got == flipped, "{key:016x} inverted {inverted}");
+            }
+        }
+    }
+
     /// A stand-in's big picture is the power of two nearest the stock image's side: as near to it
     /// as can be, a little bigger or a little smaller.
     #[test]
@@ -381,5 +464,68 @@ mod tests {
         // no bigger than ours are drawn, and the most for one not known
         assert_eq!(at(4096), textures::SHARPEST);
         assert_eq!(sharpest(None), textures::SHARPEST);
+    }
+
+    /// Every stock stand-in's picture, for looking at them beside what they stand in for:
+    /// `<shape|grain>-<id>.png` at the size brushes hold and `<...>-big.png` at its big picture's side
+    /// (at most `DUMP_BIG`, 1024 unless given), and `stand_ins.tsv`, a line for each brush (and
+    /// second) with each picture it draws, the stock image it stands in for and, for a grain, its
+    /// tile. `PROCRAFT_DUMP=dir cargo test -p procraft-core dump_stand_ins -- --ignored`
+    #[test]
+    #[ignore]
+    fn dump_stand_ins() {
+        let Ok(dir) = std::env::var("PROCRAFT_DUMP") else { return };
+        let big: usize = std::env::var("DUMP_BIG").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        let grey = |pixels: &[u8], side: usize| {
+            let rgba: Vec<u8> = pixels.iter().flat_map(|&v| [v, v, v, 255]).collect();
+            crate::project::rgba_png(side as u32, side as u32, &rgba)
+        };
+        let mut written = std::collections::HashSet::new();
+        let mut rows =
+            String::from("brush\tpart\tkind\tid\tstock\tindex\tmode\tscale\ttile\tfile_scale\tbig\tinverted\n");
+        let sets = crate::stock_library::shipped();
+        for (set, stock) in sets[crate::stock_library::LEGACY_SETS..].iter().zip(crate::stock_brushes::SETS) {
+            for (first, kept) in set.brushes.iter().zip(stock.brushes) {
+                let parts = std::iter::once(("first", first, kept));
+                let seconds = first.secondary.as_deref().zip(kept.second).map(|(s, k)| ("second", s, k));
+                for (part, b, k) in parts.chain(seconds) {
+                    let looks = [
+                        ("shape", &b.shape.source, b.shape.image, k.shape),
+                        ("grain", &b.grain.source, b.grain.image, k.grain),
+                    ];
+                    for (kind, source, index, stand_in) in looks {
+                        let Some(source) = source else { continue };
+                        let side = source.pixels.most_side().min(big);
+                        if written.insert((kind, source.id)) {
+                            let pixels = source.pixels.shared();
+                            std::fs::write(format!("{dir}/{kind}-{:016x}.png", source.id), grey(&pixels, 256)).unwrap();
+                            if side > 256
+                                && let Some(sharper) = source.pixels.sharper(side)
+                            {
+                                std::fs::write(
+                                    format!("{dir}/{kind}-{:016x}-big.png", source.id),
+                                    grey(&sharper, side),
+                                )
+                                .unwrap();
+                            }
+                        }
+                        let (mode, scale, tile, file_scale) = if kind == "grain" {
+                            (format!("{:?}", b.grain.mode), b.grain.scale, b.grain_tile(), b.grain.file_scale())
+                        } else {
+                            (String::new(), 0.0, 0.0, 0.0)
+                        };
+                        rows += &format!(
+                            "{}\t{part}\t{kind}\t{:016x}\t{:016x}\t{}\t{mode}\t{scale}\t{tile}\t{file_scale}\t{side}\t{}\n",
+                            b.name,
+                            source.id,
+                            source.stand_in_for.unwrap_or(0),
+                            index.map_or(-1, i64::from),
+                            stand_in.is_some_and(|s| s.inverted),
+                        );
+                    }
+                }
+            }
+        }
+        std::fs::write(format!("{dir}/stand_ins.tsv"), rows).unwrap();
     }
 }

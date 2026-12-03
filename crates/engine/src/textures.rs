@@ -1010,6 +1010,402 @@ pub fn octave_grain_at(amplitudes: &[f32; OCTAVES], tones: &[u8; 9], side: usize
     ranked(raw, &spread)
 }
 
+/// How many half octaves of size a stock grain's spectrum is measured in (see
+/// [`stock_grain_spectrum_of`]): from a cycle across the image up to 1024.
+pub const SPECTRUM_BANDS: usize = 20;
+
+/// How many ways round a stock grain's spectrum is measured in: across, the falling diagonal,
+/// down and the rising one (0, 45, 90 and 135 degrees; a grain's power is the same both ways along
+/// each).
+pub const SPECTRUM_WAYS: usize = 4;
+
+/// How many of its sharpest repeats a stock grain's spectrum holds, at most.
+pub const SPECTRUM_PEAKS: usize = 8;
+
+/// How strong a stock grain's texture is at each size and way, as measured (see
+/// [`stock_grain_spectrum_of`]): numbers only, from which [`spectral_grain_at`] draws noise of its
+/// own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spectrum {
+    /// The stock image's width, pixels (its tile goes by it, as a brush file's own image's does).
+    pub width: f32,
+    /// The side it was measured at (a power of two): it holds nothing finer than half of it.
+    pub side: usize,
+    /// The seed of the phases [`spectral_grain_at`] gives each frequency.
+    pub seed: u32,
+    /// The strength of each half octave (coarsest first; band `b` from 2^(b/2) to 2^((b+1)/2)
+    /// cycles across) at each way, as a share of the strongest.
+    pub amplitudes: [[f32; SPECTRUM_WAYS]; SPECTRUM_BANDS],
+    /// Its sharpest repeats (a weave's threads, a ribbing): each a frequency (cycles across and
+    /// down) far stronger than the rest of its half octave, and its strength, on the same scale.
+    pub peaks: [(i32, i32, f32); SPECTRUM_PEAKS],
+    /// Its tones (at [`TONE_SHARES`]) at the side it was measured at, where the stock tables keep
+    /// them at [`TEXTURE_SIZE`]: a big picture of it takes those of its own size.
+    pub tones: [u8; 9],
+}
+
+/// How strong the stock grain whose measurements are kept under `key` is at each size and way, if
+/// it is one whose stand-in is drawn by it (see [`spectral_grain_at`]).
+pub fn stock_grain_spectrum_of(key: u64) -> Option<Spectrum> {
+    let [width, side, seed, rest @ ..] = stock_tones(crate::stock_spectra::STOCK_GRAIN_SPECTRA, key)?;
+    let (bands, rest) = rest.split_at(SPECTRUM_BANDS * SPECTRUM_WAYS);
+    let (repeats, measured_tones) = rest.split_at(3 * SPECTRUM_PEAKS);
+    let share = |m: u16| f32::from(m) / f32::from(u16::MAX);
+    let mut amplitudes = [[0.0; SPECTRUM_WAYS]; SPECTRUM_BANDS];
+    for (band, measured) in amplitudes.iter_mut().zip(bands.as_chunks::<SPECTRUM_WAYS>().0) {
+        for (a, &m) in band.iter_mut().zip(measured) {
+            *a = share(m);
+        }
+    }
+    let mut peaks = [(0, 0, 0.0); SPECTRUM_PEAKS];
+    for (peak, &[across, down, strength]) in peaks.iter_mut().zip(repeats.as_chunks::<3>().0) {
+        *peak = (i32::from(across) - 32768, i32::from(down) - 32768, share(strength));
+    }
+    let mut tones = [0u8; 9];
+    for (tone, &m) in tones.iter_mut().zip(measured_tones) {
+        *tone = u8::try_from(m).unwrap_or(u8::MAX);
+    }
+    Some(Spectrum { width: f32::from(width), side: usize::from(side), seed: u32::from(seed), amplitudes, peaks, tones })
+}
+
+/// The spectrum the stand-in for the stock grain under `key` is drawn from, where it is drawn so:
+/// one whose spectrum and tones were both measured (see [`spectral_grain_at`]). Such a stand-in is
+/// tiled as the stock image would be, at its own proportions.
+pub fn spectral_stand_in(key: u64) -> Option<Spectrum> {
+    stock_grain_tones_of(key).and(stock_grain_spectrum_of(key))
+}
+
+impl Spectrum {
+    /// The strength at the frequency `kx`, `ky` (cycles across the tile): between the half octaves'
+    /// and the ways' middles, eased straight across both; none under a cycle across or finer than
+    /// it was measured.
+    fn at(&self, kx: f32, ky: f32) -> f32 {
+        let r = kx.hypot(ky);
+        if r < 1.0 || r > (self.side / 2) as f32 {
+            return 0.0;
+        }
+        let last = (SPECTRUM_BANDS - 1) as f32;
+        let along = (2.0 * r.log2() - 0.5).clamp(0.0, last);
+        let (b0, fb) = (along.floor(), along - along.floor());
+        let b1 = (b0 + 1.0).min(last);
+        let way = ky.atan2(kx).to_degrees().rem_euclid(180.0) / 45.0;
+        let (d0, fd) = (way.floor(), way - way.floor());
+        let ways = SPECTRUM_WAYS as f32;
+        let (d0, d1) = (d0.rem_euclid(ways), (d0 + 1.0).rem_euclid(ways));
+        let a = |b: f32, d: f32| {
+            self.amplitudes.get(b as usize).and_then(|band| band.get(d as usize)).copied().unwrap_or(0.0)
+        };
+        let near = a(b0, d0) * (1.0 - fd) + a(b0, d1) * fd;
+        let far = a(b1, d0) * (1.0 - fd) + a(b1, d1) * fd;
+        near * (1.0 - fb) + far * fb
+    }
+
+    /// The tones at `side`: those the stock tables keep (`small`, at [`TEXTURE_SIZE`]), going over
+    /// to those at the side it was measured at by the sides' logarithms (a picture's finer detail
+    /// spreads its values further).
+    fn tones_at(&self, small: &[u8; 9], side: usize) -> [u8; 9] {
+        let (least, most) = ((TEXTURE_SIZE as f32).log2(), (self.side.max(1) as f32).log2());
+        if most <= least {
+            return *small;
+        }
+        let t = (((side.max(1) as f32).log2() - least) / (most - least)).clamp(0.0, 1.0);
+        let mut out = *small;
+        for (o, &big) in out.iter_mut().zip(&self.tones) {
+            *o = (f32::from(*o) + (f32::from(big) - f32::from(*o)) * t).round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    }
+}
+
+/// A grain drawn from `spectrum` (a stock grain's, see [`stock_grain_spectrum_of`]) `side` pixels
+/// across (a power of two from [`TEXTURE_SIZE`] up to [`SHARPEST`]), tiling, its values then moved
+/// onto `tones` (that grain's, at [`TONE_SHARES`], at [`TEXTURE_SIZE`]; bigger, going over to the
+/// spectrum's own) keeping their order: each frequency as strong as the spectrum says at its size
+/// and way (its sharpest repeats as strong as they are), at a phase of its own at random, so that it
+/// has the stock grain's texture (as coarse, as streaked, as fine, its threads as far apart) and
+/// none of its picture. Bigger, it is the same tile sharper: the same frequencies at the same
+/// phases, and the finer ones the spectrum holds on them.
+pub fn spectral_grain_at(spectrum: &Spectrum, tones: &[u8; 9], side: usize) -> Vec<u8> {
+    let n = side.max(2).next_power_of_two();
+    let wave = |i: usize| if i < n / 2 { i as f32 } else { i as f32 - n as f32 };
+    // each frequency's strength at its phase, a row of them to a core at a time
+    let mut re = vec![0.0f32; n * n];
+    let mut im = vec![0.0f32; n * n];
+    let rows = n.div_ceil(crate::par::cores());
+    std::thread::scope(|s| {
+        for (band, (re, im)) in re.chunks_mut(rows * n).zip(im.chunks_mut(rows * n)).enumerate() {
+            crate::par::beside(s, move || {
+                for (k, (re, im)) in re.iter_mut().zip(im.iter_mut()).enumerate() {
+                    let (kx, ky) = (wave(k % n), wave(band * rows + k / n));
+                    let a = spectrum.at(kx, ky);
+                    if a > 0.0 {
+                        let phase = TAU * hash(kx as i32, ky as i32, spectrum.seed);
+                        (*re, *im) = (a * phase.cos(), a * phase.sin());
+                    }
+                }
+            });
+        }
+    });
+    // the repeats, each way (a frequency too fine for the side left out)
+    for &(across, down, strength) in &spectrum.peaks {
+        let reach = across.unsigned_abs().max(down.unsigned_abs()) as usize;
+        if strength <= 0.0 || reach >= n / 2 {
+            continue;
+        }
+        for (kx, ky) in [(across, down), (-across, -down)] {
+            let at = ky.rem_euclid(n as i32) as usize * n + kx.rem_euclid(n as i32) as usize;
+            let phase = TAU * hash(kx, ky, spectrum.seed);
+            if let (Some(re), Some(im)) = (re.get_mut(at), im.get_mut(at)) {
+                (*re, *im) = (strength * phase.cos(), strength * phase.sin());
+            }
+        }
+    }
+    inverse_fft_2d(&mut re, &mut im, n);
+    drop(im);
+    let tones = spectrum.tones_at(tones, n);
+    let spread: Vec<(f32, f32)> = tones.iter().zip(TONE_SHARES).map(|(&t, s)| (f32::from(t) / 255.0, s)).collect();
+    ranked(re, &spread)
+}
+
+/// A stock grain of separate marks (dots, rods, flecks) as measured (see
+/// [`stock_grain_marks_of`]): numbers only, from which [`marks_grain_at`] scatters marks of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Marks {
+    /// The stock image's width, pixels (its tile goes by it, as a brush file's own image's does).
+    pub width: f32,
+    /// The seed the marks are scattered by.
+    pub seed: u32,
+    /// How many marks lie in the tile.
+    pub count: u32,
+    /// Their median width, as a share of the tile, and the spread of its logarithm.
+    pub mark_width: f32,
+    pub width_spread: f32,
+    /// Their median length over width, and the spread of its logarithm.
+    pub elongation: f32,
+    pub elongation_spread: f32,
+    /// The way they lie (radians from across), and how far they keep to it (none: any way).
+    pub way: f32,
+    pub keeping: f32,
+    /// How soft their edges are: the ramp from none to full, as a share of their width.
+    pub soft: f32,
+    /// How evenly they are spaced: the mean distance from each to its nearest over a random
+    /// scatter's (one for a random scatter, more for marks kept apart).
+    pub even: f32,
+    /// The level of the marks and of what lies between them, 0..1.
+    pub mark: f32,
+    pub between: f32,
+}
+
+/// The marks of the stock grain whose measurements are kept under `key`, if its stand-in is drawn
+/// as marks (see [`marks_grain_at`]).
+pub fn stock_grain_marks_of(key: u64) -> Option<Marks> {
+    let [
+        width,
+        seed,
+        count,
+        mark_width,
+        width_spread,
+        elongation,
+        elongation_spread,
+        way,
+        keeping,
+        soft,
+        even,
+        mark,
+        between,
+    ] = stock_tones(crate::stock_spectra::STOCK_GRAIN_MARKS, key)?;
+    let thousandths = |v: u16| f32::from(v) / 1000.0;
+    let share = |v: u16| f32::from(v) / f32::from(u16::MAX);
+    Some(Marks {
+        width: f32::from(width),
+        seed: u32::from(seed),
+        count: u32::from(count),
+        mark_width: share(mark_width),
+        width_spread: thousandths(width_spread),
+        elongation: thousandths(elongation).max(1.0),
+        elongation_spread: thousandths(elongation_spread),
+        way: (f32::from(way) / 100.0).to_radians(),
+        keeping: thousandths(keeping).clamp(0.0, 1.0),
+        soft: thousandths(soft),
+        even: thousandths(even),
+        mark: share(mark),
+        between: share(between),
+    })
+}
+
+/// The width of the stock image under `key`, where its stand-in is drawn from its measurements at
+/// its own proportions (as marks, see [`marks_grain_at`], or from its spectrum, see
+/// [`spectral_stand_in`]): such a stand-in is tiled as the stock image would be.
+pub fn measured_stand_in_width(key: u64) -> Option<f32> {
+    stock_grain_marks_of(key).map(|m| m.width).or_else(|| spectral_stand_in(key).map(|s| s.width))
+}
+
+/// How far apart marks spaced as evenly as [`Marks::even`] says are kept at least, for each step
+/// of it past a random scatter's, as a share of the spacing of as many on a square lattice.
+const MARKS_EVEN_TO_APART: f32 = 0.9;
+
+/// A normal deviate for mark `i`'s `k`th number (Box and Muller, from two of [`hash`]'s).
+fn normal_of(i: i32, k: i32, seed: u32) -> f32 {
+    let u1 = hash(i, k, seed).max(1e-7);
+    let u2 = hash(i, k + 1, seed);
+    (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
+}
+
+/// `marks` scattered over the tile: each as its middle (shares of the tile), its half length and half
+/// width (between its ends' middles; shares) and the way it lies (radians). Places are tried at
+/// random, each kept as far from those before as the marks' evenness asks (on a grid of cells, the
+/// tile wrapping round), as many as the count or as many as fit in forty tries a mark.
+fn scattered(marks: &Marks) -> Vec<(f32, f32, f32, f32, f32)> {
+    let count = marks.count as usize;
+    let spacing = 1.0 / (count.max(1) as f32).sqrt();
+    let apart = spacing * MARKS_EVEN_TO_APART * (marks.even - 1.0).max(0.0);
+    let cells = if apart > 0.0 { ((1.0 / apart) as usize).clamp(1, 4096) } else { 1 };
+    let mut grid: Vec<Vec<(f32, f32)>> = vec![Vec::new(); cells * cells];
+    let mut out = Vec::with_capacity(count);
+    let mut tries: i32 = 0;
+    let most_tries = i32::try_from(count.saturating_mul(40)).unwrap_or(i32::MAX);
+    while out.len() < count && tries < most_tries {
+        let (x, y) = (hash(tries, 1, marks.seed), hash(tries, 2, marks.seed));
+        tries += 1;
+        if apart > 0.0 {
+            let cell = |v: f32| ((v * cells as f32) as usize).min(cells - 1);
+            let (ci, cj) = (cell(x), cell(y));
+            let near = (0..9).any(|k| {
+                let (i, j) = ((ci + cells + k % 3 - 1) % cells, (cj + cells + k / 3 - 1) % cells);
+                grid.get(j * cells + i).is_some_and(|points| {
+                    points.iter().any(|&(px, py)| {
+                        let (dx, dy) = (x - px - (x - px).round(), y - py - (y - py).round());
+                        dx * dx + dy * dy < apart * apart
+                    })
+                })
+            });
+            if near {
+                continue;
+            }
+            if let Some(points) = grid.get_mut(cj * cells + ci) {
+                points.push((x, y));
+            }
+        }
+        let i = out.len() as i32;
+        let w = marks.mark_width * (marks.width_spread * normal_of(i, 20, marks.seed)).exp();
+        let long = w * (marks.elongation * (marks.elongation_spread * normal_of(i, 10, marks.seed)).exp()).max(1.0);
+        let way = if marks.keeping > 0.0 {
+            marks.way + (1.0 - marks.keeping) * FRAC_PI_2 * (2.0 * hash(i, 30, marks.seed) - 1.0)
+        } else {
+            PI * hash(i, 30, marks.seed)
+        };
+        out.push((x, y, (long - w) / 2.0, w / 2.0, way));
+    }
+    out
+}
+
+/// A grain of separate marks drawn from `marks` (a stock grain's, see [`stock_grain_marks_of`])
+/// `side` pixels across, tiling: as many marks, as wide, as long, lying the same way, as soft at the
+/// edge and as evenly spaced, each a rod with round ends (a dot where it is no longer than it is
+/// wide) at a place of its own at random, at the marks' level over the level between. So it has the
+/// stock grain's marks and none of its picture. Bigger, it is the same tile sharper (the same marks,
+/// their edges as soft a share of them, but never under a pixel).
+pub fn marks_grain_at(marks: &Marks, side: usize) -> Vec<u8> {
+    let n = side.max(1);
+    let mut cover = vec![0.0f32; n * n];
+    let soft = (marks.soft * marks.mark_width).max(1.0 / n as f32);
+    for (x, y, half_long, half_wide, way) in scattered(marks) {
+        let reach = half_long + half_wide + soft;
+        let (c, s) = (way.cos(), way.sin());
+        let (i0, i1) = (((x - reach) * n as f32).floor() as i64, ((x + reach) * n as f32).ceil() as i64);
+        let (j0, j1) = (((y - reach) * n as f32).floor() as i64, ((y + reach) * n as f32).ceil() as i64);
+        for j in j0..=j1 {
+            let py = (j as f32 + 0.5) / n as f32 - y;
+            let row = j.rem_euclid(n as i64) as usize * n;
+            for i in i0..=i1 {
+                let px = (i as f32 + 0.5) / n as f32 - x;
+                let along = (px * c + py * s).clamp(-half_long, half_long);
+                let d = (px - along * c).hypot(py - along * s);
+                let v = ((half_wide - d) / soft + 0.5).clamp(0.0, 1.0);
+                if let Some(at) = cover.get_mut(row + i.rem_euclid(n as i64) as usize) {
+                    *at = at.max(v);
+                }
+            }
+        }
+    }
+    cover
+        .iter()
+        .map(|&c| ((marks.between + (marks.mark - marks.between) * c) * 255.0).round().clamp(0.0, 255.0) as u8)
+        .collect()
+}
+
+/// The inverse Fourier transform of the `n` square (a power of two) `re` + i `im`, in place (each
+/// row's, then each column's; not divided by the count, which ranking takes no notice of).
+fn inverse_fft_2d(re: &mut [f32], im: &mut [f32], n: usize) {
+    let turns = twiddles(n);
+    for _ in 0..2 {
+        let rows = n.div_ceil(crate::par::cores());
+        std::thread::scope(|s| {
+            for (re, im) in re.chunks_mut(rows * n).zip(im.chunks_mut(rows * n)) {
+                let turns = &turns;
+                crate::par::beside(s, move || {
+                    for (re, im) in re.chunks_exact_mut(n).zip(im.chunks_exact_mut(n)) {
+                        inverse_fft(re, im, turns);
+                    }
+                });
+            }
+        });
+        transpose_in_place(re, n);
+        transpose_in_place(im, n);
+    }
+}
+
+/// e^(2 pi i k / n) for k up to half of `n`, as (cos, sin).
+fn twiddles(n: usize) -> Vec<(f32, f32)> {
+    (0..n / 2)
+        .map(|k| {
+            let a = std::f64::consts::TAU * k as f64 / n as f64;
+            (a.cos() as f32, a.sin() as f32)
+        })
+        .collect()
+}
+
+/// The inverse Fourier transform of `re` + i `im` (as long as each other, a power of two, and at
+/// most twice as long as `turns` holds twiddles for), in place: radix two, from bit-reversed order.
+fn inverse_fft(re: &mut [f32], im: &mut [f32], turns: &[(f32, f32)]) {
+    let n = re.len().min(im.len());
+    let bits = n.trailing_zeros();
+    if n < 2 || bits == 0 {
+        return;
+    }
+    for i in 0..n {
+        let j = i.reverse_bits() >> (usize::BITS - bits);
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let step = (2 * turns.len() / len).max(1);
+        for (re, im) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (re_lo, re_hi) = re.split_at_mut(len / 2);
+            let (im_lo, im_hi) = im.split_at_mut(len / 2);
+            let pairs = re_lo.iter_mut().zip(im_lo.iter_mut()).zip(re_hi.iter_mut().zip(im_hi.iter_mut()));
+            for (((ar, ai), (br, bi)), &(c, s)) in pairs.zip(turns.iter().step_by(step)) {
+                let (xr, xi) = (*br * c - *bi * s, *br * s + *bi * c);
+                (*br, *bi) = (*ar - xr, *ai - xi);
+                (*ar, *ai) = (*ar + xr, *ai + xi);
+            }
+        }
+        len *= 2;
+    }
+}
+
+/// `img`, `n` square, transposed in place.
+fn transpose_in_place(img: &mut [f32], n: usize) {
+    for j in 0..n {
+        for i in j + 1..n {
+            img.swap(j * n + i, i * n + j);
+        }
+    }
+}
+
 /// The key the stock tables keep an image's measurements under: FNV-1a of its file's name in lower
 /// case. A stand-in drawn for a brush that names no image (the stock library's own) goes by it.
 pub fn stock_key(name: &str) -> u64 {
@@ -4498,5 +4894,388 @@ mod tests {
         time("packed (LZ4)", &|| drop(crate::applz4::encode(&shape)));
         let packed = crate::applz4::encode(&shape);
         time("unpacked", &|| drop(crate::applz4::decode(&packed, side * side)));
+    }
+
+    /// A spectrum with power falling off as `slope` (the amplitude per frequency as the size to that
+    /// power) from a cycle across to `finest`, the same every way but `across` times as strong
+    /// across (0 degrees) as down.
+    fn spectrum_of(slope: f32, across: f32, side: usize) -> Spectrum {
+        let mut amplitudes = [[0.0; SPECTRUM_WAYS]; SPECTRUM_BANDS];
+        for (b, band) in amplitudes.iter_mut().enumerate() {
+            let r = 2f32.powf((b as f32 + 0.5) / 2.0);
+            let a = r.powf(slope);
+            *band = [a * across, a, a, a];
+        }
+        let top = amplitudes.iter().flatten().fold(0.0f32, |m, &a| m.max(a));
+        amplitudes.iter_mut().flatten().for_each(|a| *a /= top);
+        Spectrum {
+            width: side as f32,
+            side,
+            seed: 7,
+            amplitudes,
+            peaks: [(0, 0, 0.0); SPECTRUM_PEAKS],
+            tones: [0, 32, 64, 96, 128, 160, 192, 224, 255],
+        }
+    }
+
+    /// The mean step from each pixel to its right and its lower neighbour (wrapping round), across
+    /// and down, of an `n` square.
+    fn steps(pixels: &[u8], n: usize) -> (f64, f64) {
+        let (mut across, mut down) = (0.0, 0.0);
+        for y in 0..n {
+            for x in 0..n {
+                let v = f64::from(pixels[y * n + x]);
+                across += (f64::from(pixels[y * n + (x + 1) % n]) - v).abs();
+                down += (f64::from(pixels[((y + 1) % n) * n + x]) - v).abs();
+            }
+        }
+        (across / (n * n) as f64, down / (n * n) as f64)
+    }
+
+    /// The inverse transform is the Fourier sum: one frequency in gives its wave out, at its
+    /// phase, and the same in each row and column for a frequency across.
+    #[test]
+    fn the_inverse_transform_gives_each_frequency_s_wave() {
+        let n = 16;
+        let (mut re, mut im) = (vec![0.0f32; n * n], vec![0.0f32; n * n]);
+        // e^(i phase) at (kx 3, ky 0): cos(2 pi 3 x / n + phase)
+        let phase = 0.7f32;
+        re[3] = phase.cos();
+        im[3] = phase.sin();
+        inverse_fft_2d(&mut re, &mut im, n);
+        for y in 0..n {
+            for x in 0..n {
+                let want = (TAU * 3.0 * x as f32 / n as f32 + phase).cos();
+                assert!((re[y * n + x] - want).abs() < 1e-4, "({x}, {y}): {} against {want}", re[y * n + x]);
+            }
+        }
+        // and one down: (kx 0, ky 5)
+        let (mut re, mut im) = (vec![0.0f32; n * n], vec![0.0f32; n * n]);
+        re[5 * n] = 1.0;
+        inverse_fft_2d(&mut re, &mut im, n);
+        for y in 0..n {
+            let want = (TAU * 5.0 * y as f32 / n as f32).cos();
+            assert!((re[y * n + 2] - want).abs() < 1e-4);
+        }
+    }
+
+    /// A grain drawn from a spectrum has the tones it is given, tiles without a seam, and is the
+    /// same tile drawn bigger (its frequencies at the same phases, finer ones on them): halved
+    /// again, the big one comes out as the small one.
+    #[test]
+    fn a_spectral_grain_has_its_tones_tiles_and_is_the_same_tile_bigger() {
+        let spectrum = spectrum_of(-1.2, 1.0, 1024);
+        let tones = [0, 30, 55, 90, 130, 170, 210, 235, 255];
+        let small = spectral_grain_at(&spectrum, &tones, 256);
+        assert_eq!(small, spectral_grain_at(&spectrum, &tones, 256), "the same each time");
+        let mut sorted = small.clone();
+        sorted.sort_unstable();
+        for (&share, &tone) in TONE_SHARES.iter().zip(&tones) {
+            let at = sorted[((share * (sorted.len() - 1) as f32) as usize).min(sorted.len() - 1)];
+            assert!((i32::from(at) - i32::from(tone)).abs() <= 3, "at {share}: {at} against {tone}");
+        }
+        // the step across the wrap no bigger than any other
+        let n = 256;
+        let (inner, _) = steps(&small, n);
+        let seam: f64 =
+            (0..n).map(|y| (f64::from(small[y * n]) - f64::from(small[y * n + n - 1])).abs()).sum::<f64>() / n as f64;
+        assert!(seam < 1.3 * inner, "seam {seam:.2} against {inner:.2}");
+        // the big one, averaged down, is the small one
+        let big = spectral_grain_at(&spectrum, &tones, 512);
+        let halved: Vec<f32> = (0..n * n)
+            .map(|k| {
+                let (x, y) = (2 * (k % n), 2 * (k / n));
+                [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]
+                    .iter()
+                    .map(|&(i, j)| f32::from(big[j * 512 + i]))
+                    .sum::<f32>()
+                    / 4.0
+            })
+            .collect();
+        let a: Vec<f32> = small.iter().map(|&v| f32::from(v)).collect();
+        let corr = {
+            let (ma, mb) = (a.iter().sum::<f32>() / a.len() as f32, halved.iter().sum::<f32>() / a.len() as f32);
+            let cov: f32 = a.iter().zip(&halved).map(|(x, y)| (x - ma) * (y - mb)).sum();
+            let va: f32 = a.iter().map(|x| (x - ma).powi(2)).sum();
+            let vb: f32 = halved.iter().map(|y| (y - mb).powi(2)).sum();
+            cov / (va * vb).sqrt()
+        };
+        assert!(corr > 0.9, "{corr}");
+    }
+
+    /// A spectrum strong across draws streaks down (it varies along the row far more than down the
+    /// column), and one that falls off steeply is smoother than one that falls off gently: the
+    /// grain is as streaked and as coarse as the spectrum it is drawn from.
+    #[test]
+    fn a_spectral_grain_is_as_streaked_and_as_coarse_as_its_spectrum() {
+        let tones = [0, 32, 64, 96, 128, 160, 192, 224, 255];
+        let n = 256;
+        let streaked = spectral_grain_at(&spectrum_of(-1.0, 20.0, 1024), &tones, n);
+        let (across, down) = steps(&streaked, n);
+        assert!(across > 2.0 * down, "across {across:.2}, down {down:.2}");
+        let even = spectral_grain_at(&spectrum_of(-1.0, 1.0, 1024), &tones, n);
+        let (across, down) = steps(&even, n);
+        assert!((across / down - 1.0).abs() < 0.15, "across {across:.2}, down {down:.2}");
+        let (gentle, _) = steps(&spectral_grain_at(&spectrum_of(-0.5, 1.0, 1024), &tones, n), n);
+        let (steep, _) = steps(&spectral_grain_at(&spectrum_of(-2.0, 1.0, 1024), &tones, n), n);
+        assert!(steep * 3.0 < gentle, "steep {steep:.2}, gentle {gentle:.2}");
+    }
+
+    /// A spectrum's sharpest repeat draws threads as far apart as it says (the grain matches
+    /// itself shifted by one thread far better than by half of one), and its tones go over to the
+    /// spectrum's own as the grain is drawn bigger.
+    #[test]
+    fn a_spectral_grain_repeats_as_its_spectrum_s_threads_and_takes_its_size_s_tones() {
+        let mut spectrum = spectrum_of(-1.5, 1.0, 1024);
+        spectrum.amplitudes.iter_mut().flatten().for_each(|a| *a *= 0.05);
+        spectrum.peaks[0] = (32, 0, 1.0);
+        let tones = [0, 32, 64, 96, 128, 160, 192, 224, 255];
+        let n = 256;
+        let grain = spectral_grain_at(&spectrum, &tones, n);
+        let v: Vec<f64> = grain.iter().map(|&x| f64::from(x)).collect();
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        let shifted = |d: usize| {
+            let (mut sum, mut power) = (0.0, 0.0);
+            for y in 0..n {
+                for x in 0..n {
+                    let a = v[y * n + x] - mean;
+                    sum += a * (v[y * n + (x + d) % n] - mean);
+                    power += a * a;
+                }
+            }
+            sum / power
+        };
+        let (thread, half) = (shifted(n / 32), shifted(n / 64));
+        assert!(thread > 0.8 && half < -0.5, "a thread over {thread:.2}, half of one {half:.2}");
+        // the tones: at 256 the ones given, at the measured side the spectrum's own
+        spectrum.tones = [10, 40, 60, 90, 120, 150, 180, 200, 250];
+        assert_eq!(spectrum.tones_at(&tones, TEXTURE_SIZE), tones);
+        assert_eq!(spectrum.tones_at(&tones, 1024), spectrum.tones);
+        assert_eq!(spectrum.tones_at(&tones, 512)[4], 124);
+    }
+
+    /// Of an `n` square: its power at each half octave (as the spectra table measures it) and the
+    /// share of it across (0 degrees) against down (90), each way within 22.5 degrees.
+    fn measured_spectrum(pixels: &[u8], n: usize) -> ([f64; SPECTRUM_BANDS], f64) {
+        let mean = pixels.iter().map(|&v| f32::from(v)).sum::<f32>() / pixels.len() as f32;
+        let mut re: Vec<f32> = pixels.iter().map(|&v| f32::from(v) - mean).collect();
+        let mut im = vec![0.0f32; n * n];
+        // (for a real picture the inverse transform's power is the forward one's)
+        inverse_fft_2d(&mut re, &mut im, n);
+        let (mut bands, mut across, mut down) = ([0.0f64; SPECTRUM_BANDS], 0.0f64, 0.0f64);
+        let wave = |i: usize| if i < n / 2 { i as f32 } else { i as f32 - n as f32 };
+        for k in 0..n * n {
+            let (kx, ky) = (wave(k % n), wave(k / n));
+            let r = kx.hypot(ky);
+            if r < 1.0 {
+                continue;
+            }
+            let p = f64::from(re[k] * re[k] + im[k] * im[k]);
+            let b = (2.0 * r.log2()).floor() as usize;
+            if let Some(band) = bands.get_mut(b) {
+                *band += p;
+            }
+            let way = ky.atan2(kx).to_degrees().rem_euclid(180.0);
+            if !(22.5..157.5).contains(&way) {
+                across += p;
+            } else if (67.5..112.5).contains(&way) {
+                down += p;
+            }
+        }
+        (bands, across / down.max(1e-9))
+    }
+
+    /// The energy-weighted middle of a power by half octave, in half octaves.
+    fn middle_band(bands: &[f64]) -> f64 {
+        let total: f64 = bands.iter().sum();
+        bands.iter().enumerate().map(|(b, p)| b as f64 * p).sum::<f64>() / total.max(1e-12)
+    }
+
+    /// Every stock grain drawn from its measured spectrum comes out as coarse and as streaked as the
+    /// measurements say: drawn at the size brushes hold, its values spread evenly (a stock grain's
+    /// own tones bend them, which moves its power), its power is in the same sizes (its middle
+    /// within an octave of the table's, over the sizes the picture holds) and lies the same way
+    /// (more across than down where the table has it two times so, and the other way round). What
+    /// makes it stand in for a stock grain in feel.
+    #[test]
+    fn every_spectral_stock_grain_is_as_coarse_and_as_streaked_as_measured() {
+        let n = TEXTURE_SIZE;
+        let even = TONE_SHARES.map(|s| (s * 255.0).round() as u8);
+        let mut checked = 0;
+        for &(key, _) in crate::stock_spectra::STOCK_GRAIN_SPECTRA {
+            let Some(spectrum) = spectral_stand_in(key) else { continue };
+            let drawn = spectral_grain_at(&spectrum, &even, n);
+            let (bands, ratio) = measured_spectrum(&drawn, n);
+            // the table's power by half octave (each frequency's strength squared over the count of
+            // frequencies in it), as far as the picture holds, and its own across against down
+            let mut table = [0.0f64; SPECTRUM_BANDS];
+            let (mut across, mut down) = (0.0f64, 0.0f64);
+            let wave = |i: usize| if i < n / 2 { i as f32 } else { i as f32 - n as f32 };
+            for k in 0..n * n {
+                let (kx, ky) = (wave(k % n), wave(k / n));
+                let a = f64::from(spectrum.at(kx, ky));
+                let r = kx.hypot(ky);
+                if r < 1.0 || a <= 0.0 {
+                    continue;
+                }
+                if let Some(band) = table.get_mut((2.0 * r.log2()).floor() as usize) {
+                    *band += a * a;
+                }
+                let way = ky.atan2(kx).to_degrees().rem_euclid(180.0);
+                if !(22.5..157.5).contains(&way) {
+                    across += a * a;
+                } else if (67.5..112.5).contains(&way) {
+                    down += a * a;
+                }
+            }
+            for &(x, y, a) in &spectrum.peaks {
+                let r = (x as f32).hypot(y as f32);
+                if a > 0.0
+                    && x.unsigned_abs().max(y.unsigned_abs()) < (n / 2) as u32
+                    && r >= 1.0
+                    && let Some(band) = table.get_mut((2.0 * r.log2()).floor() as usize)
+                {
+                    *band += 2.0 * f64::from(a * a);
+                }
+            }
+            let want = across / down.max(1e-12);
+            let (middle, wanted) = (middle_band(&bands), middle_band(&table));
+            assert!(
+                (middle - wanted).abs() <= 2.0,
+                "{key:016x}: power in half octave {middle:.2}, measured {wanted:.2}"
+            );
+            if want > 2.0 {
+                assert!(ratio > 1.3, "{key:016x}: across {ratio:.2} times down, measured {want:.2}");
+            } else if want < 0.5 {
+                assert!(ratio < 1.0 / 1.3, "{key:016x}: across {ratio:.2} times down, measured {want:.2}");
+            }
+            checked += 1;
+        }
+        assert!(checked >= 50, "{checked} checked");
+    }
+
+    /// The separate pieces of an `n` square above `level` (four ways round, the tile wrapping), each
+    /// as its pixel count.
+    fn pieces(pixels: &[u8], n: usize, level: u8) -> Vec<usize> {
+        let mut seen = vec![false; n * n];
+        let mut out = Vec::new();
+        for start in 0..n * n {
+            if seen[start] || pixels[start] <= level {
+                continue;
+            }
+            let (mut stack, mut size) = (vec![start], 0);
+            seen[start] = true;
+            while let Some(k) = stack.pop() {
+                size += 1;
+                let (x, y) = (k % n, k / n);
+                for (dx, dy) in [(1, 0), (n - 1, 0), (0, 1), (0, n - 1)] {
+                    let next = (y + dy) % n * n + (x + dx) % n;
+                    if !seen[next] && pixels[next] > level {
+                        seen[next] = true;
+                        stack.push(next);
+                    }
+                }
+            }
+            out.push(size);
+        }
+        out
+    }
+
+    /// A grain of marks has as many marks as it is given, each as wide and as long, at the marks'
+    /// level over the level between, tiling, and is the same tile drawn bigger; kept apart, its
+    /// marks lie further from each other than a random scatter's.
+    #[test]
+    fn a_grain_of_marks_has_its_marks_their_sizes_and_levels() {
+        let marks = Marks {
+            width: 1024.0,
+            seed: 7,
+            count: 40,
+            mark_width: 0.03,
+            width_spread: 0.0,
+            elongation: 3.0,
+            elongation_spread: 0.0,
+            way: 0.0,
+            keeping: 0.0,
+            soft: 0.1,
+            even: 1.5,
+            mark: 0.9,
+            between: 0.1,
+        };
+        let n = 512;
+        let grain = marks_grain_at(&marks, n);
+        let found = pieces(&grain, n, 128);
+        assert!((30..=40).contains(&found.len()), "{} marks", found.len());
+        // each a rod three times as long as wide: its area (a rectangle and two half discs)
+        let w = 0.03 * n as f32;
+        let area = w * 2.0 * w + PI * w * w / 4.0;
+        let median = {
+            let mut sizes = found.clone();
+            sizes.sort_unstable();
+            sizes[sizes.len() / 2] as f32
+        };
+        assert!((median / area - 1.0).abs() < 0.15, "median mark {median} px, a rod {area}");
+        let (least, most) = (*grain.iter().min().unwrap(), *grain.iter().max().unwrap());
+        assert_eq!((least, most), (26, 230));
+        // the same tile bigger: averaged down, the marks lie where they did
+        let big = marks_grain_at(&marks, 2 * n);
+        let mut apart = 0;
+        for (k, &small) in grain.iter().enumerate() {
+            let (x, y) = (2 * (k % n), 2 * (k / n));
+            let sum: u32 = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]
+                .iter()
+                .map(|&(i, j)| u32::from(big[j * 2 * n + i]))
+                .sum();
+            apart += usize::from((i32::try_from(sum / 4).unwrap() - i32::from(small)).abs() > 40);
+        }
+        assert!(apart < n * n / 100, "{apart} pixels apart");
+        // kept apart: no two marks' middles nearer than the evenness asks
+        let placed = scattered(&marks);
+        let least_apart = MARKS_EVEN_TO_APART * 0.5 / (40f32).sqrt();
+        for (a, p) in placed.iter().enumerate() {
+            for q in &placed[a + 1..] {
+                let (dx, dy) = (p.0 - q.0 - (p.0 - q.0).round(), p.1 - q.1 - (p.1 - q.1).round());
+                assert!((dx * dx + dy * dy).sqrt() >= least_apart - 1e-6);
+            }
+        }
+    }
+
+    /// Every stock grain of marks draws about as many marks as were measured (pieces of it over half
+    /// way from the level between to the marks', at 1024 a side: marks that touch make one piece,
+    /// and the smallest go under), its levels those measured.
+    #[test]
+    fn every_stock_grain_of_marks_has_about_its_count_of_marks() {
+        let mut checked = 0;
+        for &(key, _) in crate::stock_spectra::STOCK_GRAIN_MARKS {
+            let marks = stock_grain_marks_of(key).unwrap();
+            let n = 1024;
+            let grain = marks_grain_at(&marks, n);
+            let (low, high) = (marks.between.min(marks.mark), marks.between.max(marks.mark));
+            let half = (((low + high) / 2.0) * 255.0).round() as u8;
+            let flipped: Vec<u8> =
+                if marks.mark >= marks.between { grain.clone() } else { grain.iter().map(|&v| 255 - v).collect() };
+            let half = if marks.mark >= marks.between { half } else { 255 - half };
+            let found = pieces(&flipped, n, half).into_iter().filter(|&s| s >= 3).count() as f32;
+            let want = marks.count as f32;
+            assert!(found >= 0.6 * want && found <= 1.1 * want, "{key:016x}: {found} marks, measured {want}");
+            assert_eq!(*grain.iter().min().unwrap(), (low * 255.0).round() as u8, "{key:016x}");
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    /// How long a grain drawn from a spectrum takes at each side, on one thread and on all
+    /// (`--ignored`).
+    #[test]
+    #[ignore]
+    fn where_a_spectral_grain_s_time_goes() {
+        let spectrum = spectrum_of(-1.2, 2.0, 2048);
+        let tones = [0, 30, 55, 90, 130, 170, 210, 235, 255];
+        for side in [256, 512, 1024, 2048] {
+            for threads in [1, 16] {
+                let t = std::time::Instant::now();
+                crate::par::within_threads(threads, || drop(spectral_grain_at(&spectrum, &tones, side)));
+                eprintln!("{side} on {threads}: {} ms", t.elapsed().as_millis());
+            }
+        }
     }
 }

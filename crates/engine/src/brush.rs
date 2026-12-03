@@ -1052,6 +1052,15 @@ impl Brush {
         let stock = self.stock.grain.as_ref().map(|s| crate::textures::stock_key(&s.name));
         let stock = stock.or_else(|| self.grain.source.as_ref().and_then(|s| s.stand_in_for));
         let (Some(stock), Some(index)) = (stock, self.grain.image) else { return 1.0 };
+        // a grain drawn from the stock image's measurements (its spectrum or its marks): at that
+        // image's own proportions, as a pattern drawn to them is (fixed to the canvas, as wide as it
+        // times the file's scale over root two; moving, read as the image is stamp by stamp)
+        if let Some(width) = crate::textures::measured_stand_in_width(stock) {
+            if self.grain.mode == GrainMode::Moving {
+                return 1.0;
+            }
+            return width * self.grain.file_scale() / std::f32::consts::SQRT_2 / self.grain.scale.max(1e-3);
+        }
         // a paper or a wash drawn by the stock image's own octaves of noise: a share of that image,
         // fixed to the canvas as wide as it times the file's scale over root two (as a brush
         // file's own image is), moving read as the image is stamp by stamp
@@ -1284,8 +1293,33 @@ mod tests {
 
     #[test]
     fn a_paper_drawn_by_its_octaves_is_tiled_as_a_share_of_the_stock_image() {
-        // a quarter of the paper (2048 pixels wide) at a file scale of 0.6728: fixed to the canvas
-        // 2048 x 0.6728 / root two / 4
+        // a quarter of a paper whose octaves were measured (and its spectrum not), at a file scale
+        // of 0.6728: fixed to the canvas its width x 0.6728 / root two / 4
+        let (key, width) = crate::stock_tones::STOCK_GRAIN_OCTAVES
+            .iter()
+            .map(|&(key, [width, ..])| (key, f32::from(width)))
+            .find(|&(key, _)| crate::textures::measured_stand_in_width(key).is_none())
+            .unwrap();
+        let mut b = Brush::round_pen();
+        b.grain = Grain {
+            mode: GrainMode::Texturized,
+            scale: crate::studio::MAX_GRAIN_SCALE * (0.6728f32 / 16.0).sqrt(),
+            image: Some(crate::textures::grain::SHEET),
+            source: Some(Source::new(vec![9; TEXTURE_SIZE * TEXTURE_SIZE]).unwrap().standing_in_for(key)),
+            ..Grain::default()
+        };
+        let tile = width * 0.6728 / std::f32::consts::SQRT_2 / 4.0;
+        assert!((b.grain_tile() - tile).abs() < 0.5, "{} {tile}", b.grain_tile());
+        // moving, a quarter of the moving grain's own tile
+        b.grain.mode = GrainMode::Moving;
+        assert!((b.grain_tile() - b.grain.scale / 4.0).abs() < 1e-3, "{}", b.grain_tile());
+    }
+
+    /// A stock grain drawn from its measured spectrum (or its marks) is tiled at the stock image's
+    /// own proportions: fixed to the canvas as wide as it times the file's scale over root two (a
+    /// 2048 paper at a file scale of 0.6728); moving, at the moving grain's own tile.
+    #[test]
+    fn a_grain_drawn_from_its_measurements_is_tiled_as_the_stock_image() {
         let mut b = Brush::round_pen();
         b.grain = Grain {
             mode: GrainMode::Texturized,
@@ -1294,11 +1328,12 @@ mod tests {
             ..Grain::default()
         };
         b.stock.grain = Some(StockImage { name: "Wax-Crayon-Paper.jpg".into(), inverted: false });
-        let tile = 2048.0 * 0.6728 / std::f32::consts::SQRT_2 / 4.0;
+        let width = crate::textures::measured_stand_in_width(crate::textures::stock_key("Wax-Crayon-Paper.jpg"));
+        assert_eq!(width, Some(2048.0));
+        let tile = 2048.0 * 0.6728 / std::f32::consts::SQRT_2;
         assert!((b.grain_tile() - tile).abs() < 0.5, "{} {tile}", b.grain_tile());
-        // moving, a quarter of the moving grain's own tile
         b.grain.mode = GrainMode::Moving;
-        assert!((b.grain_tile() - b.grain.scale / 4.0).abs() < 1e-3, "{}", b.grain_tile());
+        assert!((b.grain_tile() - b.grain.scale).abs() < 1e-3, "{}", b.grain_tile());
     }
 
     #[test]
