@@ -1536,6 +1536,84 @@ fn frame_files(dir: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// A painting-like picture `w` × `h` (premultiplied RGBA): a soft wash, round strokes with
+    /// anti-aliased edges, and a fine paper grain, so a JPEG of it is as large as one of a canvas.
+    fn painting(w: u32, h: u32) -> Vec<u8> {
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        let blobs: Vec<(f32, f32, f32, [f32; 3])> = (0..60u32)
+            .map(|i| {
+                let f = i as f32;
+                let x = ((f * 0.618_034).fract()) * w as f32;
+                let y = ((f * 0.414_214).fract()) * h as f32;
+                let r = (0.02 + (f * 0.271_8).fract() * 0.08) * w.min(h) as f32;
+                (x, y, r, [(f * 0.37).fract(), (f * 0.59).fract(), (f * 0.83).fract()])
+            })
+            .collect();
+        let mut seed = 0x1234_5678u32;
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                let mut c = [0.9 - 0.3 * fy, 0.85 - 0.2 * fx, 0.8];
+                for &(bx, by, r, col) in &blobs {
+                    let d = ((x as f32 - bx).hypot(y as f32 - by) - r).clamp(-1.0, 1.0);
+                    let cover = (0.5 - d * 0.5) * 0.85;
+                    for (ck, colk) in c.iter_mut().zip(col) {
+                        *ck += (colk - *ck) * cover;
+                    }
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let grain = (seed & 0x0f) as f32 / 255.0 - 0.03;
+                rgba.extend(c.map(|v| ((v + grain).clamp(0.0, 1.0) * 255.0) as u8));
+                rgba.push(255);
+            }
+        }
+        rgba
+    }
+
+    /// What a frame costs at each size it could be kept at (16:9, its long side each video's, and
+    /// 1280 as now): the CPU time to make it opaque, hash it and write it as a JPEG, its bytes on
+    /// disk, and its bytes while it waits to be kept. Run alone: it is timed.
+    #[test]
+    #[ignore = "measures; run alone with --ignored --nocapture"]
+    fn a_frame_costs_by_the_size_it_is_kept_at() {
+        for side in [FRAME_SIDE, 1920, 2732, 3840] {
+            let (w, h) = (side, side * 9 / 16);
+            let rgba = painting(w, h);
+            let runs = 3;
+            let mut best = std::time::Duration::MAX;
+            let mut bytes = 0;
+            for _ in 0..runs {
+                let start = std::time::Instant::now();
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                rgba.hash(&mut hasher);
+                std::hint::black_box(hasher.finish());
+                let rgb: Vec<u8> = rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&[r, g, b, a]| {
+                        let under = 255 - u16::from(a);
+                        [r, g, b].map(|c| (u16::from(c) + under).min(255) as u8)
+                    })
+                    .collect();
+                let picture = image::RgbImage::from_raw(w, h, rgb).unwrap();
+                let mut out = Vec::new();
+                let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+                picture.write_with_encoder(encoder).unwrap();
+                best = best.min(start.elapsed());
+                bytes = out.len();
+            }
+            println!(
+                "frame {w}x{h}: {:.1} ms, {:.0} KB on disk, {:.1} MB waiting",
+                best.as_secs_f64() * 1e3,
+                bytes as f64 / 1024.0,
+                (w * h * 4) as f64 / 1048576.0
+            );
+        }
+    }
+
     #[test]
     fn picks_spread_a_long_time_lapse_over_the_seconds() {
         assert_eq!(time_lapse_picks(5, None), [0, 1, 2, 3, 4]);
