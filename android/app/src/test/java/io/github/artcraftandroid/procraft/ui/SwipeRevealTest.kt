@@ -67,6 +67,29 @@ class LayerSwipeTest {
         assertNull(swipeButtonsFrom(swipeShownAt(0f, false), width))
     }
 
+    /**
+     * #497: a row that isn't the current one (its row clear, there a hidden layer's) swiped part way showed Lock and
+     * Duplicate whole under it, its blend letter and visibility box drawn over them (the current row's opaque blue hid
+     * them). On the tablet of the issue's capture (1.96 pixels a point, the row 715 across, slid 229 left), at every
+     * pixel of the slide the buttons show only past the row's right edge, so the box (8 points in from that edge, the
+     * letter left of it) is never over one.
+     */
+    @Test
+    fun aClearRowSwipedPartWayNeverHasItsLetterAndBoxOverAButton() {
+        val (density, width) = 1.96f to 715
+        val reach = (3 * 82 + 2 * 2 + 6) * density
+        val boxEnd = width - 8f * density
+        for (slid in 1..reach.toInt()) {
+            val from = swipeButtonsFrom(swipeShownAt(-slid.toFloat(), false), width)
+            assertTrue("slid $slid: no buttons", from != null)
+            assertTrue("slid $slid: buttons from $from, under the row", from!! >= width - slid)
+            assertTrue("slid $slid: the box over a button", boxEnd - slid < from)
+        }
+        // as captured: nothing of Lock (6 points past the open row's right edge, 82 across) shows
+        val lockEnd = width - reach + (6 + 82) * density
+        assertTrue(swipeButtonsFrom(swipeShownAt(-229f, false), width)!! > lockEnd)
+    }
+
     @Test
     fun aSwipeIsTheFingersWholeWayInPoints() {
         // at 2.625 pixels a point with an 8-point slop: a row slid 35 pixels left went 21.3 points, the slop's
