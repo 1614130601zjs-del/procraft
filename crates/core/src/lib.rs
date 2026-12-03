@@ -1063,9 +1063,13 @@ pub(crate) struct State {
     feather_base: Option<(procraft_engine::selection::Mask, Vec<f32>)>,
     /// The feather's slider is held: the line where the selection fades out shows.
     feather_edge: bool,
-    /// The shapes joined to the selection while the selection tool has been open (canvas pixels,
-    /// each a closed path), which it shows dashed; gone as it closes or the selection goes.
+    /// The freehand shapes joined to the selection and not yet settled (canvas pixels, each a
+    /// closed path), which the selection tool shows dashed: Add or Remove settles them (joined
+    /// that way), and so do another way of selecting, a rectangle or ellipse, saving, feathering,
+    /// inverting and the tool closing (as they joined). See [`State::settle_shapes`].
     selection_outlines: Vec<Vec<Vec2>>,
+    /// While there are such shapes: the selection before the first of them, and how they joined.
+    selection_pending: Option<(Option<procraft_engine::selection::Mask>, SelectionJoin)>,
     /// The last drag step on the box (window point, when), for its speed.
     last_drag: Option<(Vec2, std::time::Instant)>,
     /// The stroke being drawn as input (canvas points), for QuickShape,
@@ -2845,6 +2849,7 @@ impl CanvasSession {
             feather_base: None,
             feather_edge: false,
             selection_outlines: Vec::new(),
+            selection_pending: None,
             adjusting: false,
             adjust: adjusting::Adjusting::default(),
             filters: plugin_filter::Filters::default(),

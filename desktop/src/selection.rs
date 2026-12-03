@@ -129,9 +129,28 @@ impl Selection {
     /// The touches select as the tool is set: selecting by colour always adds, and so does anything
     /// with nothing selected yet.
     fn touches(&self, session: &CanvasSession) {
+        session.set_touch_selecting(Some(SelectTouch {
+            kind: self.kind,
+            join: self.join(),
+            threshold: self.threshold,
+        }));
+    }
+
+    /// How a new selection joins the one there is: selecting by colour always adds, and so does
+    /// anything with nothing selected yet.
+    fn join(&self) -> SelectionJoin {
         let removes = self.removes && self.kind != SelectKind::Automatic && self.has;
-        let join = if removes { SelectionJoin::Remove } else { SelectionJoin::Add };
-        session.set_touch_selecting(Some(SelectTouch { kind: self.kind, join, threshold: self.threshold }));
+        if removes { SelectionJoin::Remove } else { SelectionJoin::Add }
+    }
+
+    /// Add or Remove (`removes`): what comes next joins so, and the freehand shapes waiting (a path
+    /// still open closed first) are joined so now, their dashed paths gone.
+    fn choose_removes(&mut self, session: &CanvasSession, removes: bool) {
+        session.close_freehand();
+        self.removes = removes;
+        session.settle_selection_shapes(self.join());
+        self.touches(session);
+        self.changed(session);
     }
 
     /// The selection shows covered by the colour with Color Fill on, else tinted while selecting
@@ -255,14 +274,8 @@ impl Selection {
                 self.touches(session);
                 self.changed(session);
             }
-            Some(Tapped::Button(0)) => {
-                self.removes = false;
-                self.touches(session);
-            }
-            Some(Tapped::Button(1)) => {
-                self.removes = true;
-                self.touches(session);
-            }
+            Some(Tapped::Button(0)) => self.choose_removes(session, false),
+            Some(Tapped::Button(1)) => self.choose_removes(session, true),
             Some(Tapped::Button(2)) => {
                 session.select_invert();
                 self.has = session.has_selection();

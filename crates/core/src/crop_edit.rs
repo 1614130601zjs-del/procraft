@@ -1,8 +1,11 @@
 //! Crop and Resize as it is edited, the same in every app: the rectangle kept (canvas pixels), its
 //! turn, the size it becomes (resampled, or the rectangle's), the DPI, and the rules a drag on the
 //! frame follows: which part a press takes, snapping to the canvas's sides and middle (and the
-//! picture's), a locked aspect following the width. The app draws the frame, the guides it snapped
-//! onto and the settings; Done crops (crop.rs).
+//! picture's), a locked aspect following the width. The turn turns the picture under the frame,
+//! which stays as it shows; two fingers move the canvas and the frame on it together (touch.rs).
+//! What lies outside the frame shows darkened, and the frame past the canvas's edges shows the
+//! background's colour, the canvas as it would grow. The app draws those, the frame, the guides it
+//! snapped onto and the settings; Done crops (crop.rs).
 
 use procraft_engine::document::{LayerKind, canvas_edge_most};
 use procraft_engine::geom::Vec2;
@@ -18,6 +21,11 @@ const REACH: f32 = 28.0;
 const SNAP: f32 = 25.0;
 /// How far (points) a guide the frame lies on runs on past the canvas's sides, fading out.
 const GUIDE_FADE: f32 = 50.0;
+/// What lies outside the frame is covered by black at a third (ARGB).
+const VEIL: u32 = 0x5400_0000;
+/// The smallest part (square window pixels) of what lies outside the frame, or of the frame past
+/// the canvas, that is drawn.
+const LEAST_PART: f32 = 0.25;
 /// How near (canvas pixels) a line the frame's sides and middles count as lying on it: half a
 /// pixel, as the frame is kept to whole pixels and a middle may fall between two.
 const ON_LINE: f32 = 0.5;
@@ -120,6 +128,72 @@ pub struct CropShown {
     /// turn, window pixels); each runs on `snap_fade` window pixels past both ends, fading out.
     pub snap_lines: Vec<f32>,
     pub snap_fade: f32,
+    /// The window outside the frame, as convex polygons (x, y in turn, window pixels), covered by
+    /// `veil_colour` (ARGB, black at a third).
+    pub veil: Vec<Vec<f32>>,
+    pub veil_colour: u32,
+    /// The frame where it reaches past the canvas, as convex polygons (window pixels), filled with
+    /// `surround_colour` (ARGB, the background's colour) under the frame: the canvas as it would
+    /// grow. None while the background is hidden.
+    pub surround: Vec<Vec<f32>>,
+    pub surround_colour: u32,
+}
+
+/// What convex polygon `poly` keeps where the line from `a` to `b` has `side` (positive: to its
+/// left as the cross product goes).
+fn clip_convex(poly: &[Vec2], a: Vec2, b: Vec2, side: f32) -> Vec<Vec2> {
+    let value = |p: Vec2| (b - a).cross(p - a) * side;
+    let mut kept = Vec::with_capacity(poly.len() + 1);
+    for (&p, &q) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+        let (vp, vq) = (value(p), value(q));
+        if vp >= 0.0 {
+            kept.push(p);
+        }
+        if (vp >= 0.0) != (vq >= 0.0) {
+            kept.push(p.lerp(q, vp / (vp - vq)));
+        }
+    }
+    kept
+}
+
+/// The area of polygon `poly`.
+fn area(poly: &[Vec2]) -> f32 {
+    poly.iter().zip(poly.iter().cycle().skip(1)).map(|(&p, &q)| p.cross(q)).sum::<f32>().abs() / 2.0
+}
+
+/// The parts of convex polygon `region` outside convex quad `hole`, each convex: the region cut
+/// along each of the hole's sides in turn.
+fn outside_of(region: &[Vec2], hole: &[Vec2; 4]) -> Vec<Vec<Vec2>> {
+    let middle = hole.iter().fold(Vec2::ZERO, |m, &p| m + p * 0.25);
+    let mut inside = region.to_vec();
+    let mut parts = Vec::new();
+    for (&a, &b) in hole.iter().zip(hole.iter().cycle().skip(1)) {
+        let side = (b - a).cross(middle - a);
+        if side == 0.0 || !side.is_finite() {
+            continue;
+        }
+        let out = clip_convex(&inside, a, b, -side.signum());
+        if out.len() >= 3 && area(&out) >= LEAST_PART {
+            parts.push(out);
+        }
+        inside = clip_convex(&inside, a, b, side.signum());
+        if inside.len() < 3 {
+            break;
+        }
+    }
+    parts
+}
+
+/// Polygons as the app takes them: x, y in turn.
+fn flat(parts: Vec<Vec<Vec2>>) -> Vec<Vec<f32>> {
+    parts.into_iter().map(|p| p.into_iter().flat_map(|v| [v.x, v.y]).collect()).collect()
+}
+
+/// `p` turned by `angle` radians about `about`.
+fn turned(p: Vec2, about: Vec2, angle: f32) -> Vec2 {
+    let (s, k) = angle.sin_cos();
+    let d = p - about;
+    Vec2::new(about.x + d.x * k - d.y * s, about.y + d.x * s + d.y * k)
 }
 
 /// The size a corner or side being dragged frames, as it lies on the screen (the frame's width and
@@ -221,7 +295,14 @@ impl CropEdit {
     /// Where the frame goes when the drag reaches `at` (canvas pixels) on a canvas `canvas` big.
     fn dragged(&self, at: Vec2, canvas: (f32, f32)) -> Option<[f32; 4]> {
         let (grab, start, from, snap) = self.drag?;
-        let d = at - from;
+        // turned, it goes along the frame's own sides: the touch as the frame unturned about its
+        // middle has it, and the frame turned back about its new middle after
+        let middle = Vec2::new((start[0] + start[2]) / 2.0, (start[1] + start[3]) / 2.0);
+        let d = if self.angle == 0.0 {
+            at - from
+        } else {
+            turned(at, middle, -self.angle) - turned(from, middle, -self.angle)
+        };
         let [mut l, mut t, mut r, mut b] = start;
         match grab {
             Grab::Move => {
@@ -317,6 +398,11 @@ impl CropEdit {
                 (l, t, r, b) = (l.round(), t.round(), r.round(), b.round());
             }
         }
+        if self.angle != 0.0 {
+            let now = Vec2::new((l + r) / 2.0, (t + b) / 2.0);
+            let shift = turned(now, middle, self.angle) - now;
+            (l, t, r, b) = (l + shift.x, t + shift.y, r + shift.x, b + shift.y);
+        }
         (r - l >= 1.0 && b - t >= 1.0).then_some([l, t, r, b])
     }
 
@@ -358,6 +444,39 @@ impl CropEdit {
 }
 
 impl crate::State {
+    /// Turns the view by `by` radians on the screen about canvas point `about`, which keeps its
+    /// place there; and so where a move of the view under way goes, and goes from.
+    fn turn_view_about(&mut self, about: Vec2, by: f32) {
+        let turn = |v: &mut procraft_engine::view::View| {
+            let pivot = v.to_screen().apply(about);
+            v.gesture(pivot, Vec2::ZERO, 1.0, by);
+        };
+        if let Some(v) = self.view.as_mut() {
+            turn(v);
+        }
+        if let Some(m) = self.view_motion.as_mut() {
+            turn(&mut m.from);
+            turn(&mut m.to);
+        }
+        if let Some(c) = self.canvas.as_mut() {
+            c.invalidate();
+        }
+    }
+
+    /// The quarter turns the frame, turned by `angle` on the canvas, shows at, as
+    /// [`crate::State::shown_turns`] counts the canvas's: its own down axis, with the view's turn.
+    fn turns_shown_by(&self, angle: f32) -> u8 {
+        match self.view {
+            Some(v) if angle != 0.0 && self.turns_follow_view && self.scene.is_none() => {
+                let m = v.to_screen();
+                let (s, k) = angle.sin_cos();
+                let (x, y) = (m.c * k - m.a * s, m.d * k - m.b * s);
+                crate::nearest_quarter_turns((-x).atan2(y) - self.screen_follow).unwrap_or(self.turns)
+            }
+            _ => self.shown_turns(),
+        }
+    }
+
     /// The box round everything painted on the layers shown (left, top, right, bottom, canvas
     /// pixels); none if nothing is, it takes in the whole canvas, or the GPU can't tell.
     fn painted_bounds(&mut self) -> Option<[f32; 4]> {
@@ -419,8 +538,24 @@ impl CanvasSession {
         });
         let middle =
             corners.as_chunks::<2>().0.iter().fold(Vec2::new(0.0, 0.0), |m, &[x, y]| m + Vec2::new(x, y) * 0.25);
-        let readout = e.readout(middle, st.shown_turns(), st.window_size.0 as f32, st.interface_scale());
+        // the size as the frame lies on the screen, turned with the crop
+        let readout = e.readout(middle, st.turns_shown_by(e.angle), st.window_size.0 as f32, st.interface_scale());
         let canvas = (st.doc.width() as f32, st.doc.height() as f32);
+        // what lies outside the frame, and the frame past the canvas's edges
+        let (mut veil, mut surround) = (Vec::new(), Vec::new());
+        if let (Some(v), [x0, y0, x1, y1, x2, y2, x3, y3]) = (st.view, corners.as_slice()) {
+            let frame = [Vec2::new(*x0, *y0), Vec2::new(*x1, *y1), Vec2::new(*x2, *y2), Vec2::new(*x3, *y3)];
+            let (ww, wh) = (st.window_size.0 as f32, st.window_size.1 as f32);
+            let window = [Vec2::ZERO, Vec2::new(ww, 0.0), Vec2::new(ww, wh), Vec2::new(0.0, wh)];
+            veil = flat(outside_of(&window, &frame));
+            if st.doc.background_visible {
+                let m = v.to_screen();
+                let edge =
+                    [(0.0, 0.0), (canvas.0, 0.0), canvas, (0.0, canvas.1)].map(|(x, y)| m.apply(Vec2::new(x, y)));
+                surround = flat(outside_of(&frame, &edge));
+            }
+        }
+        let [br, bg, bb] = st.doc.background.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u32);
         let snap_lines = st.view.map_or_else(Vec::new, |v| {
             e.guides(canvas)
                 .into_iter()
@@ -446,6 +581,10 @@ impl CanvasSession {
             readout,
             snap_lines,
             snap_fade: GUIDE_FADE * st.display_scale,
+            veil,
+            veil_colour: VEIL,
+            surround,
+            surround_colour: 0xFF00_0000 | (br << 16) | (bg << 8) | bb,
         })
     }
 
@@ -505,6 +644,16 @@ impl CanvasSession {
         self.shared.lock().crop_edit.drag = None;
     }
 
+    /// The drag on the frame taken back (a second finger came down, to move the canvas): the
+    /// frame is where the press found it.
+    pub fn crop_cancel_drag(&self) {
+        let mut st = self.shared.lock();
+        let e = &mut st.crop_edit;
+        if let Some((_, start, ..)) = e.drag.take() {
+            e.set_rect(start);
+        }
+    }
+
     /// A width or height typed in: resampling, it is the new size; otherwise the kept
     /// rectangle's. A locked aspect keeps the other in step.
     pub fn crop_set_size(&self, width: Option<u32>, height: Option<u32>) {
@@ -534,11 +683,21 @@ impl CanvasSession {
         }
     }
 
-    /// The crop's turn, radians.
+    /// The crop's turn, radians: the picture turns under the frame, which stays as it shows (the
+    /// canvas turns the other way on the screen, about the frame's middle).
     pub fn crop_set_angle(&self, radians: f32) {
-        if radians.is_finite() {
-            self.shared.lock().crop_edit.angle = radians;
+        if !radians.is_finite() {
+            return;
         }
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let by = radians - st.crop_edit.angle;
+        st.crop_edit.angle = radians;
+        let Some([l, t, r, b]) = st.crop_edit.rect else { return };
+        // (a canvas shown mirrored turns the other way)
+        let mirrored = st.view.is_some_and(|v| v.to_screen().determinant() < 0.0);
+        st.turn_view_about(Vec2::new((l + r) / 2.0, (t + b) / 2.0), if mirrored { by } else { -by });
+        self.shared.frame(st);
     }
 
     /// Resampling on: what is kept is scaled to the size; off, the canvas is the rectangle's size.
@@ -635,10 +794,27 @@ mod tests {
         assert_eq!(e.dragged(Vec2::new(110.4, 250.0), canvas), Some([110.0, 100.0, 500.0, 400.0]));
         let e = edit([100.0, 100.0, 500.0, 400.0], Grab::Move, (300.0, 250.0));
         assert_eq!(e.dragged(Vec2::new(310.6, 249.3), canvas), Some([111.0, 99.0, 511.0, 399.0]));
-        // turned, or resampled, it follows the drag as it is
+        // turned, it follows the drag along its own sides, not to whole pixels, the side across
+        // staying where it is
         let mut e = edit([100.0, 100.0, 500.0, 400.0], Grab::Left, (100.0, 250.0));
         e.angle = 0.1;
-        assert_eq!(e.dragged(Vec2::new(110.4, 250.0), canvas), Some([110.4, 100.0, 500.0, 400.0]));
+        let before = e.corners([100.0, 100.0, 500.0, 400.0]);
+        let (s, k) = 0.1f32.sin_cos();
+        let r = e.dragged(Vec2::new(100.0 + 10.4 * k, 250.0 + 10.4 * s), canvas).unwrap();
+        assert!((r[2] - r[0] - 389.6).abs() < 1e-3 && (r[3] - r[1] - 300.0).abs() < 1e-3, "{r:?}");
+        let after = e.corners(r);
+        for i in [1, 2] {
+            assert!(after[i].distance(before[i]) < 1e-3, "the right side stays: {before:?} {after:?}");
+        }
+        // moved whole, it follows the touch
+        let mut e = edit([100.0, 100.0, 500.0, 400.0], Grab::Move, (300.0, 250.0));
+        e.angle = 0.7;
+        let r = e.dragged(Vec2::new(310.0, 270.0), canvas).unwrap();
+        assert!(
+            (r[0] - 110.0).abs() < 1e-3 && (r[1] - 120.0).abs() < 1e-3 && (r[2] - r[0] - 400.0).abs() < 1e-3,
+            "{r:?}"
+        );
+        // resampled, it follows the drag as it is
         let mut e = edit([100.0, 100.0, 500.0, 400.0], Grab::Left, (100.0, 250.0));
         e.resample = true;
         assert_eq!(e.dragged(Vec2::new(110.4, 250.0), canvas), Some([110.4, 100.0, 500.0, 400.0]));
@@ -722,10 +898,12 @@ mod tests {
         let mut off = snapping(whole, Grab::Right, (2048.0, 1024.0), 50.0);
         off.snapping = false;
         assert_eq!(right_to(&off, 1024.0 + 10.0), Some(1034.0));
-        // turned: no snapping (and no whole pixels)
+        // turned: no snapping (and no whole pixels), the side going along the frame's own way
         let mut turned = snapping(whole, Grab::Right, (2048.0, 1024.0), 50.0);
         turned.angle = 0.1;
-        assert_eq!(right_to(&turned, 1024.0 + 10.5), Some(1034.5));
+        let r = turned.dragged(Vec2::new(1024.0 + 10.5, 1024.0), SQUARE).unwrap();
+        let width = 2048.0 - 1013.5 * 0.1f32.cos();
+        assert!((r[2] - r[0] - width).abs() < 1e-2, "{r:?} {width}");
         // a corner snaps each way on its own
         let e = snapping(whole, Grab::TopLeft, (0.0, 0.0), 50.0);
         assert_eq!(e.dragged(Vec2::new(1000.0, 30.0), SQUARE), Some([1024.0, 0.0, 2048.0, 2048.0]));
@@ -873,5 +1051,155 @@ mod tests {
             s.crop_release();
             s.crop_set_snapping(true);
         }
+    }
+
+    /// A session cropping a 400 x 300 canvas shown at `zoom` with its top left corner at window
+    /// point (`x`, `y`), in a 1000 x 800 window.
+    fn cropping(zoom: f32, x: f32, y: f32) -> std::sync::Arc<CanvasSession> {
+        use procraft_engine::geom::Affine;
+        use procraft_engine::view::View;
+        let s = CanvasSession::new(400, 300);
+        s.crop_begin();
+        let mut st = s.shared.lock();
+        st.window_size = (1000, 800);
+        st.view_motion = None;
+        st.view = Some(View::from_affine(Affine::scale(zoom).then(Affine::translate(Vec2::new(x, y)))));
+        drop(st);
+        s
+    }
+
+    fn near(a: &[f32], b: &[f32], by: f32) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p - q).abs() <= by)
+    }
+
+    #[test]
+    fn the_turn_turns_the_picture_under_the_frame_which_stays_where_it_shows() {
+        let s = cropping(2.0, 100.0, 50.0);
+        let before = s.crop_shown().unwrap();
+        s.crop_set_angle(0.3);
+        let after = s.crop_shown().unwrap();
+        assert_eq!(after.angle, 0.3);
+        // the frame's corners in the window stay put, upright
+        assert!(near(&before.corners, &after.corners, 0.01), "{:?} {:?}", before.corners, after.corners);
+        // the canvas turned the other way on the screen, about the frame's middle (canvas 200, 150)
+        let view = s.shared.lock().view.unwrap();
+        assert!((view.rotation() + 0.3).abs() < 1e-4, "{}", view.rotation());
+        assert!(view.to_screen().apply(Vec2::new(200.0, 150.0)).distance(Vec2::new(500.0, 350.0)) < 0.01);
+        assert!((view.zoom() - 2.0).abs() < 1e-4, "no zoom");
+        // what is kept is turned the same way: Done crops the frame turned on the canvas
+        assert_eq!((after.x, after.y, after.width, after.height), (0.0, 0.0, 400.0, 300.0));
+        // back to none: the canvas upright again, where it was
+        s.crop_set_angle(0.0);
+        let view = s.shared.lock().view.unwrap();
+        assert!(view.rotation().abs() < 1e-4);
+        assert!(view.to_screen().apply(Vec2::ZERO).distance(Vec2::new(100.0, 50.0)) < 0.01);
+        // a frame moved first turns about its own middle; a move of the view under way turns too
+        s.crop_press(500.0, 350.0);
+        s.crop_drag(540.0, 350.0);
+        s.crop_release();
+        let moved = s.crop_shown().unwrap();
+        assert_eq!((moved.x, moved.y), (20.0, 0.0));
+        s.fit_canvas_scaled(CROP_SCALE);
+        s.crop_set_angle(-0.5);
+        let st = s.shared.lock();
+        let view = st.view.unwrap();
+        assert!(view.to_screen().apply(Vec2::new(220.0, 150.0)).distance(Vec2::new(540.0, 350.0)) < 0.01);
+        let to = st.view_motion.as_ref().map(|m| m.to).unwrap();
+        assert!((to.rotation() - 0.5).abs() < 1e-4, "where the view goes turns too: {}", to.rotation());
+    }
+
+    #[test]
+    fn a_turned_frame_shows_its_size_as_it_lies_on_the_screen() {
+        let s = cropping(1.0, 300.0, 250.0);
+        s.shared.lock().turns_follow_view = true;
+        s.crop_set_angle(1.5);
+        // the frame upright on the screen: the right side's middle dragged in 30 is still the width
+        s.crop_press(700.0, 400.0);
+        s.crop_drag(670.0, 400.0);
+        let r = s.crop_shown().unwrap().readout.unwrap();
+        assert!(r.width.abs_diff(370) <= 1 && r.height.abs_diff(300) <= 1, "{r:?}");
+    }
+
+    /// The area of the polygons `parts` (x, y in turn).
+    fn covered(parts: &[Vec<f32>]) -> f32 {
+        parts
+            .iter()
+            .map(|p| {
+                let v: Vec<Vec2> = p.chunks(2).map(|c| Vec2::new(c[0], c[1])).collect();
+                area(&v)
+            })
+            .sum()
+    }
+
+    /// Whether polygon `p` (x, y in turn) is convex.
+    fn convex(p: &[f32]) -> bool {
+        let v: Vec<Vec2> = p.chunks(2).map(|c| Vec2::new(c[0], c[1])).collect();
+        let n = v.len();
+        let turns: Vec<f32> = (0..n).map(|i| (v[(i + 1) % n] - v[i]).cross(v[(i + 2) % n] - v[(i + 1) % n])).collect();
+        turns.iter().all(|&t| t >= -1e-2) || turns.iter().all(|&t| t <= 1e-2)
+    }
+
+    #[test]
+    fn outside_the_frame_shows_darkened_and_the_frame_past_the_canvas_shows_the_background() {
+        // the canvas at window 300..700 x 250..550
+        let s = cropping(1.0, 300.0, 250.0);
+        let window = 1000.0 * 800.0;
+        let c = s.crop_shown().unwrap();
+        assert_eq!(c.veil_colour, 0x5400_0000, "black at a third");
+        assert_eq!(c.surround_colour, 0xFFFF_FFFF, "the background's white");
+        // the frame is the canvas: the rest of the window darkened, nothing past the canvas
+        assert!((covered(&c.veil) - (window - 400.0 * 300.0)).abs() < 1.0, "{}", covered(&c.veil));
+        assert!(c.surround.is_empty(), "{:?}", c.surround);
+        // grown 100 right and 50 down: that much past the canvas, in the background's colour
+        s.crop_press(700.0, 550.0);
+        s.crop_drag(800.0, 600.0);
+        s.crop_release();
+        let c = s.crop_shown().unwrap();
+        assert_eq!((c.width, c.height), (500.0, 350.0));
+        assert!((covered(&c.surround) - (500.0 * 350.0 - 400.0 * 300.0)).abs() < 1.0, "{}", covered(&c.surround));
+        assert!((covered(&c.veil) - (window - 500.0 * 350.0)).abs() < 1.0, "{}", covered(&c.veil));
+        // turned, the parts are still convex and cover as much (the canvas turning under the frame)
+        s.crop_set_angle(0.4);
+        let c = s.crop_shown().unwrap();
+        assert!(c.veil.iter().chain(&c.surround).all(|p| convex(p)), "{:?} {:?}", c.veil, c.surround);
+        assert!((covered(&c.veil) - (window - 500.0 * 350.0)).abs() < 1.0, "{}", covered(&c.veil));
+        let past = covered(&c.surround);
+        assert!(past > 500.0 * 350.0 - 400.0 * 300.0, "more of the turned frame is past the canvas: {past}");
+        // a coloured background shows its colour; hidden, nothing shows past the canvas
+        s.shared.lock().doc.background = [1.0, 0.5, 0.0];
+        assert_eq!(s.crop_shown().unwrap().surround_colour, 0xFFFF_8000);
+        s.shared.lock().doc.background_visible = false;
+        assert!(s.crop_shown().unwrap().surround.is_empty());
+        // within the canvas: none past it, and the rest of the window darkened
+        s.crop_reset();
+        {
+            let mut st = s.shared.lock();
+            st.view_motion = None;
+            st.view = Some(procraft_engine::view::View::from_affine(procraft_engine::geom::Affine::translate(
+                Vec2::new(300.0, 250.0),
+            )));
+            st.doc.background_visible = true;
+        }
+        s.crop_press(300.0, 250.0);
+        s.crop_drag(400.0, 300.0);
+        s.crop_release();
+        let c = s.crop_shown().unwrap();
+        assert!(c.surround.is_empty());
+        assert!((covered(&c.veil) - (window - 300.0 * 250.0)).abs() < 1.0, "{}", covered(&c.veil));
+    }
+
+    #[test]
+    fn a_drag_taken_back_puts_the_frame_where_the_press_found_it() {
+        let s = cropping(1.0, 300.0, 250.0);
+        s.crop_press(700.0, 400.0);
+        s.crop_drag(600.0, 400.0);
+        assert_eq!(s.crop_shown().unwrap().width, 300.0);
+        s.crop_cancel_drag();
+        let c = s.crop_shown().unwrap();
+        assert_eq!((c.width, c.size_width), (400.0, 400));
+        assert!(c.readout.is_none());
+        // a later drag goes nowhere until pressed again
+        s.crop_drag(500.0, 400.0);
+        assert_eq!(s.crop_shown().unwrap().width, 400.0);
     }
 }

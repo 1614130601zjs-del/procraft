@@ -7040,61 +7040,104 @@ fn ring_under_an_empty_layer(s: &CanvasSession) -> u64 {
     bottom
 }
 
-/// While the selection tool is open, the paths of the shapes joined to the selection show dashed
-/// (canvas pixels: a rectangle's four corners, an ellipse's 128 points), those taken away too;
-/// inverting and feathering keep them; an undo, closing the tool or deselecting takes them away.
-/// The feather's line shows from a drag of its slider until it is let go.
+/// While the selection tool is open, a freehand shape joined to the selection waits to be
+/// settled, its path shown dashed (canvas pixels), so a second and a third show theirs beside it;
+/// a rectangle or ellipse settles at once and shows none. Add or Remove settles the shapes waiting
+/// (joined again the other way, as one undo step, if they joined the other way), and so do another
+/// way of selecting, a rectangle, saving, feathering, inverting, an undo, closing the tool and
+/// deselecting: their paths go. The feather's line shows from a drag of its slider until let go.
 #[test]
-fn the_shapes_joined_while_the_tool_is_open_show_their_paths() {
-    use crate::SelectionJoin;
+fn freehand_shapes_show_their_paths_until_add_or_remove_settles_them() {
+    use crate::SelectionJoin::{Add, Remove};
+    use crate::touch::{SelectKind, SelectTouch};
     let Some(s) = session(100, 100) else { return };
-    let how = crate::touch::SelectTouch {
-        kind: crate::touch::SelectKind::Rectangle,
-        join: SelectionJoin::Add,
-        threshold: 0.5,
-    };
-    s.set_touch_selecting(Some(how));
+    let tool = |kind, join| SelectTouch { kind, join, threshold: 0.5 };
+    s.set_touch_selecting(Some(tool(SelectKind::Freehand, Add)));
+    let square = |x0: f32, y0: f32, x1: f32, y1: f32| vec![x0, y0, x1, y0, x1, y1, x0, y1];
     let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p - q).abs() < 0.01);
-    s.select_shape(false, 10.0, 10.0, 40.0, 40.0, SelectionJoin::Add);
-    let paths = s.selection_outlines();
-    assert_eq!(paths.len(), 1);
-    assert!(near(&paths[0], &[10.0, 10.0, 40.0, 10.0, 40.0, 40.0, 10.0, 40.0]), "{:?}", paths[0]);
-    s.select_shape(true, 50.0, 50.0, 90.0, 90.0, SelectionJoin::Add);
-    s.select_shape(false, 20.0, 20.0, 30.0, 30.0, SelectionJoin::Remove);
-    let lengths: Vec<usize> = s.selection_outlines().iter().map(Vec::len).collect();
-    assert_eq!(lengths, vec![8, 256, 8]);
-    // inverted and feathered: kept; the feather's line from a drag until let go
-    s.select_invert();
-    s.select_feather(0.1);
-    assert!(s.shared.lock().feather_edge);
-    s.select_feather_let_go();
-    assert!(!s.shared.lock().feather_edge);
-    s.select_feather(0.2);
-    s.select_feather_done();
-    assert!(!s.shared.lock().feather_edge);
-    assert_eq!(s.selection_outlines().len(), 3);
-    // undone: what is selected is the history's, the paths go
+    let paths = |s: &CanvasSession| s.selection_outlines().len();
+    // two overlapping, each its own path; Add settles them as they joined (no step), paths gone
+    s.select_polygon(square(10.0, 10.0, 40.0, 40.0), Add);
+    let shown = s.selection_outlines();
+    assert_eq!(shown.len(), 1);
+    assert!(near(&shown[0], &square(10.0, 10.0, 40.0, 40.0)), "{:?}", shown[0]);
+    s.select_polygon(square(30.0, 30.0, 60.0, 60.0), Add);
+    assert_eq!(paths(&s), 2);
+    let steps = s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made);
+    assert!(s.settle_selection_shapes(Add));
+    assert_eq!(paths(&s), 0, "settled: the paths go");
+    assert!(selected(&s, 20, 20) && selected(&s, 50, 50), "the selection as it was");
+    assert_eq!(s.shared.lock().canvas.as_deref().map_or(0, procraft_gpu::Canvas::steps_made), steps, "no step");
+    assert!(!s.settle_selection_shapes(Add), "nothing waits");
+    // one more, added; Remove takes it away instead, as one step; undone, it is added again
+    s.select_polygon(square(45.0, 45.0, 70.0, 70.0), Add);
+    assert!(selected(&s, 65, 65));
+    assert!(s.settle_selection_shapes(Remove));
+    assert_eq!(paths(&s), 0);
+    assert!(!selected(&s, 65, 65) && !selected(&s, 50, 50), "taken away instead");
+    assert!(selected(&s, 20, 20) && selected(&s, 40, 40), "the rest kept");
     s.undo();
-    assert!(s.selection_outlines().is_empty());
-    // closing the tool takes them away; open again, deselecting does
-    s.select_shape(false, 10.0, 10.0, 40.0, 40.0, SelectionJoin::Add);
-    assert_eq!(s.selection_outlines().len(), 1);
-    s.set_touch_selecting(None);
-    assert!(s.selection_outlines().is_empty());
-    s.set_touch_selecting(Some(how));
-    s.select_shape(false, 60.0, 10.0, 90.0, 40.0, SelectionJoin::Add);
-    assert_eq!(s.selection_outlines().len(), 1);
-    s.select_none();
-    assert!(s.selection_outlines().is_empty());
-    // closed as the apps close it (before their touches are told): gone, and not back when it opens
-    s.select_shape(false, 60.0, 10.0, 90.0, 40.0, SelectionJoin::Add);
-    assert_eq!(s.selection_outlines().len(), 1);
-    s.select_feather(0.1);
-    assert!(s.shared.lock().feather_edge);
-    s.close_selection_tool(false);
-    assert!(s.selection_outlines().is_empty());
-    assert!(!s.shared.lock().feather_edge, "the feather's line goes with the tool");
+    assert!(selected(&s, 65, 65) && selected(&s, 50, 50), "undone: added again");
+    assert_eq!(paths(&s), 0);
+    // taken away while the tool says Remove, then settled by Add: added instead
+    s.set_touch_selecting(Some(tool(SelectKind::Freehand, Remove)));
+    s.select_polygon(square(10.0, 10.0, 20.0, 20.0), Remove);
+    assert!(!selected(&s, 15, 15));
+    assert_eq!(paths(&s), 1);
+    assert!(s.settle_selection_shapes(Add));
+    assert!(selected(&s, 15, 15), "added instead");
+    s.set_touch_selecting(Some(tool(SelectKind::Freehand, Add)));
+    // a rectangle or ellipse shows no path, and settles the shapes waiting
+    s.select_polygon(square(80.0, 10.0, 90.0, 20.0), Add);
+    assert_eq!(paths(&s), 1);
+    s.select_shape(false, 80.0, 80.0, 90.0, 90.0, Add);
+    assert_eq!(paths(&s), 0);
+    s.select_shape(true, 70.0, 80.0, 79.0, 90.0, Add);
+    assert_eq!(paths(&s), 0);
+    // another way of selecting, saving, feathering and inverting settle them
+    let settles = |what: &dyn Fn()| {
+        s.set_touch_selecting(Some(tool(SelectKind::Freehand, Add)));
+        s.select_polygon(square(80.0, 30.0, 90.0, 40.0), Add);
+        assert_eq!(paths(&s), 1);
+        what();
+        paths(&s) == 0
+    };
+    assert!(settles(&|| s.set_touch_selecting(Some(tool(SelectKind::Ellipse, Add)))), "another way");
+    assert!(
+        settles(&|| {
+            s.save_selection();
+        }),
+        "saved"
+    );
+    assert!(settles(&|| s.select_invert()), "inverted");
+    assert!(
+        settles(&|| {
+            s.select_feather(0.1);
+            assert!(s.shared.lock().feather_edge);
+            s.select_feather_let_go();
+            assert!(!s.shared.lock().feather_edge);
+            s.select_feather_done();
+        }),
+        "feathered"
+    );
+    assert!(
+        settles(&|| {
+            s.undo();
+        }),
+        "undone"
+    );
+    assert!(
+        settles(&|| {
+            s.close_selection_tool(false);
+        }),
+        "the tool closed"
+    );
     assert!(s.has_selection());
+    assert!(settles(&|| s.select_none()), "deselected");
+    // the tool closed: a shape joined then waits for nothing and shows no path
+    s.set_touch_selecting(None);
+    s.select_polygon(square(10.0, 60.0, 30.0, 80.0), Add);
+    assert_eq!(paths(&s), 0);
 }
 
 /// Whether the selection takes canvas pixel (`x`, `y`).

@@ -97,7 +97,9 @@ final class CropTool {
         self.model = model
     }
 
-    private func read() {
+    /// The crop as the core has it now (the view moved, or the canvas's touches moved its frame:
+    /// they drag it, and two fingers move the canvas with the frame on it).
+    func read() {
         shown = model.session.cropShown()
     }
 
@@ -124,18 +126,10 @@ final class CropTool {
         settingsOpen = false
     }
 
-    func press(_ at: CGPoint) {
-        model.session.cropPress(x: Float(at.x * model.pixels), y: Float(at.y * model.pixels))
-        read()
-    }
-
-    func drag(_ at: CGPoint) {
-        model.session.cropDrag(x: Float(at.x * model.pixels), y: Float(at.y * model.pixels))
-        read()
-    }
-
-    func release() {
-        model.session.cropRelease()
+    /// The turn: the picture turns under the frame, which stays where it shows.
+    func turn(_ radians: Float) {
+        model.session.cropSetAngle(radians: radians)
+        model.refreshView()
         read()
     }
 
@@ -168,12 +162,26 @@ final class CropTool {
 }
 
 /// Crop and Resize: the canvas, fitted inside a margin, with a frame over it in quarters whose
-/// corners and sides are dragged to change what is kept (inside it, to move it); the header with
-/// Cancel, Settings, Reset and Done.
+/// corners and sides are dragged to change what is kept (inside it, to move it: the canvas's
+/// touches do it, two fingers moving the canvas with the frame on it); outside the frame darkened,
+/// and the frame past the canvas in the background's colour; the header with Cancel, Settings,
+/// Reset and Done.
 struct CropOverlay: View {
     let model: CanvasModel
 
-    @State private var pressed = false
+    /// Convex polygons (x, y in turn, window pixels) filled with `argb`.
+    private func fill(_ context: GraphicsContext, _ parts: [[Float]], _ argb: UInt32) {
+        let px = model.pixels
+        var path = Path()
+        for part in parts where part.count >= 6 {
+            path.move(to: CGPoint(x: CGFloat(part[0]) / px, y: CGFloat(part[1]) / px))
+            for i in 1 ..< part.count / 2 {
+                path.addLine(to: CGPoint(x: CGFloat(part[2 * i]) / px, y: CGFloat(part[2 * i + 1]) / px))
+            }
+            path.closeSubpath()
+        }
+        context.fill(path, with: .color(Color(argb: argb)))
+    }
 
     /// The frame's corners in the window, turned with the crop.
     private func corners(_ c: CropShown) -> [CGPoint] {
@@ -268,25 +276,14 @@ struct CropOverlay: View {
             let cs = corners(shown)
             ZStack(alignment: .topTrailing) {
                 Canvas { context, _ in
+                    // the frame past the canvas in the background's colour, outside it darkened
+                    fill(context, shown.surround, shown.surroundColour)
+                    fill(context, shown.veil, shown.veilColour)
                     draw(context, cs)
                     drawGuides(context, shown)
                 }
-                .contentShape(Rectangle())
-                // the core takes the part pressed and follows the drag (snapping, a locked aspect)
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { drag in
-                            if !pressed {
-                                pressed = true
-                                tool.press(drag.startLocation)
-                            }
-                            tool.drag(drag.location)
-                        }
-                        .onEnded { _ in
-                            pressed = false
-                            tool.release()
-                        }
-                )
+                // (the canvas's touches work the frame: nothing here takes them)
+                .allowsHitTesting(false)
                 ToolHeader(
                     title: "Crop and Resize",
                     buttons: [
@@ -298,6 +295,7 @@ struct CropOverlay: View {
                 )
                 CropSizeReadout(readout: shown.readout, pixels: model.pixels)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .allowsHitTesting(false)
                 // 9 from the screen's right edge, its arrow up at Settings (183 from that edge)
                 if tool.settingsOpen {
                     CropSettings(tool: tool, shown: shown)
@@ -435,7 +433,7 @@ private struct CropSettings: View {
                 }
                 .background(group.fill(groupFill))
                 .clipShape(group)
-                RotationSlider(radians: shown.angle) { v in tool.change { $0.cropSetAngle(radians: v) } }
+                RotationSlider(radians: shown.angle) { v in tool.turn(v) }
                     .frame(height: 64)
                     .background(group.fill(groupFill))
             }

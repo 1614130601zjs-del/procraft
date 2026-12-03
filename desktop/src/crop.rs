@@ -1,8 +1,9 @@
 //! Crop and Resize, as the Android app's (ui/CropUi.kt): the canvas fitted inside a margin, a frame
 //! over it in quarters whose corners and sides are dragged to change what is kept (inside it, to
-//! move it), the header with Cancel, Settings, Reset and Done, and the settings: the size (aspect
-//! locked or not), DPI, resampling, snapping and the turn. The crop itself is the core's
-//! (crop_edit.rs).
+//! move it: the canvas's touches do it, the view's gestures moving the canvas with the frame on
+//! it), outside the frame darkened and the frame past the canvas in the background's colour, the
+//! header with Cancel, Settings, Reset and Done, and the settings: the size (aspect locked or not),
+//! DPI, resampling, snapping and the turn. The crop itself is the core's (crop_edit.rs).
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use procraft_core::{CanvasSession, CropReadout, CropShown};
@@ -48,6 +49,7 @@ pub struct Crop {
 impl Crop {
     pub fn begin(&mut self, session: &CanvasSession) {
         session.crop_begin();
+        session.set_touch_cropping(true);
         self.open = true;
         self.settings_open = false;
         (self.readout, self.readout_gone) = (None, None);
@@ -59,30 +61,13 @@ impl Crop {
             return false;
         }
         let Some(shown) = session.crop_shown() else {
+            session.set_touch_cropping(false);
             self.open = false;
             return true;
         };
-        let screen = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
-        egui::Area::new(Id::unique("crop")).fixed_pos(screen.min).order(Order::Middle).show(ctx, |ui| {
-            // the whole window takes the frame's drags; nothing reaches the canvas
-            let response = ui.allocate_rect(screen, Sense::click_and_drag());
-            if response.drag_started() {
-                let from = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
-                if let Some(p) = from {
-                    session.crop_press(p.x * ppp, p.y * ppp);
-                }
-            }
-            if response.dragged()
-                && let Some(p) = response.interact_pointer_pos()
-            {
-                session.crop_drag(p.x * ppp, p.y * ppp);
-            }
-            if response.drag_stopped() {
-                session.crop_release();
-            }
-            frame(ui, &shown, ppp);
-        });
+        // (the canvas's touches work the frame: nothing here takes them)
+        frame(&ctx.layer_painter(egui::LayerId::new(Order::Middle, Id::unique("crop frame"))), &shown, ppp);
         self.size_readout(ctx, &shown, ppp);
         let buttons = [("Cancel", false), ("Settings", self.settings_open), ("Reset", false)];
         let mut ended = false;
@@ -104,6 +89,7 @@ impl Crop {
             self.settings(ctx, look, session, &shown);
         }
         if ended {
+            session.set_touch_cropping(false);
             self.open = false;
             self.settings_open = false;
         }
@@ -297,14 +283,26 @@ impl Crop {
     }
 }
 
-/// The frame: its quarters, its edge, and small marks at its corners and its sides' middles.
-fn frame(ui: &Ui, shown: &CropShown, ppp: f32) {
+/// The frame: past the canvas the background's colour, outside it darkened; its quarters, its
+/// edge, and small marks at its corners and its sides' middles.
+fn frame(painter: &egui::Painter, shown: &CropShown, ppp: f32) {
+    let fill = |parts: &[Vec<f32>], colour: u32| {
+        let [a, r, g, b] = colour.to_be_bytes();
+        let colour = Color32::from_rgba_unmultiplied(r, g, b, a);
+        for part in parts {
+            let points: Vec<Pos2> = part.as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x / ppp, y / ppp)).collect();
+            if points.len() >= 3 {
+                painter.add(egui::Shape::convex_polygon(points, colour, Stroke::NONE));
+            }
+        }
+    };
+    fill(&shown.surround, shown.surround_colour);
+    fill(&shown.veil, shown.veil_colour);
     let cs: Vec<Pos2> = shown.corners.as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x / ppp, y / ppp)).collect();
     let [tl, tr, br, bl] = match cs.as_slice() {
         [a, b, c, d] => [*a, *b, *c, *d],
         _ => return,
     };
-    let painter = ui.painter();
     let lerp = |a: Pos2, b: Pos2, f: f32| a + (b - a) * f;
     for i in 1..=3 {
         let f = i as f32 / 4.0;

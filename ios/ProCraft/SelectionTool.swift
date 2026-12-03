@@ -115,14 +115,27 @@ final class SelectionTool {
     }
 
     func choose(_ next: SelectionKind) {
-        closeFreehand()
+        // the freehand shapes waiting (an open path closed first) are settled as they joined
+        settleShapes()
         kind = next
         UserDefaults.standard.set(next.rawValue, forKey: Self.kindKey)
         showLook()
     }
 
+    /// Add or Remove: what comes next joins so, and the freehand shapes waiting (an open path
+    /// closed first) are joined so now.
     func chooseRemoves(_ value: Bool) {
         removes = value
+        settleShapes()
+    }
+
+    /// The freehand path still open closed, and the shapes waiting joined to the selection as Add
+    /// or Remove now says: their dashed paths go.
+    private func settleShapes() {
+        closeFreehand()
+        if model.session.settleSelectionShapes(join: join) {
+            changed()
+        }
     }
 
     /// How a selection joins the one there is: selecting by colour always adds, and so does

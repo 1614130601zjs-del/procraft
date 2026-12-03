@@ -1109,6 +1109,8 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
                 model.guide.touched(false)
             case let .guideNodeTapped(point, x, y):
                 model.guide.nodeTapped(point: point, x: x, y: y)
+            case .cropChanged:
+                model.crop.read()
             default:
                 break
             }

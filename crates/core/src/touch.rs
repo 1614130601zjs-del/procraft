@@ -523,6 +523,9 @@ pub enum TouchCommand {
         x: f32,
         y: f32,
     },
+    /// Crop and Resize ([`CanvasSession::set_touch_cropping`]): its frame moved or was let go
+    /// (read it again with [`CanvasSession::crop_shown`]).
+    CropChanged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -567,6 +570,8 @@ enum Mode {
     Held,
     /// The guide editor's touch: it drags the guide's handle it took, if any.
     Guide,
+    /// Crop and Resize's touch: it drags the part of the frame it took.
+    Crop,
     /// The touch that opened the QuickMenu: it aims at the menu's buttons as it moves and taps the
     /// one it aims at as it lifts (the app tells which). Others landing meanwhile are on the menu,
     /// so they do nothing here.
@@ -787,6 +792,8 @@ pub(crate) struct Touches {
     guide_editing: bool,
     guide_grab: Option<crate::guide::GuideGrab>,
     guide_moved: bool,
+    /// Crop and Resize is open: a touch drags its frame, fingers move the view.
+    cropping: bool,
     /// Window pixels a point: how far a touch has to go.
     scale: f32,
     /// Window pixels a point of the interface: how near a touch has to be to a handle it draws.
@@ -900,6 +907,7 @@ impl Default for Touches {
             guide_editing: false,
             guide_grab: None,
             guide_moved: false,
+            cropping: false,
             scale: 1.0,
             handle_scale: 1.0,
         }
@@ -1479,7 +1487,7 @@ impl CanvasSession {
         // the shapes' paths, and the feather's line, show only while the tool is open
         {
             let mut st = self.shared.lock();
-            st.selection_outlines.clear();
+            st.settle_shapes();
             st.feather_edge = false;
         }
         if !colour_fill || open {
@@ -1540,6 +1548,15 @@ impl CanvasSession {
             t.guide_editing = editing;
             t.guide_grab = None;
         });
+    }
+
+    /// Crop and Resize open (or not): a touch drags the part of the frame it lands on (a corner,
+    /// a side or the whole frame, see [`CanvasSession::crop_press`]); a second finger takes the
+    /// frame back to where that touch found it, and two fingers move, zoom and turn the canvas
+    /// with the frame on it. Nothing else: nothing paints, no quick pinch fits the canvas and no
+    /// turn settles onto a right angle, and fingers tapped, held, scrubbed or swiped do nothing.
+    pub fn set_touch_cropping(&self, cropping: bool) {
+        self.tell_touches(false, move |s| s.touches().cropping = cropping);
     }
 
     /// Continue filling on (each touch on the canvas fills with `fill`) or off.
@@ -1682,8 +1699,9 @@ impl CanvasSession {
         if t.mode == Mode::QuickMenu {
             return out;
         }
-        // the guide editor: a touch takes a handle, more fingers move the view
-        if t.guide_editing {
+        // the guide editor: a touch takes a handle, more fingers move the view (and so in Crop and
+        // Resize, the touch taking the frame)
+        if t.guide_editing || t.cropping {
             if t.down.len() == 1 {
                 self.first_down(&mut t, kind, first, &samples, &mut out);
             } else {
@@ -1799,6 +1817,8 @@ impl CanvasSession {
     fn touch_selecting(&self, how: Option<SelectTouch>) {
         let mut t = self.touches();
         let closing = t.selecting.is_some() && how.is_none();
+        // another way of selecting chosen: the freehand shapes waiting are settled as they joined
+        let another = matches!((t.selecting, how), (Some(was), Some(now)) if was.kind != now.kind);
         t.selecting = how;
         if how.is_none() {
             t.take_freehand();
@@ -1806,11 +1826,10 @@ impl CanvasSession {
         }
         drop(t);
         // the tool closed: the shapes' paths go (a selection it opens with has none)
-        if closing {
+        if closing || another {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
-            if !st.selection_outlines.is_empty() {
-                st.selection_outlines.clear();
+            if st.settle_shapes() {
                 self.shared.frame(st);
             }
         }
@@ -2201,6 +2220,11 @@ impl CanvasSession {
                     out.push(TouchCommand::FillThreshold { threshold });
                 }
             }
+            Mode::Crop if id == t.stroke_pointer => {
+                drop(t);
+                self.crop_drag(at.0, at.1);
+                out.push(TouchCommand::CropChanged);
+            }
             Mode::Guide if id == t.stroke_pointer => {
                 // the handle stays put until the touch has gone far enough not to be a tap
                 if !t.guide_moved && dist(at, t.down_at) > GUIDE_SLOP * t.scale {
@@ -2527,6 +2551,14 @@ impl CanvasSession {
             t.guide_moved = false;
             t.guide_grab = self.guide_grab(at.0, at.1, t.handle_scale);
             out.push(TouchCommand::GuideTouched);
+            return;
+        }
+        // Crop and Resize: the touch takes the part of the frame it lands on
+        if t.cropping {
+            t.stroke_pointer = id;
+            t.mode = Mode::Crop;
+            self.crop_press(at.0, at.1);
+            out.push(TouchCommand::CropChanged);
             return;
         }
         // the modify button was tapped (or the pen is squeezed for the eyedropper, and touches):
@@ -2856,6 +2888,10 @@ impl CanvasSession {
             }
         }
         self.second_finger_on_box(t, out);
+        if t.mode == Mode::Crop {
+            self.crop_cancel_drag();
+            out.push(TouchCommand::CropChanged);
+        }
         out.push(TouchCommand::CursorGone);
         if t.mode == Mode::Finger {
             self.stroke_cancel();
@@ -2880,6 +2916,7 @@ impl CanvasSession {
                 | Mode::Picture
                 | Mode::Held
                 | Mode::Guide
+                | Mode::Crop
         ) {
             t.gesture_scale = 1.0;
             t.pinch.clear();
@@ -2906,9 +2943,9 @@ impl CanvasSession {
             t.scrub_legs = if t.settings.scrub { 0 } else { -1 };
         }
         t.rapid_due = Some(now + t.settings.rapid_undo_ms);
-        // in the guide editor the fingers only move the view: the handle taken stays where it was
-        // dragged, and they neither repeat, clear the layer nor swipe
-        if t.guide_editing {
+        // in the guide editor (and Crop and Resize) the fingers only move the view: the handle taken
+        // stays where it was dragged, and they neither repeat, clear the layer nor swipe
+        if t.guide_editing || t.cropping {
             t.guide_grab = None;
             t.rapid_due = None;
             t.scrub_legs = -1;
@@ -3019,7 +3056,7 @@ impl CanvasSession {
                 // fits, settling into place (a tap's fingers aren't a pinch), unless a plugin keeps
                 // the fit
                 let tap = Self::fingers_tapped(&t, now);
-                let fits = !t.fit_locked && t.tap_pointers == 2 && t.gesture_pair.is_none();
+                let fits = !t.fit_locked && !t.cropping && t.tap_pointers == 2 && t.gesture_pair.is_none();
                 if parted && !pinched && !cancelled && !tap && fits {
                     let flicked = Self::pinch_speed(&t, now) < QUICK_PINCH_SPEED;
                     if flicked && self.pinched_smaller_than_fit() {
@@ -3034,6 +3071,7 @@ impl CanvasSession {
                     && !tap
                     && t.view_moving
                     && !t.turn_locked
+                    && !t.cropping
                     && t.gesture_pair.is_none()
                     && !out.contains(&TouchCommand::Fit)
                     && self.settle_turn()
@@ -3239,6 +3277,17 @@ impl CanvasSession {
                 }
             }
             Mode::Guide => t.guide_grab = None,
+            // Crop and Resize's touch lifted: the frame stays where it was dragged (called off, it
+            // goes back to where the touch found it)
+            Mode::Crop => {
+                drop(t);
+                if cancelled {
+                    self.crop_cancel_drag();
+                } else {
+                    self.crop_release();
+                }
+                out.push(TouchCommand::CropChanged);
+            }
             // a tap on a handle rather than a drag of it: a curve's anchor steps to its next state
             Mode::Shape(i) => {
                 let tapped = !t.shape_dragged && now - t.tap_start <= TAP_MS && !cancelled;
@@ -3561,7 +3610,7 @@ impl CanvasSession {
     fn fingers_did_tap(&self, t: &mut Touches, out: &mut Vec<TouchCommand>) {
         let undo_taps = self.undo_taps_allowed(t);
         match t.tap_pointers {
-            _ if t.guide_editing => {}
+            _ if t.guide_editing || t.cropping => {}
             2 if undo_taps => out.push(TouchCommand::Undo),
             3 if undo_taps => out.push(TouchCommand::Redo),
             4 => {
@@ -5367,6 +5416,70 @@ mod tests {
         s.guide_edit_end(true);
         s.fit_view();
         assert!(zoom(&s) < fitted * 0.9, "{} {fitted}", zoom(&s));
+    }
+
+    #[test]
+    fn in_crop_a_touch_drags_the_frame_and_two_fingers_move_the_canvas_with_the_frame_on_it() {
+        let s = shown(1.0);
+        s.crop_begin();
+        {
+            let mut st = s.shared.lock();
+            st.view = st.view_motion.take().map(|m| m.to).or(st.view);
+        }
+        s.set_touch_cropping(true);
+        let frame = |s: &CanvasSession| {
+            let c = s.crop_shown().unwrap();
+            (c.x, c.y, c.width, c.height)
+        };
+        assert_eq!(frame(&s), (0.0, 0.0, 400.0, 300.0));
+        // the frame's right side's middle, in the window
+        let c = s.crop_shown().unwrap().corners;
+        let (rx, ry) = ((c[2] + c[4]) / 2.0, (c[3] + c[5]) / 2.0);
+        // dragged in: narrower, kept as it lifts, nothing painted
+        let out = s.touch_down(1, PointerKind::Finger, at(rx, ry, 0.0));
+        assert!(out.contains(&TouchCommand::CropChanged), "{out:?}");
+        let out = s.touch_move(1, at(rx - 60.0, ry, 16.0));
+        assert!(out.contains(&TouchCommand::CropChanged), "{out:?}");
+        let narrower = frame(&s);
+        assert!(narrower.2 < 360.0, "{narrower:?}");
+        let out = s.touch_up(1, at(rx - 60.0, ry, 32.0));
+        assert!(out.contains(&TouchCommand::CropChanged), "{out:?}");
+        assert_eq!(frame(&s), narrower);
+        assert!(s.shared.lock().stroke.is_none());
+        // a second finger puts the frame back where the first found it, and the two move the
+        // canvas with the frame on it
+        let before = s.crop_shown().unwrap().corners;
+        s.touch_down(1, PointerKind::Finger, at(rx - 60.0, ry, 100.0));
+        s.touch_move(1, at(rx - 120.0, ry, 116.0));
+        assert!(frame(&s).2 < narrower.2);
+        let out = s.touch_down(2, PointerKind::Finger, at(200.0, 300.0, 120.0));
+        assert!(out.contains(&TouchCommand::CropChanged), "{out:?}");
+        assert_eq!(frame(&s), narrower, "taken back");
+        for i in 1..=10 {
+            let (x, ms) = (i as f32 * 5.0, 120.0 + f64::from(i) * 8.0);
+            s.touch_move(1, at(rx - 120.0 + x, ry, ms));
+            s.touch_move(2, at(200.0 + x, 300.0, ms));
+        }
+        s.touch_up(2, at(250.0, 300.0, 300.0));
+        s.touch_up(1, at(rx - 70.0, ry, 308.0));
+        assert_eq!(frame(&s), narrower, "the frame stays on the canvas");
+        let after = s.crop_shown().unwrap().corners;
+        assert!(after[0] - before[0] > 30.0 && (after[1] - before[1]).abs() < 5.0, "{before:?} {after:?}");
+        // two fingers tapped undo nothing; a quick pinch in doesn't fit the canvas
+        s.touch_down(1, PointerKind::Finger, at(100.0, 100.0, 1000.0));
+        s.touch_down(2, PointerKind::Finger, at(300.0, 100.0, 1010.0));
+        let mut out = s.touch_up(2, at(300.0, 100.0, 1080.0));
+        out.extend(s.touch_up(1, at(100.0, 100.0, 1090.0)));
+        assert!(!out.contains(&TouchCommand::Undo), "{out:?}");
+        let out = pinch(&s, -5.0, 120.0, 0.0);
+        assert!(!out.contains(&TouchCommand::Fit), "{out:?}");
+        assert_eq!(frame(&s), narrower);
+        // closed: a touch paints again
+        s.set_touch_cropping(false);
+        s.crop_end(false);
+        let out = s.touch_down(1, PointerKind::Finger, at(400.0, 300.0, 5000.0));
+        assert!(!out.contains(&TouchCommand::CropChanged), "{out:?}");
+        s.touch_up(1, at(400.0, 300.0, 5016.0));
     }
 
     #[test]

@@ -334,6 +334,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             TouchCommand.GuideTouched -> vm.guideTouched(touched = true)
             TouchCommand.GuideChanged -> vm.guideTouched(touched = false)
             is TouchCommand.GuideNodeTapped -> vm.guideNodeMenu = CanvasViewModel.GuideNodeMenu(c.point?.toInt(), Offset(c.x, c.y))
+            // Crop and Resize: the touch moved its frame or let it go
+            TouchCommand.CropChanged -> vm.cropTouched()
         }
     }
 
@@ -395,6 +397,8 @@ class CanvasSurfaceView(context: Context, private val vm: CanvasViewModel) : Sur
             s.setTouchTransforming(if (vm.transforming) io.github.artcraftandroid.procraft.core.TransformTouch(vm.advancedMesh) else null)
             // the guide editor's touch drags a handle; fingers only move the view
             s.setTouchGuideEditing(vm.guideEditing)
+            // Crop and Resize's touch drags its frame; fingers move the canvas with it
+            s.setTouchCropping(vm.cropRect != null)
             // the companion's Zoom or Move: a lone press zooms or moves the canvas
             s.setTouchCompanion(
                 when (vm.companionMode) {

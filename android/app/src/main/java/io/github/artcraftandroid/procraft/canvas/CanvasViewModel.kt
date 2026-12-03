@@ -5719,6 +5719,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var cropSnapFade by mutableStateOf(0f)
         private set
+    /** The window outside the frame (convex polygons, x and y in turn, window pixels), darkened by [cropVeilColour]. */
+    var cropVeil by mutableStateOf<List<List<Float>>>(emptyList())
+        private set
+    var cropVeilColour by mutableStateOf(0)
+        private set
+    /** The frame where it reaches past the canvas (convex polygons), in the background's colour [cropSurroundColour]: the canvas as it would grow. */
+    var cropSurround by mutableStateOf<List<List<Float>>>(emptyList())
+        private set
+    var cropSurroundColour by mutableStateOf(0)
+        private set
 
     /** The crop as the core has it now. */
     private fun readCrop() {
@@ -5726,7 +5736,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         cropRect = c?.let { androidx.compose.ui.geometry.Rect(it.x, it.y, it.x + it.width, it.y + it.height) }
         cropReadout = c?.readout
         cropSnapLines = c?.snapLines ?: emptyList()
+        cropVeil = c?.veil ?: emptyList()
+        cropSurround = c?.surround ?: emptyList()
         if (c == null) return
+        cropVeilColour = c.veilColour.toInt()
+        cropSurroundColour = c.surroundColour.toInt()
         cropSnapFade = c.snapFade
         cropAngle = c.angle
         cropResample = c.resample
@@ -5761,26 +5775,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         cropSettingsOpen = false
     }
 
-    /** A press on the frame at window point [at]: near a corner or a side's middle it takes that, else the whole frame. */
-    fun cropPress(at: Offset) {
-        session?.cropPress(at.x, at.y)
-        readCrop()
-    }
+    /** The canvas's touches moved the crop's frame or let it go (they drag it; two fingers move the canvas with it). */
+    fun cropTouched() = readCrop()
 
-    /** The drag on the frame reached window point [at]. */
-    fun cropDrag(at: Offset) {
-        session?.cropDrag(at.x, at.y)
-        readCrop()
-    }
-
-    fun cropRelease() {
-        session?.cropRelease()
-        readCrop()
-    }
-
+    /** The turn: the picture turns under the frame, which stays where it shows. */
     fun changeCropAngle(radians: Float) {
         session?.cropSetAngle(radians)
-        readCrop()
+        refreshView()
     }
 
     fun changeCropResample(on: Boolean) {
@@ -9193,14 +9194,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun chooseSelectionKind(kind: SelectionKind) {
-        closeFreehand()
+        // the freehand shapes waiting (an open path closed first) are settled as they joined
+        settleSelectionShapes()
         selectionKind = kind
         transformPrefs.edit().putString(SELECTION_KIND, kind.name).apply()
         showSelectionLook()
     }
 
+    /** Add or Remove: what comes next joins so, and the freehand shapes waiting (an open path closed first) are joined so now. */
     fun chooseSelectionRemoves(removes: Boolean) {
         selectionRemoves = removes
+        settleSelectionShapes()
+    }
+
+    /** The freehand path still open closed, and the shapes waiting joined to the selection as Add or Remove now says: their dashed paths go. */
+    private fun settleSelectionShapes() {
+        closeFreehand()
+        if (session?.settleSelectionShapes(join) == true) selectionChanged()
     }
 
     /** How a selection joins the one there is: selecting by colour always adds, and so does anything with nothing selected yet (Remove greyed). */
@@ -9950,6 +9960,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             // the guide's lines follow the canvas
             guide = it.guide()
         }
+        // and the crop's frame, what it darkens and what it shows past the canvas
+        if (cropRect != null) readCrop()
         // the shape's handles follow the canvas
         if (quickShape != null) quickShape = session?.quickshapeInfo()
     }

@@ -2405,6 +2405,8 @@ final class CanvasModel {
         session.setTouchTransforming(transforming: transforming ? TransformTouch(advancedMesh: transform.advancedMesh) : nil)
         // the guide editor's touch drags a handle; fingers only move the view
         session.setTouchGuideEditing(editing: guide.editing)
+        // Crop and Resize's touch drags its frame; fingers move the canvas with it
+        session.setTouchCropping(cropping: crop.shown != nil)
         // a touch on the canvas closes an adjustment's menu and liquify's popups
         closedAdjustMenu = adjustMenuAt != nil
         if adjustment != nil {
@@ -2474,6 +2476,10 @@ final class CanvasModel {
         // the shape's handles follow the canvas
         if quickShape != nil {
             quickShape = session.quickshapeInfo()
+        }
+        // and the crop's frame, what it darkens and what it shows past the canvas
+        if crop.shown != nil {
+            crop.read()
         }
     }
 

@@ -1669,6 +1669,8 @@ impl Interface {
                 TouchCommand::GuideNodeTapped { point, x, y } => {
                     self.guide_editor.node_tapped(ctx, point, egui::pos2(x, y) / ctx.pixels_per_point());
                 }
+                // (the crop's frame is read each frame)
+                TouchCommand::CropChanged => {}
             }
         }
         // a slid threshold redoes the whole fill: once a frame, at the last
