@@ -2403,7 +2403,7 @@ pub(crate) fn brush_from(file: &BrushFile) -> Brush {
         roughness: stock(&file.roughness),
     };
     // its own preview, if it can be shown
-    b.thumbnail = file.thumbnail.as_deref().filter(|t| thumbnail_pixels(t).is_some()).map(Into::into);
+    b.thumbnail = file.thumbnail.as_deref().filter(|t| own_thumbnail_pixels(t).is_some()).map(Into::into);
     // drawn by a plugin's brush engine, if one was
     b.engine = file.engine.as_ref().map(|(engine, data)| procraft_engine::brush::OutsideBrush {
         engine: engine.clone(),
@@ -2421,6 +2421,13 @@ pub(crate) fn brush_from(file: &BrushFile) -> Brush {
 
 /// A preview image (PNG) as premultiplied RGBA8, with its width and height; none if it can't be
 /// read.
+/// A brush's own preview's pixels (see [`thumbnail_pixels`]), none for the clear 1 × 1 stand-in a
+/// set file holds where no stroke could be drawn for it as it was written (a plugin's set, written
+/// with no GPU): shown as supplied, each such brush was blank in the library (Discord, 12-04).
+pub(crate) fn own_thumbnail_pixels(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    thumbnail_pixels(bytes).filter(|(w, h, rgba)| !(*w == 1 && *h == 1 && rgba.get(3) == Some(&0)))
+}
+
 pub(crate) fn thumbnail_pixels(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h, channels, buf) = decode_picture(bytes)?;
     let mut rgba = Vec::with_capacity(w * h * 4);

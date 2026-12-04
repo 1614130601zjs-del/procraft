@@ -990,7 +990,7 @@ impl CanvasSession {
 
         let (w, h) = (width.clamp(16, 2048), height.clamp(16, 1024));
         let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
-        if let Some((tw, th, rgba)) = brush.thumbnail.as_deref().and_then(crate::brush_files::thumbnail_pixels) {
+        if let Some((tw, th, rgba)) = brush.thumbnail.as_deref().and_then(crate::brush_files::own_thumbnail_pixels) {
             let rgba = if (tw, th) == (w, h) { rgba } else { preview::fit_image(&rgba, (tw, th), w, h) };
             return Some(ThumbnailImage { width: w, height: h, rgba });
         }
@@ -1170,7 +1170,7 @@ impl CanvasSession {
             let mut st = self.shared.lock();
             let mut pictures = Vec::new();
             for ((mut brush, look), waiting) in next.into_iter().zip(looks).zip(waiting) {
-                let shows_own = brush.thumbnail.as_deref().and_then(crate::brush_files::thumbnail_pixels).is_some();
+                let shows_own = brush.thumbnail.as_deref().and_then(crate::brush_files::own_thumbnail_pixels).is_some();
                 if !waiting || shows_own || st.drawn_previews.holds(look) || crate::drawn_previews::has_stock_png(look)
                 {
                     continue;
@@ -1626,6 +1626,30 @@ mod tests {
         if s.prepare_offscreen() {
             assert!(s.brush_preview(b.set, b.index, 16, 16).is_some());
             assert_eq!(s.shared.lock().drawn_previews.missed, 1, "drawn");
+        }
+    }
+
+    /// The clear 1 × 1 stand-in for a preview a set file holds where none could be drawn as it was
+    /// written (Lasso fill's set, written with no GPU: Discord, 12-04) shows the brush's stroke, not
+    /// nothing; read from a set file, the brush has no preview of its own.
+    #[test]
+    fn a_set_file_s_stand_in_preview_shows_the_stroke_drawn() {
+        let stand_in = crate::project::rgba_png(1, 1, &[0, 0, 0, 0]);
+        assert!(crate::brush_files::own_thumbnail_pixels(&stand_in).is_none());
+        // a picture of its own, clear or a single pixel of colour, stays
+        assert!(crate::brush_files::own_thumbnail_pixels(&crate::project::rgba_png(16, 16, &[0; 1024])).is_some());
+        assert!(crate::brush_files::own_thumbnail_pixels(&crate::project::rgba_png(1, 1, &[9, 9, 9, 255])).is_some());
+        let set = crate::plugin_file::tests::fill_brushes_file();
+        let (_, read) = procraft_engine::brushfile::read_set(&set).unwrap();
+        let brushes: Vec<Brush> = read.iter().map(crate::brush_files::brush_from).collect();
+        assert_eq!(brushes.len(), 6);
+        assert!(brushes.iter().all(|b| b.thumbnail.is_none()), "a stand-in kept as the brush's own preview");
+        let mut brush = Brush::round_pen();
+        brush.thumbnail = Some(Arc::from(stand_in));
+        let s = CanvasSession::new(64, 64);
+        if s.prepare_offscreen() {
+            let shown = s.drawn_preview(brush, 106, 32).unwrap();
+            assert!(shown.rgba.chunks(4).any(|p| p.get(3).is_some_and(|&a| a > 0)), "a blank preview");
         }
     }
 
