@@ -5520,7 +5520,15 @@ fn artworks_save_and_open() {
     // saving again over the same folder works, and a deleted layer's file goes away
     assert!(opened.delete_layer(top));
     opened.save(dir.to_string_lossy().into_owned()).unwrap();
-    assert_eq!(std::fs::read_dir(dir.join("layers")).unwrap().count(), 1);
+    // (the layer left's picture and its thumbnail beside it)
+    let mut left: Vec<String> = std::fs::read_dir(dir.join("layers"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into())
+        .collect();
+    left.sort();
+    let id = opened.layers()[0].id;
+    assert_eq!(left, [format!("{id}.png"), format!("{id}.thumb.png")]);
     assert!(CanvasSession::open(dir.join("missing").to_string_lossy().into_owned()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -11386,6 +11394,217 @@ fn playing_keeps_the_beat_however_late_a_frame_came() {
     assert!(drift < 1e-6, "off the beat by {drift} ms after 100 frames");
 }
 
+/// An animation of `frames` frames, each a group of `per` layers with strokes of their own, on a
+/// `side` canvas with the composite's caches on (as on a tablet, which keeps layers to a budget),
+/// Animation Assist on with a background and a foreground frame if `framed`.
+fn grouped_animation(side: u32, frames: u32, per: u32, framed: bool) -> Option<std::sync::Arc<CanvasSession>> {
+    let s = session(side, 1600)?;
+    s.set_brush_size(0.6);
+    for k in 0..frames {
+        let mut ids = Vec::new();
+        for j in 0..per {
+            if k + j > 0 {
+                s.add_layer();
+            }
+            s.set_color((k * per + j) as f32 / (frames * per) as f32, 0.4, 0.8);
+            let x = 150.0 + 90.0 * k as f32 + 20.0 * j as f32;
+            s.stroke_begin(PointerKind::Finger, vec![sample(x, 150.0, 0.0)]);
+            s.stroke_add(
+                (1..30)
+                    .map(|i| sample(x + (i % 4) as f32 * 30.0, 150.0 + i as f32 * 40.0, f64::from(i) * 8.0))
+                    .collect(),
+            );
+            s.stroke_end(vec![]);
+            ids.push(s.layers().iter().find(|l| l.current).unwrap().id);
+        }
+        // the frame's layers as a group, the next frame's layers added above it
+        for id in &ids[..ids.len() - 1] {
+            s.pick_layer(*id);
+        }
+        let group = s.group_picked();
+        assert_ne!(group, 0);
+        assert!(s.select_layer(group));
+    }
+    assert_eq!(procraft_engine::animation::frames(&s.shared.lock().doc).len(), frames as usize);
+    assert!(s.set_animation_assist(true));
+    if framed {
+        let mut a = s.animation_settings().unwrap();
+        a.background = true;
+        a.foreground = true;
+        s.set_animation_settings(a);
+    }
+    s.shared.lock().canvas.as_mut().unwrap().set_resident_budget(8 << 30);
+    Some(s)
+}
+
+/// While an animation with a background and a foreground frame plays, the picture of what frames
+/// each played frame (the background, its frame, the foreground frame) is made once and kept from
+/// frame to frame, and each frame shows exactly as it does composited whole without it.
+#[test]
+fn playing_between_a_background_and_a_foreground_frame_keeps_their_picture() {
+    let Some(s) = grouped_animation(512, 6, 2, true) else { return };
+    let sequence = s.animation_sequence();
+    let places = s.animation_played_places();
+    assert!(places.len() >= 3, "{places:?}");
+    let mut kept = Vec::new();
+    for &slot in &places {
+        s.set_play_frame(Some(sequence[slot as usize]));
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render_finished(gpu, &mut st.doc);
+        assert!(canvas.composites_cached(), "playing frame {slot} without the picture of what frames it");
+        let cached = canvas.read_composite(gpu).unwrap();
+        // the same frame composited whole, without caches
+        canvas.set_cache_composites(false);
+        canvas.invalidate();
+        canvas.render_finished(gpu, &mut st.doc);
+        let whole = canvas.read_composite(gpu).unwrap();
+        canvas.set_cache_composites(true);
+        canvas.invalidate();
+        canvas.render_finished(gpu, &mut st.doc);
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        // (as the composite made around pictures is anywhere: within 2 a channel, see
+        // `the_composite_made_around_pictures_of_the_other_layers_is_the_whole_one`)
+        let off = cached.iter().zip(&whole).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        let most = cached.iter().zip(&whole).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let first = cached.iter().zip(&whole).position(|(a, b)| a.abs_diff(*b) > 2).unwrap_or(0) / 4;
+        assert_eq!(off, 0, "frame {slot} shows otherwise around the kept picture: by up to {most}, first at {first}");
+        kept.push(cached);
+    }
+    // each played frame shows something of its own
+    assert!(kept.windows(2).all(|w| w[0] != w[1]));
+    s.set_play_frame(None);
+}
+
+/// Played between a background and a foreground frame on a budget that keeps only some of the
+/// layers on the GPU (a tablet's), each frame shows as it does composited whole, and no more
+/// layers are kept than fit: of the frames between, only the played one's are brought back (not
+/// every frame's at every frame).
+#[test]
+fn playing_framed_frames_on_a_budget_brings_back_only_the_one_played() {
+    let Some(s) = grouped_animation(512, 10, 2, true) else { return };
+    let ids: Vec<procraft_engine::document::LayerId> = s.shared.lock().doc.pixel_layer_ids().collect();
+    assert_eq!(ids.len(), 20);
+    let most = {
+        let mut guard = s.shared.lock();
+        let canvas = guard.canvas.as_mut().unwrap();
+        // room for eight of its twenty layers, past what the history takes
+        let per = 512 * 512 * 4;
+        let history = canvas.history_bytes() / per * per;
+        canvas.set_resident_budget(history + 8 * per);
+        canvas.most_resident()
+    };
+    assert_eq!(most, 8);
+    let sequence = s.animation_sequence();
+    let places = s.animation_played_places();
+    assert_eq!(places.len(), 8, "{places:?}");
+    let mut shown = Vec::new();
+    for round in 0..2 {
+        for (k, &slot) in places.iter().enumerate() {
+            s.set_play_frame(Some(sequence[slot as usize]));
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.render_finished(gpu, &mut st.doc);
+            // (the layers not needed parked, as the frames drawn meanwhile do a few at a time)
+            for _ in 0..1000 {
+                if !canvas.wants_frame() {
+                    break;
+                }
+                canvas.settings_dragged(None);
+                canvas.render(gpu, &mut st.doc, None);
+            }
+            assert!(canvas.composites_cached(), "playing frame {slot} without the picture of what frames it");
+            let on_gpu = ids.iter().filter(|id| canvas.layer_on_gpu(**id)).count();
+            assert!(on_gpu <= most, "{on_gpu} layers on the GPU playing frame {slot}, room for {most}");
+            let cached = canvas.read_composite(gpu).unwrap();
+            if round == 0 {
+                // the same frame composited whole, without caches
+                canvas.set_cache_composites(false);
+                canvas.invalidate();
+                canvas.render_finished(gpu, &mut st.doc);
+                let whole = canvas.read_composite(gpu).unwrap();
+                canvas.set_cache_composites(true);
+                canvas.invalidate();
+                canvas.render_finished(gpu, &mut st.doc);
+                let off = cached.iter().zip(&whole).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+                assert_eq!(off, 0, "frame {slot} shows otherwise around the kept picture");
+                shown.push(cached);
+            } else {
+                assert!(shown.get(k) == Some(&cached), "frame {slot} shows otherwise played again");
+            }
+            assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        }
+    }
+    assert!(shown.windows(2).all(|w| w[0] != w[1]));
+    s.set_play_frame(None);
+}
+
+/// What playing an animation costs a frame: frames each a group of four layers, on a 2048 canvas
+/// drawn to a 1600 window, plain and between a background and a foreground frame. Prints the median
+/// and longest frame, a still frame for comparison, and the first frame after playing stops.
+#[test]
+#[ignore = "measures; run alone with --ignored --nocapture"]
+fn playing_grouped_frames_costs() {
+    use std::time::{Duration, Instant};
+    for framed in [false, true] {
+        const FRAMES: u32 = 12;
+        const PER: u32 = 4;
+        let Some(s) = grouped_animation(2048, FRAMES, PER, framed) else { return };
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let view = window_view(&s, 1600);
+        let draw = || {
+            let started = Instant::now();
+            s.draw(
+                &view,
+                procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+                (1600, 1600),
+                procraft_engine::profile::Profile::Srgb,
+                started,
+            );
+            let (done, drawn) = std::sync::mpsc::channel();
+            gpu.queue.on_submitted_work_done(move || {
+                let _ = done.send(());
+            });
+            while drawn.try_recv().is_err() {
+                let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            started.elapsed()
+        };
+        for _ in 0..3 {
+            draw();
+        }
+        let still = (0..10).map(|_| draw()).max().unwrap_or_default();
+        let sequence = s.animation_sequence();
+        let mut times = Vec::new();
+        for round in 0..4 {
+            for slot in s.animation_played_places() {
+                let started = Instant::now();
+                s.set_play_frame(Some(sequence[slot as usize]));
+                draw();
+                if round > 0 {
+                    times.push(started.elapsed());
+                }
+            }
+        }
+        s.set_play_frame(None);
+        let after_stop = draw();
+        times.sort();
+        let (median, longest) = (times[times.len() / 2], times[times.len() - 1]);
+        println!(
+            "playing {FRAMES} frames of {PER} grouped layers on a 2048 canvas{}: median {:.2} ms, longest {:.2} ms; \
+             still {:.2} ms; first frame after stopping {:.2} ms",
+            if framed { " between a background and a foreground frame" } else { "" },
+            median.as_secs_f64() * 1e3,
+            longest.as_secs_f64() * 1e3,
+            still.as_secs_f64() * 1e3,
+            after_stop.as_secs_f64() * 1e3,
+        );
+    }
+}
+
 #[test]
 fn playing_an_animation_draws_each_frame_within_its_time() {
     // #445: how long the canvas takes to show each frame as an animation plays (its frame changed,
@@ -14137,13 +14356,14 @@ fn saving_while_idle_writes_only_what_changed() {
     assert!(s.save_if_idle(path.clone()).unwrap());
     // a new layer: the first one's file isn't written again
     let first = s.layers()[0].id;
-    let file = dir.join("layers").read_dir().unwrap().flatten().next().unwrap().path();
+    let file = dir.join("layers").join(format!("{first}.png"));
     let written = std::fs::metadata(&file).unwrap().modified().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
     s.add_layer();
     assert!(s.save_if_idle(path.clone()).unwrap());
     assert_eq!(std::fs::metadata(&file).unwrap().modified().unwrap(), written);
-    assert_eq!(dir.join("layers").read_dir().unwrap().count(), 2);
+    // (each layer's picture and its thumbnail)
+    assert_eq!(dir.join("layers").read_dir().unwrap().count(), 4);
     // a layer whose file has gone is written again, though it hasn't changed
     std::fs::remove_file(&file).unwrap();
     assert!(s.save_if_idle(path.clone()).unwrap());
@@ -29538,4 +29758,269 @@ fn applying_while_preview_is_held_keeps_the_adjustment() {
     assert_eq!(pixel(&s, 32, 32), again);
     assert!(s.undo().is_some());
     assert_eq!(pixel(&s, 32, 32), adjusted);
+}
+
+/// While a touch drags it a motion blur is drawn at a part of the canvas's size by its amount (a
+/// third at its whole amount), a perspective blur likewise (a quarter at its whole amount), any
+/// other filter whole.
+#[test]
+fn a_dragged_blur_is_drawn_at_a_part_of_the_canvas_by_its_amount() {
+    use crate::adjust::{PerspectiveKind, dragged_divisor, perspective};
+    use procraft_gpu::Filter;
+    let motion = |amount: f32| dragged_divisor(&Filter::Motion { along: [amount * 256.0 * 0.6, amount * 256.0 * 0.8] });
+    assert_eq!([motion(0.0), motion(0.1), motion(0.4), motion(0.5), motion(0.8), motion(1.0)], [1, 1, 1, 2, 2, 3]);
+    for kind in [PerspectiveKind::Positional, PerspectiveKind::Directional] {
+        let zoom = |amount: f32| dragged_divisor(&perspective([10.0, 10.0], kind, amount, 0.3));
+        assert_eq!([zoom(0.0), zoom(0.1), zoom(0.3), zoom(0.5), zoom(0.8), zoom(1.0)], [1, 1, 1, 2, 3, 4], "{kind:?}");
+    }
+    assert_eq!(dragged_divisor(&Filter::Blur { sigma: 50.0 }), 1);
+    assert_eq!(dragged_divisor(&Filter::Motion { along: [f32::NAN, 0.0] }), 1);
+}
+
+/// A motion blur dragged by a touch is drawn smaller (its taps fewer) as it follows the drag, and
+/// whole once the touch lifts; kept while the touch still holds it, it is kept whole. A
+/// perspective blur likewise.
+#[test]
+fn a_dragged_motion_blur_is_drawn_smaller_and_whole_once_let_go() {
+    use crate::Adjustment;
+    use crate::adjust::PerspectiveKind;
+    let Some(s) = session(512, 512) else { return };
+    s.shared.lock().display_scale = 1.0;
+    // fine lines across the drag's way, which drawn smaller lose their detail
+    s.set_brush_size(0.05);
+    s.set_color(0.0, 0.0, 0.0);
+    for k in 0..24 {
+        let x = 40.0 + k as f32 * 18.0;
+        s.stroke_begin(PointerKind::Finger, vec![sample(x, 60.0, 0.0)]);
+        s.stroke_add(vec![sample(x + 6.0, 450.0, 60.0)]);
+        s.stroke_end(vec![]);
+    }
+    let layer = |s: &CanvasSession| {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let current = st.doc.current();
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render(gpu, &mut st.doc, None);
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
+        canvas.read_layer(gpu, current).unwrap()
+    };
+    let ink = |pixels: &[u8]| pixels.as_chunks::<4>().0.iter().map(|p| u64::from(p[3])).sum::<u64>() as f64;
+    let before = layer(&s);
+    // the blur set whole, as without a touch (450 points of a 500-point drag: 90%)
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    s.adjustment_motion(450.0, 0.0);
+    let whole = layer(&s);
+    assert_ne!(whole, before);
+    assert!(s.adjustment_end(false));
+    assert_eq!(layer(&s), before);
+    // dragged as far by a touch: drawn at a third of the size as it moves
+    let drag = || {
+        s.touch_down(1, PointerKind::Finger, vec![sample(30.0, 256.0, 0.0)]);
+        for i in 1..=10 {
+            s.touch_move(1, vec![sample(30.0 + 45.0 * i as f32, 256.0, f64::from(i) * 16.0)]);
+        }
+    };
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    drag();
+    {
+        let st = s.shared.lock();
+        assert!(st.filter_smaller);
+        assert_eq!(st.last_filter.map(|f| crate::adjust::dragged_divisor(&f)), Some(3));
+    }
+    let dragged = layer(&s);
+    assert_ne!(dragged, whole, "drawn smaller as it is dragged");
+    // the same blur all the same: as much ink, spread alike
+    let (a, b) = (ink(&dragged), ink(&whole));
+    assert!((a / b - 1.0).abs() < 0.03, "drawn smaller {a}, whole {b}");
+    // let go: whole
+    s.touch_up(1, vec![sample(480.0, 256.0, 200.0)]);
+    assert!(!s.shared.lock().filter_smaller);
+    assert_eq!(layer(&s), whole, "drawn whole once let go");
+    assert!(s.adjustment_end(true));
+    assert_eq!(layer(&s), whole, "kept whole");
+    assert!(s.undo().is_some());
+    assert_eq!(layer(&s), before);
+    // kept while the touch still holds it: whole
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    drag();
+    assert!(s.adjustment_end(true));
+    s.touch_cancel();
+    assert_eq!(layer(&s), whole, "kept whole as the touch held it");
+    assert!(s.undo().is_some());
+    // a second finger turning the drag into a pinch: whole
+    assert!(s.adjustment_start(Adjustment::MotionBlur));
+    drag();
+    s.touch_down(2, PointerKind::Finger, vec![sample(300.0, 300.0, 180.0)]);
+    assert!(!s.shared.lock().filter_smaller);
+    assert_eq!(layer(&s), whole, "drawn whole as another finger lands");
+    s.touch_cancel();
+    assert!(s.adjustment_end(false));
+    // a perspective blur dragged: a quarter of the size at its whole amount, whole once let go
+    assert!(s.adjustment_start(Adjustment::PerspectiveBlur));
+    s.adjust_perspective(PerspectiveKind::Positional, 1.0, None, 0.0);
+    let whole = layer(&s);
+    s.shared.lock().adjust_dragged = true;
+    s.adjust_perspective(PerspectiveKind::Positional, 1.0, None, 0.0);
+    assert!(s.shared.lock().filter_smaller);
+    let dragged = layer(&s);
+    assert_ne!(dragged, whole);
+    let (a, b) = (ink(&dragged), ink(&whole));
+    assert!((a / b - 1.0).abs() < 0.03, "drawn smaller {a}, whole {b}");
+    s.adjust_drag_ended();
+    assert_eq!(layer(&s), whole);
+    assert!(s.adjustment_end(false));
+}
+
+/// What a frame of a motion or perspective blur's drag costs on a 4096 canvas: drawn whole (as
+/// it was drawn while dragged before, and still is once let go) and drawn smaller (as a touch
+/// drags it now), at 60% and all of its amount. Each frame: the blur set, the layer drawn
+/// through it and the canvas drawn to a 1600 window, the GPU's work waited for.
+#[test]
+#[ignore = "measures; run alone with --ignored --nocapture"]
+fn a_dragged_blur_costs() {
+    use crate::Adjustment;
+    use crate::adjust::PerspectiveKind;
+    use std::time::{Duration, Instant};
+    const SIDE: u32 = 4096;
+    let Some(s) = session(SIDE, 1600) else { return };
+    s.shared.lock().display_scale = 1.0;
+    s.set_brush_size(1.0);
+    for k in 0..10 {
+        let y = 150.0 + k as f32 * 140.0;
+        s.set_color(k as f32 / 10.0, 0.6, 0.7);
+        s.stroke_begin(PointerKind::Finger, vec![sample(100.0, y, 0.0)]);
+        s.stroke_add(
+            (1..40)
+                .map(|i| sample(100.0 + i as f32 * 35.0, y + (i as f32 * 0.4).sin() * 60.0, f64::from(i) * 8.0))
+                .collect(),
+        );
+        s.stroke_end(vec![]);
+    }
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let view = window_view(&s, 1600);
+    let draw = || {
+        s.draw(
+            &view,
+            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            (1600, 1600),
+            procraft_engine::profile::Profile::Srgb,
+            Instant::now(),
+        );
+        let (done, drawn) = std::sync::mpsc::channel();
+        gpu.queue.on_submitted_work_done(move || {
+            let _ = done.send(());
+        });
+        while drawn.try_recv().is_err() {
+            let _ = gpu.device.poll(procraft_gpu::wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    };
+    for _ in 0..3 {
+        draw();
+    }
+    for adjustment in [Adjustment::MotionBlur, Adjustment::PerspectiveBlur] {
+        for amount in [0.6_f32, 1.0] {
+            let mut medians = Vec::new();
+            for dragged in [false, true] {
+                assert!(s.adjustment_start(adjustment));
+                let mut times = Vec::new();
+                for k in 0..14 {
+                    // a little different each frame, as a drag is
+                    let a = amount - 0.002 * (k % 2) as f32;
+                    let started = Instant::now();
+                    s.shared.lock().adjust_dragged = dragged;
+                    match adjustment {
+                        Adjustment::MotionBlur => s.adjustment_motion(a * crate::adjust::MOTION_DRAG_PT, 0.0),
+                        _ => s.adjust_perspective(PerspectiveKind::Positional, a, None, 0.0),
+                    }
+                    draw();
+                    if k >= 4 {
+                        times.push(started.elapsed());
+                    }
+                }
+                assert!(s.adjustment_end(false));
+                times.sort();
+                medians.push(times[times.len() / 2]);
+            }
+            println!(
+                "{adjustment:?} at {:.0}% on a {SIDE} canvas: whole {:.1} ms a frame, dragged {:.1} ms ({:.1}x)",
+                amount * 100.0,
+                medians[0].as_secs_f64() * 1e3,
+                medians[1].as_secs_f64() * 1e3,
+                medians[0].as_secs_f64() / medians[1].as_secs_f64().max(1e-9),
+            );
+        }
+    }
+    assert_eq!(gpu.errors(), 0);
+}
+
+/// Each layer saved keeps a small thumbnail beside it, and the artwork opened again shows them in
+/// the Layers panel before its canvas is made (an artwork of big layers takes a while to make its
+/// canvas of), the canvas's own once it is; a layer deleted takes its thumbnail with it at the
+/// next save.
+#[test]
+fn layer_thumbnails_are_kept_with_the_artwork_and_shown_before_its_canvas() {
+    let Some(s) = session(300, 300) else { return };
+    s.set_brush_size(0.5);
+    let current = |s: &CanvasSession| s.layers().iter().find(|l| l.current).unwrap().id;
+    s.set_color(0.9, 0.2, 0.1);
+    s.stroke_begin(PointerKind::Finger, vec![sample(40.0, 60.0, 0.0)]);
+    s.stroke_add((1..20).map(|i| sample(40.0 + i as f32 * 12.0, 60.0 + i as f32 * 9.0, f64::from(i) * 8.0)).collect());
+    s.stroke_end(vec![]);
+    let first = current(&s);
+    s.add_layer();
+    s.set_color(0.1, 0.3, 0.9);
+    s.stroke_begin(PointerKind::Finger, vec![sample(250.0, 40.0, 0.0)]);
+    s.stroke_add(
+        (1..20).map(|i| sample(250.0 - i as f32 * 10.0, 40.0 + i as f32 * 12.0, f64::from(i) * 8.0)).collect(),
+    );
+    s.stroke_end(vec![]);
+    let second = current(&s);
+    let dir = std::env::temp_dir().join(format!("procraft-layer-thumbnails-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.to_string_lossy().into_owned();
+    s.save(path.clone()).unwrap();
+    let kept_file = |id: u64| dir.join("layers").join(format!("{id}.thumb.png"));
+    assert!(kept_file(first).exists() && kept_file(second).exists());
+    // as the canvas makes them
+    let made = [first, second].map(|id| s.layer_thumbnail(id, 64).unwrap());
+    // opened again: before its canvas is made, the kept ones, alike
+    let opened = CanvasSession::open(path.clone()).unwrap();
+    let versions = opened.layer_versions();
+    assert_eq!(versions.iter().map(|v| v.id).collect::<Vec<_>>(), [first, second]);
+    for (id, made) in [first, second].iter().zip(&made) {
+        let kept = opened.layer_thumbnail(*id, 64).expect("the thumbnail kept with it");
+        // cut to what is painted, as the canvas's are (the canvas's from a read with a margin: a
+        // pixel or two either way)
+        assert!(
+            kept.width.abs_diff(made.width) <= 3 && kept.height.abs_diff(made.height) <= 3,
+            "kept {}×{}, made {}×{}",
+            kept.width,
+            kept.height,
+            made.width,
+            made.height
+        );
+        // the same colours as much
+        let mean = |t: &crate::layers::ThumbnailImage, c: usize| {
+            t.rgba.as_chunks::<4>().0.iter().map(|p| f64::from(p[c])).sum::<f64>() / f64::from(t.width * t.height)
+        };
+        for c in 0..4 {
+            let (a, b) = (mean(&kept, c), mean(made, c));
+            assert!((a - b).abs() <= 8.0 + b * 0.1, "channel {c}: kept {a:.1}, made {b:.1}");
+        }
+        assert!(mean(&kept, 3) > 1.0, "a blank thumbnail");
+    }
+    // its canvas made: the canvas's own, read again at their new versions
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    opened.use_gpu(gpu);
+    let now = opened.layer_versions();
+    assert_eq!(now.len(), 2);
+    assert!(now.iter().all(|v| v.version != 0), "{now:?}");
+    assert!(opened.layer_thumbnail(first, 64).is_some());
+    // a layer deleted: its thumbnail goes at the next save, the other's stays
+    assert!(opened.delete_layer(second));
+    opened.save(path).unwrap();
+    assert!(!kept_file(second).exists());
+    assert!(kept_file(first).exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

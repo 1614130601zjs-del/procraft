@@ -73,6 +73,23 @@ pub(crate) fn perspective(centre: [f32; 2], kind: PerspectiveKind, amount: f32, 
     }
 }
 
+/// The divisor of the canvas's size `filter` is drawn at while a touch drags it: a motion blur at
+/// min(1, 1/(3 × its amount)) of the size, a perspective blur at min(1, 1/(4 × its amount)), each
+/// rounded to a whole divisor (so what it is drawn into is one of a few sizes); any other filter
+/// whole (1). Its taps are as many times fewer, so a big canvas follows the drag; drawn whole
+/// once the touch lifts.
+pub(crate) fn dragged_divisor(filter: &Filter) -> u32 {
+    let wanted = match *filter {
+        Filter::Motion { along: [x, y] } => 3.0 * x.hypot(y) / MOTION_LENGTH_PX,
+        Filter::Zoom { amount, toward: [tx, ty], .. } => {
+            let gain = if tx != 0.0 || ty != 0.0 { DIRECTIONAL_GAIN } else { 1.0 };
+            4.0 * amount / (PERSPECTIVE_REACH * gain)
+        }
+        _ => return 1,
+    };
+    if wanted.is_finite() { wanted.round().clamp(1.0, 8.0) as u32 } else { 1 }
+}
+
 /// Noise from its sliders (0..1): the amount reads three times as strong; the scale makes it
 /// coarser, the octaves add finer layers (one to five), the turbulence swirls it (up to a third of
 /// its lumps either way).
@@ -304,6 +321,13 @@ impl State {
 
     /// Ends an open adjustment: `commit` keeps it as one undo step, otherwise the layer goes back.
     pub(crate) fn end_adjustment(&mut self, commit: bool) {
+        // what is kept is drawn whole (put back, it needn't be)
+        if commit {
+            self.adjust_drag_ended();
+        } else {
+            self.adjust_dragged = false;
+            self.filter_smaller = false;
+        }
         let within = if commit && self.adjusting { self.changed_since_begin() } else { None };
         if self.heed_filter_run() {
             return;
@@ -363,7 +387,36 @@ impl State {
             && let Some(canvas) = self.canvas.as_mut()
         {
             self.last_filter = Some(filter);
+            // a motion or perspective blur a touch drags is drawn smaller, and whole once it lifts
+            let divisor = if self.adjust_dragged { dragged_divisor(&filter) } else { 1 };
+            self.filter_smaller = divisor > 1;
+            canvas.set_filter_at(filter, divisor);
+        }
+    }
+
+    /// A touch dragging the adjustment lifted (or became another gesture, or the adjustment is
+    /// kept): what was drawn smaller as it followed the drag is drawn whole.
+    pub(crate) fn adjust_drag_ended(&mut self) {
+        self.adjust_dragged = false;
+        if std::mem::take(&mut self.filter_smaller)
+            && self.adjusting
+            && let Some(filter) = self.shown_filter()
+            && let Some(canvas) = self.canvas.as_mut()
+        {
             canvas.set_filter(filter);
+        }
+    }
+}
+
+impl CanvasSession {
+    /// A touch dragging the adjustment ended: see [`State::adjust_drag_ended`].
+    pub(crate) fn adjust_drag_ended(&self) {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let smaller = st.filter_smaller;
+        st.adjust_drag_ended();
+        if smaller {
+            self.shared.frame(st);
         }
     }
 }
@@ -408,6 +461,8 @@ impl CanvasSession {
         canvas.begin_transform(current);
         st.adjusting = true;
         st.last_filter = None;
+        st.adjust_dragged = false;
+        st.filter_smaller = false;
         self.shared.frame(st);
         true
     }

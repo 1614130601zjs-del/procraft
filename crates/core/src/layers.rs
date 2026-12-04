@@ -1369,7 +1369,17 @@ impl CanvasSession {
         if laid {
             st.flush();
         }
-        let Some(canvas) = st.canvas.as_ref() else { return Vec::new() };
+        let Some(canvas) = st.canvas.as_ref() else {
+            // before the canvas is made, those whose thumbnails were kept with the artwork (see
+            // `layer_thumbnail`), at a version no canvas's layer has: read again once it is made
+            return st
+                .doc
+                .layers()
+                .iter()
+                .filter(|l| l.kind != LayerKind::Group && st.opened_thumbnails.contains_key(&l.id))
+                .map(|l| LayerVersion { id: l.id.0, version: 0 })
+                .collect();
+        };
         st.doc
             .layers()
             .iter()
@@ -1378,11 +1388,21 @@ impl CanvasSession {
             .collect()
     }
 
-    /// The layer scaled to fit `max_side` pixels, or none before the canvas exists.
+    /// The layer scaled to fit `max_side` pixels; before the canvas exists, its thumbnail kept with
+    /// the artwork, or none.
     pub fn layer_thumbnail(&self, id: u64, max_side: u32) -> Option<ThumbnailImage> {
+        let id = LayerId(id);
+        // (an artwork of big layers takes a while to make its canvas of: the Layers panel shows
+        // them meanwhile as they were saved)
+        let kept = {
+            let st = self.shared.lock();
+            if st.canvas.is_none() { st.opened_thumbnails.get(&id).cloned() } else { None }
+        };
+        if let Some(path) = kept {
+            return crate::project::read_layer_thumbnail(&path, max_side);
+        }
         // each read started under the lock and waited for once it is let go, so touches and
         // frames go on meanwhile (thumbnails are read after every change while Layers is open)
-        let id = LayerId(id);
         let no_canvas = || procraft_gpu::GpuError::Readback("no canvas".into());
         let read = || -> Result<Option<procraft_gpu::Thumbnail>, procraft_gpu::GpuError> {
             // (beside the frames, once they have laid a heavy stroke's end rather than all the rest

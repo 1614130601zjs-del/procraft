@@ -2149,6 +2149,7 @@ impl CanvasSession {
                         self.perspective_grabbed();
                     }
                     if dragging {
+                        self.shared.lock().adjust_dragged = true;
                         match drag {
                             PuckDrag::Move(gx, gy) => self.perspective_move(at.0 - gx, at.1 - gy),
                             PuckDrag::Turn => self.perspective_turn(at.0, at.1),
@@ -2163,7 +2164,8 @@ impl CanvasSession {
                 let step = drag_step((at.0 - last_x) / t.scale, last.time_ms - last_ms);
                 drop(t);
                 let (open, displacing) = {
-                    let st = self.shared.lock();
+                    let mut st = self.shared.lock();
+                    st.adjust_dragged = true;
                     (st.adjust.open().map(|o| o.0), st.adjust.displacing())
                 };
                 if open == Some(Adjustment::Liquify) {
@@ -2904,6 +2906,10 @@ impl CanvasSession {
         if t.mode == Mode::Finger {
             self.stroke_cancel();
         }
+        // a drag of the adjustment ends (what was drawn smaller as it followed is drawn whole)
+        if t.mode == Mode::Adjust {
+            self.adjust_drag_ended();
+        }
         // so is a liquify stroke under way, what it did and all: two fingers tapped undo the last
         // stroke before it, three redo, and nothing undone is lost to it
         if t.mode == Mode::Adjust && self.take_back_liquify() {
@@ -3167,6 +3173,7 @@ impl CanvasSession {
                 out.push(if cancelled { TouchCommand::PickCancel } else { TouchCommand::PickDone });
             }
             Mode::Adjust => {
+                self.adjust_drag_ended();
                 let at = last_of(&samples).map_or(t.down_at, |s| (s.x, s.y));
                 let liquifying = self.shared.lock().adjust.open().is_some_and(|o| o.0 == Adjustment::Liquify);
                 if liquifying {

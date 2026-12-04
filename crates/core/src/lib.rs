@@ -986,6 +986,9 @@ pub(crate) struct State {
     /// The layers' stores as their files were opened, put on the canvas as it is made (see
     /// `layer_store.rs`).
     pub(crate) pending_stores: Vec<(procraft_engine::document::LayerId, Vec<u8>)>,
+    /// The layers' thumbnails kept with the artwork as it opened, for the Layers panel until the
+    /// canvas is made (see `CanvasSession::layer_thumbnail`).
+    pub(crate) opened_thumbnails: std::collections::HashMap<procraft_engine::document::LayerId, std::path::PathBuf>,
     /// The canvas couldn't be made from these pixels (a failure elsewhere doesn't stop the next try).
     pub(crate) canvas_failed: bool,
     /// The canvas holding the artwork's pixels went with a lost GPU device (see `lost.rs`): none is
@@ -1065,6 +1068,11 @@ pub(crate) struct State {
     /// Crop and Resize as it is edited.
     crop_edit: crop_edit::CropEdit,
     last_filter: Option<procraft_gpu::Filter>,
+    /// A touch drags the open adjustment (its amount, or perspective blur's puck): a motion or
+    /// perspective blur is drawn smaller meanwhile (see `adjust::dragged_divisor`).
+    adjust_dragged: bool,
+    /// The adjustment shows drawn smaller: drawn whole once the drag ends.
+    filter_smaller: bool,
     /// The liquify brush as it goes.
     liquify: liquify::LiquifyRun,
     /// Liquify's undo steps while it is open, and the last closed, set aside to come back; and
@@ -2799,6 +2807,7 @@ impl CanvasSession {
             lay_to: None,
             layer_data_unread: std::collections::HashSet::new(),
             pending_stores: Vec::new(),
+            opened_thumbnails: std::collections::HashMap::new(),
             pour: None,
             reveal: None,
             reduce_motion: false,
@@ -2926,6 +2935,8 @@ impl CanvasSession {
             filter_layers: filter_layers::FilterLayers::default(),
             crop_edit: crop_edit::CropEdit::default(),
             last_filter: None,
+            adjust_dragged: false,
+            filter_smaller: false,
             liquify: liquify::LiquifyRun::default(),
             liquify_steps: liquify_steps::Steps::default(),
             liquify_kept: None,

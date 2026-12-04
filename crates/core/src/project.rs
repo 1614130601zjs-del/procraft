@@ -5,6 +5,8 @@
 //!   internal store, not for other apps).
 //! - `layers/<id>.store`: what a brush keeps with the layer between strokes, if it keeps anything
 //!   (see `layer_store.rs`).
+//! - `layers/<id>.thumb.png`: the layer at up to [`LAYER_THUMBNAIL_SIDE`] pixels, premultiplied,
+//!   for the Layers panel as the artwork opens (written with the layer; none is no harm).
 //! - `thumbnail.png`: the picture at up to [`THUMBNAIL_SIDE`] pixels, for the gallery.
 //!
 //! Files are written beside their final name and renamed into place, so an interrupted save
@@ -22,6 +24,9 @@ use crate::{CanvasSession, MobileError};
 
 /// The gallery thumbnail's longest side, pixels.
 pub const THUMBNAIL_SIDE: u32 = 512;
+/// A layer's thumbnail's longest side as kept with the artwork, pixels: the Layers panel shows it
+/// (scaled down to what it asks for) until the canvas is made.
+pub(crate) const LAYER_THUMBNAIL_SIDE: u32 = 256;
 /// [`CanvasSession::edits_saved`] before any save.
 pub(crate) const NOT_SAVED: u64 = u64::MAX;
 /// How many saves leaving an artwork makes at most while it is painted on as it saves.
@@ -1247,6 +1252,24 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         if let Some(e) = failed {
             return Err(e);
         }
+        // and each one's thumbnail beside it, for the Layers panel as it next opens: one that
+        // can't be made is no reason to lose the save, but no older one stays to show instead
+        let masks: Vec<LayerId> =
+            file.document.layers().iter().filter(|l| l.kind == LayerKind::Mask).map(|l| l.id).collect();
+        let thumbnails = procraft_engine::par::side_by_side_within(&layers, each / 8, |(id, _, rgba)| {
+            let (tw, th, small) = layer_thumbnail_of(rgba, w, h, masks.contains(id), LAYER_THUMBNAIL_SIDE);
+            stage_beside(&layer_thumbnail_path(dir, *id), |p| write_png(p, tw, th, &small, &[]))
+        });
+        for ((id, _, _), result) in layers.iter().zip(thumbnails) {
+            let to = layer_thumbnail_path(dir, *id);
+            match result {
+                Some(Ok(beside)) => staged.push((beside, to)),
+                _ => {
+                    log::warn!("layer {id:?}'s thumbnail wasn't kept");
+                    let _ = fs::remove_file(to);
+                }
+            }
+        }
         for (id, bytes) in &files {
             let to = layer_path(dir, *id);
             stage(
@@ -1400,8 +1423,16 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         });
         // (and a layer's store while it has one)
         let stores = stored.iter().map(|id| crate::layer_store::store_path(dir, *id));
-        let keep: Vec<PathBuf> =
-            file.document.layer_ids().map(|id| layer_path(dir, id)).chain(plugins).chain(stores).collect();
+        // (and its thumbnail)
+        let thumbnails = file.document.layer_ids().map(|id| layer_thumbnail_path(dir, id));
+        let keep: Vec<PathBuf> = file
+            .document
+            .layer_ids()
+            .map(|id| layer_path(dir, id))
+            .chain(plugins)
+            .chain(stores)
+            .chain(thumbnails)
+            .collect();
         for entry in entries.flatten() {
             let path = entry.path();
             if !keep.contains(&path) {
@@ -1525,9 +1556,15 @@ impl CanvasSession {
         // layers isn't all in memory as it opens), and its store's, if it has one
         let mut pngs = Vec::new();
         let mut stores = Vec::new();
+        let mut thumbnails = std::collections::HashMap::new();
         for layer in doc.layers() {
             if let Ok(bytes) = fs::read(crate::layer_store::store_path(&dir, layer.id)) {
                 stores.push((layer.id, bytes));
+            }
+            // its thumbnail, read only if the Layers panel asks before the canvas is made
+            let thumbnail = layer_thumbnail_path(&dir, layer.id);
+            if thumbnail.exists() {
+                thumbnails.insert(layer.id, thumbnail);
             }
             let path = layer_path(&dir, layer.id);
             // a layer with no file is empty
@@ -1565,6 +1602,7 @@ impl CanvasSession {
             st.open_mark = open_mark;
             st.pending_pixels = pngs;
             st.pending_stores = stores;
+            st.opened_thumbnails = thumbnails;
             st.layer_data_unread.extend(data_unread);
             st.info = file.info;
             st.turns = turns;
@@ -2573,6 +2611,27 @@ fn write_file_atomically(
     })
 }
 
+/// Where layer `id`'s thumbnail is kept, beside its pixels.
+fn layer_thumbnail_path(dir: &Path, id: LayerId) -> PathBuf {
+    dir.join("layers").join(format!("{}.thumb.png", id.0))
+}
+
+/// The layer's thumbnail kept with its artwork at `path`, scaled down to fit `max_side`; none if
+/// it can't be read (the Layers panel then waits for the canvas, as without one).
+pub(crate) fn read_layer_thumbnail(path: &Path, max_side: u32) -> Option<crate::layers::ThumbnailImage> {
+    let bytes = fs::read(path).ok()?;
+    let (w, h) = {
+        let reader = png::Decoder::new(std::io::Cursor::new(&bytes)).read_info().ok()?;
+        (reader.info().width, reader.info().height)
+    };
+    if w == 0 || h == 0 || w.max(h) > LAYER_THUMBNAIL_SIDE {
+        return None;
+    }
+    let rgba = decode_png(std::io::Cursor::new(&bytes), w, h).ok()?;
+    let (width, height, rgba) = premultiplied_thumbnail(&rgba, w, h, max_side.max(1));
+    Some(crate::layers::ThumbnailImage { width, height, rgba })
+}
+
 fn layer_path(dir: &Path, id: LayerId) -> PathBuf {
     dir.join("layers").join(format!("{}.png", id.0))
 }
@@ -3563,9 +3622,55 @@ pub(crate) fn thumbnail(rgba: &[u8], width: u32, height: u32, side: u32) -> (u32
     (tw, th, out)
 }
 
+/// A layer's thumbnail as the canvas makes one: the part of it painted on (a mask's, what isn't
+/// white; all of it, if nothing is), scaled down to fit `side`, premultiplied.
+fn layer_thumbnail_of(rgba: &[u8], width: u32, height: u32, mask: bool, side: u32) -> (u32, u32, Vec<u8>) {
+    let painted = |p: &[u8; 4]| if mask { p[0] < 255 } else { p[3] > 0 };
+    let row_bytes = width as usize * 4;
+    let mut bounds: Option<[usize; 4]> = None;
+    for (y, row) in rgba.chunks_exact(row_bytes.max(4)).take(height as usize).enumerate() {
+        let pixels = row.as_chunks::<4>().0;
+        let Some(first) = pixels.iter().position(painted) else { continue };
+        let last = pixels.iter().rposition(painted).unwrap_or(first);
+        bounds = Some(match bounds {
+            Some([x0, y0, x1, _]) => [x0.min(first), y0, x1.max(last + 1), y + 1],
+            None => [first, y, last + 1, y + 1],
+        });
+    }
+    let Some([x0, y0, x1, y1]) = bounds else { return premultiplied_thumbnail(rgba, width, height, side) };
+    let mut cut = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+    for y in y0..y1 {
+        cut.extend_from_slice(rgba.get(y * row_bytes + x0 * 4..y * row_bytes + x1 * 4).unwrap_or_default());
+    }
+    premultiplied_thumbnail(&cut, (x1 - x0) as u32, (y1 - y0) as u32, side)
+}
+
+/// The picture (premultiplied) scaled down (box filter) to fit `side`, still premultiplied: a
+/// layer's thumbnail.
+pub(crate) fn premultiplied_thumbnail(rgba: &[u8], width: u32, height: u32, side: u32) -> (u32, u32, Vec<u8>) {
+    let scale = (side as f32 / width.max(height).max(1) as f32).min(1.0);
+    let (tw, th) = (((width as f32 * scale).round() as u32).max(1), ((height as f32 * scale).round() as u32).max(1));
+    let whole = width as usize * height as usize * 4;
+    if (tw, th) == (width, height)
+        && let Some(all) = rgba.get(..whole)
+    {
+        return (tw, th, all.to_vec());
+    }
+    let mut out = Vec::with_capacity(tw as usize * th as usize * 4);
+    for ty in 0..th {
+        out.extend_from_slice(&thumbnail_row_as(rgba, width, height, tw, th, ty, false));
+    }
+    (tw, th, out)
+}
+
 /// Row `ty` of [`thumbnail`]'s `tw` x `th` picture: each pixel the average of the premultiplied
 /// pixels it covers, made straight.
 fn thumbnail_row(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: u32) -> Vec<u8> {
+    thumbnail_row_as(rgba, width, height, tw, th, ty, true)
+}
+
+/// [`thumbnail_row`], made `straight` or left premultiplied.
+fn thumbnail_row_as(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: u32, straight: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity((tw * 4) as usize);
     {
         let (y0, y1) = (ty * height / th, ((ty + 1) * height / th).max(ty * height / th + 1));
@@ -3586,6 +3691,10 @@ fn thumbnail_row(rgba: &[u8], width: u32, height: u32, tw: u32, th: u32, ty: u32
             }
             let n = n.max(1);
             let [r, g, b, a] = sum.map(|s| s / n);
+            if !straight {
+                out.extend_from_slice(&[r, g, b, a].map(|c| c.min(255) as u8));
+                continue;
+            }
             // premultiplied to straight
             let un = |c: u32| (c * 255 + a / 2).checked_div(a).map_or(0, |v| v.min(255) as u8);
             out.extend_from_slice(&[un(r), un(g), un(b), a as u8]);

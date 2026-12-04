@@ -138,9 +138,11 @@ fn artworks_made_with_the_app_ended_at_any_step_of_their_first_save_are_all_in_t
             break;
         }
     }
-    // the steps: each file written beside its place, then each put in place (the document last)
+    // the steps: each file written beside its place (its three layers, its thumbnail, then its
+    // document), then each put in place (the document last; with them the layers' thumbnails,
+    // written side by side with no step of their own)
     let steps = runs.len() - 1;
-    let document_written = steps / 2 - 1;
+    let document_written = 3 + 1;
     println!("a first save of {steps} steps, ended after each (artworks made: {MADE}):");
     for r in &runs {
         println!("  ended after step {:2}: {} in the gallery, {} found by recovery", r.step, r.shown, r.recovered);

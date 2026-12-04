@@ -3170,8 +3170,9 @@ enum Op {
         keep: bool,
         before: Option<Box<Document>>,
     },
-    /// The layer being edited is redrawn from its copy through an adjustment.
-    FilterSet(Filter),
+    /// The layer being edited is redrawn from its copy through an adjustment, a motion or
+    /// perspective blur at 1/n of the canvas's size (see [`Canvas::set_filter_at`]).
+    FilterSet(Filter, u32),
     /// The liquify field made, with no offsets.
     LiquifyBegin,
     /// The adjustment's painted-on mask made, empty.
@@ -7661,7 +7662,14 @@ impl Canvas {
             return;
         }
         let mut keep = match (&self.caches, self.shown_frames(doc)) {
-            (Some(c), _) => {
+            // an animation playing around pictures of what frames it: of the frames between, the
+            // one played (the rest show nothing; those framing it are in the pictures)
+            (Some(c), Some(shown)) => {
+                let mut keep: HashSet<LayerId> = c.live_layers.intersection(&shown).copied().collect();
+                keep.extend(c.live.first().into_iter().flat_map(|first| clip_base_and_mask(doc, *first)));
+                keep
+            }
+            (Some(c), None) => {
                 let mut keep = c.live_layers.clone();
                 keep.extend(c.live.first().into_iter().flat_map(|first| clip_base_and_mask(doc, *first)));
                 keep
@@ -7901,8 +7909,15 @@ impl Canvas {
     /// Animation Assist playing: frame `frame` shows alone (none: back to drawing).
     pub fn set_play_frame(&mut self, frame: Option<usize>) {
         if self.play_frame != frame {
+            // from one played frame to the next, the caches of what frames them stay (see
+            // `played_items`): the whole picture is composited again around them
+            let playing_on = self.play_frame.is_some() && frame.is_some();
             self.play_frame = frame;
-            self.invalidate();
+            if playing_on {
+                self.dirty = self.full();
+            } else {
+                self.invalidate();
+            }
         }
     }
 
@@ -8387,7 +8402,16 @@ impl Canvas {
     /// Redraws the layer being edited (begun with [`Self::begin_transform`]) from its copy through
     /// `filter`; [`Self::end_transform`] keeps it or puts the layer back.
     pub fn set_filter(&mut self, filter: Filter) {
-        self.replace_placement(Op::FilterSet(filter));
+        self.replace_placement(Op::FilterSet(filter, 1));
+    }
+
+    /// Redraws the layer being edited through `filter` as [`Self::set_filter`] does, a motion or
+    /// perspective blur drawn at 1/`divisor` of the canvas's size (its streaks as many times
+    /// shorter there, so as many times fewer taps a pixel) and scaled back up: cheap enough to
+    /// follow a drag of its amount on a big canvas. Any other filter, or a divisor of 1, is drawn
+    /// whole. What is kept is drawn whole: set it again with [`Self::set_filter`] first.
+    pub fn set_filter_at(&mut self, filter: Filter, divisor: u32) {
+        self.replace_placement(Op::FilterSet(filter, divisor.max(1)));
     }
 
     /// Whether adjustments leave the layer's alpha as it is, as its Alpha Lock asks.
@@ -8397,7 +8421,7 @@ impl Canvas {
 
     /// Queues a redraw of the layer being transformed; only the latest needs drawing.
     fn replace_placement(&mut self, op: Op) {
-        if let Some(Op::TransformSet { .. } | Op::TransformMesh { .. } | Op::FilterSet(_) | Op::PluginFilter(_)) =
+        if let Some(Op::TransformSet { .. } | Op::TransformMesh { .. } | Op::FilterSet(..) | Op::PluginFilter(_)) =
             self.ops.last()
         {
             self.ops.pop();
@@ -9798,8 +9822,8 @@ impl Canvas {
                         self.dirty = self.full();
                     }
                 }
-                Op::FilterSet(filter) => {
-                    self.filter(gpu, &mut encoder, &mut uniforms, filter);
+                Op::FilterSet(filter, divisor) => {
+                    self.filter(gpu, &mut encoder, &mut uniforms, filter, divisor);
                 }
                 Op::PluginFilter(filter) => {
                     self.plugin_filter(gpu, &mut encoder, &mut uniforms, &filter);
@@ -11702,8 +11726,17 @@ impl Canvas {
         }
     }
 
-    /// Draws the layer being edited from its copy through `filter`, kept to the selection.
-    fn filter(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, uniforms: &mut UniformData, filter: Filter) {
+    /// Draws the layer being edited from its copy through `filter`, kept to the selection; a
+    /// motion or perspective blur at 1/`divisor` of the canvas's size (see
+    /// [`Canvas::set_filter_at`]).
+    fn filter(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        filter: Filter,
+        divisor: u32,
+    ) {
         let Some(t) = &self.transforming else { return };
         let Some(layer) = self.layers.get(&t.layer) else { return };
         let (w, h) = (self.width as f32, self.height as f32);
@@ -11756,13 +11789,16 @@ impl Canvas {
                 FilterUniform { a: [s0, s1, s2, 0.0], b: [m0, m1, m2, 0.0], size: full, c: [h0, h1, h2, 0.0] },
             ),
         };
+        // a motion or perspective blur drawn smaller: the last pass scales it back up
+        let smaller = if divisor > 1 { self.smaller_streaks(gpu, encoder, uniforms, filter, divisor) } else { None };
+        let (pass, uniform) = if smaller.is_some() { ("fs_up", values([0.0; 4], [0.0; 4])) } else { (pass, uniform) };
         let blurred = match filter {
             Filter::Blur { sigma } | Filter::Bloom { sigma, .. } => self.blur_copy(gpu, encoder, uniforms, sigma),
             Filter::PyramidBlur { .. } => {
                 let made = t.pyramid.get_or_init(|| self.blur_pyramid(gpu, encoder, uniforms));
                 made.clone()
             }
-            _ => None,
+            _ => smaller,
         };
         // liquify in integers shows the layer through its field's bits
         let bits = self.pipelines.liquify_bits.as_ref().map(|l| &l.shown);
@@ -12095,6 +12131,51 @@ impl Canvas {
         })
     }
 
+    /// The edit's copy through a motion or perspective blur at 1/`divisor` of the canvas's size,
+    /// its streaks as many times shorter in that texture's pixels (so its taps as many times
+    /// fewer), for the last pass to scale back up to the selection and the alpha lock; none for
+    /// another filter.
+    fn smaller_streaks(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &mut UniformData,
+        filter: Filter,
+        divisor: u32,
+    ) -> Option<wgpu::TextureView> {
+        let t = self.transforming.as_ref()?;
+        let (w, h) = (self.width, self.height);
+        let (lw, lh) = (w.div_ceil(divisor).max(1), h.div_ceil(divisor).max(1));
+        // (what the smaller texture spans is the whole canvas)
+        let (across, down) = (lw as f32 / w as f32, lh as f32 / h as f32);
+        // nothing kept out here: the last pass keeps to the selection and the alpha lock
+        let size = [lw as f32, lh as f32, 0.0, 0.0];
+        let (fs, uniform) = match filter {
+            Filter::Motion { along: [x, y] } => {
+                let (x, y) = (x * across, y * down);
+                let count = x.hypot(y).clamp(1.0, 128.0);
+                ("fs_streak", FilterUniform { a: [x, y, count, 1.0], b: [0.0; 4], size, c: [0.0; 4] })
+            }
+            Filter::Zoom { centre: [x, y], amount, toward: [tx, ty] } => (
+                "fs_zoom",
+                FilterUniform { a: [amount, 0.0, 0.0, 0.0], b: [x * across, y * down, tx, ty], size, c: [0.0; 4] },
+            ),
+            _ => return None,
+        };
+        let pipeline = self.pipelines.filters.get(fs)?;
+        let target = self.blur_texture(gpu, "adjustment dragged", lw, lh, 5);
+        let offset = uniforms.push(&uniform);
+        let mut pass =
+            render_pass(encoder, "adjustment dragged", &target, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &t.bind, &[]);
+        pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+        pass.set_bind_group(2, &t.before_bind, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        Some(target)
+    }
+
     /// The edit's copy blurred by `sigma` canvas pixels, at a smaller size for wide blurs (halved
     /// until the blur is a few pixels wide where it runs); none when the blur is too small to do.
     fn blur_copy(
@@ -12246,8 +12327,8 @@ impl Canvas {
     }
 
     /// A blur's working texture `width` x `height` for `part` (0 a halving, 1 across, 2 down; a
-    /// pyramid's 3 a level halved, 4 a level blurred across), made the first time and kept until
-    /// the adjustment ends.
+    /// pyramid's 3 a level halved, 4 a level blurred across; 5 a motion or perspective blur drawn
+    /// smaller as it is dragged), made the first time and kept until the adjustment ends.
     fn blur_texture(&self, gpu: &Gpu, label: &str, width: u32, height: u32, part: u8) -> wgpu::TextureView {
         let mut kept = self.blur_textures.lock().unwrap_or_else(PoisonError::into_inner);
         kept.entry((width, height, part))
@@ -12453,11 +12534,12 @@ impl Canvas {
     /// The top level's items composited live while caches are used (from the one holding the
     /// current layer, or while one's settings are dragged that layer, up to a run of plain items at
     /// the top: normal, the first not clipped to what is below the run), with every layer in them;
-    /// none while something else is under way (Animation Assist's frames, an adjustment, liquify, a
+    /// none while something else is under way (Animation Assist's frames, but those played between
+    /// a background and a foreground frame: see `played_items`; an adjustment, liquify, a
     /// transform, a stroke elsewhere).
     fn live_items(&self, doc: &Document) -> Option<(Vec<LayerId>, std::ops::Range<usize>)> {
-        if doc.animation.is_some() {
-            return None;
+        if let Some(a) = doc.animation.as_ref() {
+            return self.played_items(doc, a);
         }
         let tops = doc.members(None);
         // (a layer whose settings are being dragged in place of the current one: so the caches are
@@ -12500,6 +12582,37 @@ impl Canvas {
             return None;
         }
         Some((tops, start..end))
+    }
+
+    /// While an animation plays with a background or foreground frame, the frames between them
+    /// (the played one shows, the rest hidden), so the caches hold what is below (the background
+    /// and its frame) and above (the foreground frame) and are made once for the whole playback:
+    /// each frame then composites only the frame played. None otherwise (each frame composites
+    /// what shows, as when nothing frames it).
+    fn played_items(
+        &self,
+        doc: &Document,
+        a: &procraft_engine::animation::Animation,
+    ) -> Option<(Vec<LayerId>, std::ops::Range<usize>)> {
+        self.play_frame?;
+        let busy = self.active.is_some()
+            || self.smudge.is_some()
+            || self.transforming.is_some()
+            || self.liquify.is_some()
+            || self.held.is_some();
+        if busy {
+            return None;
+        }
+        let frames = animation::frames(doc);
+        let played = animation::played(Some(a), frames.len());
+        if played.is_empty() || (played.start == 0 && played.end == frames.len()) {
+            return None;
+        }
+        let tops = doc.members(None);
+        let at = |i: usize| frames.get(i).and_then(|f| tops.iter().position(|t| t == f));
+        let start = if played.start > 0 { at(played.start - 1)? + 1 } else { 0 };
+        let end = if played.end < frames.len() { at(played.end)? } else { tops.len() };
+        (start < end).then_some((tops, start..end))
     }
 
     /// Makes (or keeps) the caches the composite is made around, while they are used: what is
@@ -12586,9 +12699,17 @@ impl Canvas {
             .then_some(caches.below_items.len());
         let below_new = below_items.get(below_from.unwrap_or(0)..).unwrap_or_default().to_vec();
         // what is composited needs its layers: the items worked on (and what the first is clipped
-        // to), and what is cached when it is made again (those that show)
-        let mut needed: Vec<LayerId> =
-            tops.get(live.clone()).unwrap_or_default().iter().flat_map(|t| shown_item_layers(doc, *t)).collect();
+        // to), and what is cached when it is made again (those that show; of an animation's frames
+        // among those worked on, as it plays, the one played)
+        let frames_shown = self.shown_frames(doc);
+        let shows = |id: &LayerId| frames_shown.as_ref().is_none_or(|shown| shown.contains(id));
+        let mut needed: Vec<LayerId> = tops
+            .get(live.clone())
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|t| shown_item_layers(doc, *t))
+            .filter(shows)
+            .collect();
         needed.extend(tops.get(live.start).into_iter().flat_map(|first| clip_base_and_mask(doc, *first)));
         if remake_below {
             needed.extend(below_new.iter().flat_map(|t| shown_item_layers(doc, *t)));
@@ -12609,8 +12730,13 @@ impl Canvas {
         if (remake_below || remake_above) && self.layers.len().saturating_add(missing) > most {
             // more than fit: remade a part at a time, a little each render, each part's layers let
             // go before the next comes back; the composite waits for it
-            let mut keep: HashSet<LayerId> =
-                tops.get(live.clone()).unwrap_or_default().iter().flat_map(|t| shown_item_layers(doc, *t)).collect();
+            let mut keep: HashSet<LayerId> = tops
+                .get(live.clone())
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|t| shown_item_layers(doc, *t))
+                .filter(shows)
+                .collect();
             keep.extend(tops.get(live.start).into_iter().flat_map(|first| clip_base_and_mask(doc, *first)));
             keep.extend(self.active.map(|a| a.layer));
             keep.extend(self.held.as_ref().map(|h| h.layer));
@@ -13361,7 +13487,7 @@ impl Canvas {
                 let added = ops.iter().filter(|o| matches!(o, Op::TransformAlso(_))).count();
                 1 + self.transform_more.len() + added
             }
-            Op::FilterSet(_) | Op::PluginFilter(_) => FILTER_SLOTS,
+            Op::FilterSet(..) | Op::PluginFilter(_) => FILTER_SLOTS,
             _ => 2,
         }
     }
@@ -13422,7 +13548,7 @@ impl Canvas {
             Op::Over { layer, .. } => live.contains(layer),
             Op::TransformSet { .. }
             | Op::TransformMesh { .. }
-            | Op::FilterSet(_)
+            | Op::FilterSet(..)
             | Op::PluginFilter(_)
             | Op::LiquifyBegin
             | Op::PencilBegin
