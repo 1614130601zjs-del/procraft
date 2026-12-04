@@ -5,6 +5,6 @@
   "minAppVersion": "0.0.8",
   "api": 1,
   "author": "ProCraft",
-  "repo": "artcraft-android/procraft",
+  "repo": "bearcraft-studios/procraft",
   "description": "An example: adds a framed Hello layer, a panel to set its frame, and counts your strokes."
 }

@@ -2331,7 +2331,7 @@ sense. Whatever it was handed goes on as it came. A brush engine's import is the
 
 ## Building it
 
-1. Get a copy of this repository: `git clone https://github.com/artcraft-android/procraft`, or
+1. Get a copy of this repository: `git clone https://github.com/bearcraft-studios/procraft`, or
    Code > Download ZIP on its GitHub page. It stays on your computer; nothing you do in it comes
    back here.
 2. For code, install Rust (from rustup.rs). Python 3 runs the packer.

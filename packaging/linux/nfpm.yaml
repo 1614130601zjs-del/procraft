@@ -12,7 +12,7 @@ section: graphics
 priority: optional
 maintainer: ArtCraft Team <bearincrypto@gmail.com>
 vendor: ArtCraft Team
-homepage: https://github.com/artcraft-android/procraft
+homepage: https://github.com/bearcraft-studios/procraft
 license: MIT OR Apache-2.0
 description: |-
   Paint, draw and sketch
