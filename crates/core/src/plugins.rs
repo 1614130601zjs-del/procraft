@@ -1128,6 +1128,8 @@ impl Plugins {
     /// Every file kept in `store` that holds up, for an app that comes with the files `shipped`
     /// knows (see [`shipped_digests`]).
     fn kept_shipping(store: Option<PathBuf>, shipped: Shipped) -> Arc<Plugins> {
+        // the app's picture decoder for plugins' `decode_image` (the shared host's utilities)
+        crate::plugin_commands::give_decoder();
         // plugins' compiled code, kept beside them (made once, not at every start); tests leave it
         #[cfg(not(test))]
         if let Some(parent) = store.as_deref().and_then(std::path::Path::parent) {
@@ -2479,6 +2481,7 @@ impl Plugins {
     /// comes as a copy beside it); and what to tell once of a folder that can't be reached. A long
     /// call, not for the main thread: with none on the hook, it does nothing.
     pub fn gallery_opened(&self, store: Arc<crate::gallery::ArtworkStore>) -> crate::folders::FolderBroughtIn {
+        self.hooks.post_v2(crate::plugin_host::PluginEvent::GalleryOpen, &serde_json::json!({}));
         self.folders.gallery_opened(&store)
     }
 
@@ -2486,6 +2489,8 @@ impl Plugins {
     /// to the folder a plugin on the `video_exported` hook names, before long, from a thread of its
     /// own. False if none names one (nothing to wait for then).
     pub fn video_exported(&self, path: String, name: String) -> bool {
+        let event = crate::plugin_host::PluginEvent::ExportDone;
+        self.hooks.post_v2(event, &serde_json::json!({ "kind": "video", "name": name }));
         self.folders.video_exported(std::path::Path::new(&path), &name)
     }
 

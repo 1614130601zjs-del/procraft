@@ -22,6 +22,10 @@ pub const IMPORTS_1: &[(&str, &[ValType], &[ValType])] = &[
     ("read_mask", &[I32, I32, I32, I32, I32], &[I32]),
     ("write_mask", &[I32, I32, I32, I32, I32], &[I32]),
     ("log", &[I32, I32, I32], &[]),
+    // the utilities (`crate::utilities`), added with the shared host's doors
+    ("inflate", &[I32, I32, I32], &[I32]),
+    ("decode_image", &[I32, I32], &[I64]),
+    ("read_answer", &[I32], &[I32]),
 ];
 
 /// The newest interface the host gives. Every older one stays.

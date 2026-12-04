@@ -30,17 +30,24 @@ pub fn interface(family: &str, version: u32) -> String {
 }
 
 /// An app the plugins run in: its id (as `apps` names it and `app.info` tells), its name in words,
-/// and its version.
+/// its version, and what it calls its documents (in the words plugins' trust is told in).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct App {
     pub id: &'static str,
     pub name: &'static str,
     pub version: String,
+    pub documents: &'static str,
 }
 
 impl App {
+    /// The app, its documents called artworks ([`App::calling_documents`] for another word).
     pub fn new(id: &'static str, name: &'static str, version: impl Into<String>) -> App {
-        App { id, name, version: version.into() }
+        App { id, name, version: version.into(), documents: "artworks" }
+    }
+
+    /// The same, its documents called `documents` (plural, lower case: `projects`).
+    pub fn calling_documents(self, documents: &'static str) -> App {
+        App { documents, ..self }
     }
 
     /// The ids no plugin may take: those starting with any family's name, as the apps' own.

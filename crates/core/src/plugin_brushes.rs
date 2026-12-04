@@ -3200,8 +3200,9 @@ mod tests {
         }
         let made_in = t.elapsed();
         println!("the look made in {made_in:.2?}: {asks} asks meanwhile, the longest {longest:.2?}");
-        // (compiled, the same loop is a few times quicker than interpreted)
-        assert!(made_in > Duration::from_millis(100), "slow enough to tell: {made_in:?}");
+        // slow enough to tell an ask that waited from one that didn't, on either engine (compiled,
+        // the same loop is many times quicker than interpreted)
+        assert!(made_in > longest * 4, "slow enough to tell: {made_in:?} against asks of {longest:?}");
         assert!(longest < Duration::from_millis(50), "{longest:?}");
         assert!(hooks.look_kept(PENS_KEY, id).is_some());
         // a preview's ask waits for the one being made
@@ -3267,7 +3268,9 @@ mod tests {
         let made_in = chosen.elapsed();
         println!("the look made in {made_in:.2?}; the interface's longest wait meanwhile {longest:.2?}");
         assert!(!made_yet, "the stroke began before the look was made");
-        assert!(made_in > Duration::from_millis(500), "slow enough to tell: {made_in:?}");
+        // slow enough to tell a stroke that waited for the look from one that didn't, on either
+        // engine (compiled, the look is made several times quicker)
+        assert!(made_in > longest * 4, "slow enough to tell: {made_in:?} against waits of {longest:?}");
         assert!(longest < Duration::from_millis(250), "{longest:?}");
         assert!(hooks.look_kept(&key, id).is_some(), "made");
         let _ = std::fs::remove_dir_all(&dir);

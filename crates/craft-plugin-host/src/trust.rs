@@ -122,16 +122,16 @@ pub const RESTRICTED_NOTE: &str = "Restricted mode is on, so plugins from outsid
 /// What turning Restricted mode off asks first.
 pub fn full_access_warning(app: &App) -> String {
     format!(
-        "Plugins can do anything {} can do, including reading and changing your artworks and using the internet. Only turn on plugins from people you trust.",
-        app.name
+        "Plugins can do anything {} can do, including reading and changing your {} and using the internet. Only turn on plugins from people you trust.",
+        app.name, app.documents
     )
 }
 
 /// What a plugin's card says of the trust it has.
 pub fn full_access_sentence(app: &App) -> String {
     format!(
-        "This plugin can do anything {} can do, including reading and changing your artworks, reading and writing its own files and using the internet. Only turn it on if you trust who made it.",
-        app.name
+        "This plugin can do anything {} can do, including reading and changing your {}, reading and writing its own files and using the internet. Only turn it on if you trust who made it.",
+        app.name, app.documents
     )
 }
 
@@ -197,5 +197,19 @@ mod tests {
         let question = safe_mode_question(&app, &["Grid".to_owned(), "Dots".to_owned()]);
         assert!(question.starts_with("ProCraft closed unexpectedly while these plugins were on: Grid and Dots."));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trust_is_told_in_the_app_s_own_words_for_its_documents() {
+        let pro = App::new("procraft", "ProCraft", "0.0.8");
+        assert!(
+            full_access_warning(&pro)
+                .contains("anything ProCraft can do, including reading and changing your artworks")
+        );
+        let toon = App::new("tooncraft", "ToonCraft", "0.3.0").calling_documents("projects");
+        assert!(
+            full_access_sentence(&toon)
+                .contains("anything ToonCraft can do, including reading and changing your projects,")
+        );
     }
 }

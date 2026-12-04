@@ -112,6 +112,47 @@ pub fn listed_words(names: &[String], none: &str) -> String {
     }
 }
 
+/// The base64 digits, as plugins' files and bodies are handed in JSON.
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// `bytes` in base64, padded.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let get = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let n = (get(0) << 16) | (get(1) << 8) | get(2);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                let digit = ALPHABET.get(((n >> (18 - 6 * i)) & 63) as usize).copied().unwrap_or(b'A');
+                out.push(char::from(digit));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// The bytes base64 `text` holds (spaces and line ends passed over, padding or none); none if a
+/// digit isn't one.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let digits = digits.strip_suffix(b"==").or_else(|| digits.strip_suffix(b"=")).unwrap_or(&digits);
+    let mut out = Vec::with_capacity(digits.len() * 3 / 4);
+    let (mut acc, mut bits) = (0_u32, 0_u32);
+    for &d in digits {
+        let v = ALPHABET.iter().position(|&a| a == d)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +200,16 @@ mod tests {
         assert_eq!(listed_words(&names(&["a", "b", "c"]), "none"), "a, b and c");
         assert_eq!(listed_words(&names(&["a"]), "none"), "a");
         assert_eq!(listed_words(&[], "some plugins"), "some plugins");
+    }
+
+    #[test]
+    fn base64_goes_there_and_back() {
+        let cases: [&[u8]; 6] = [b"", b"f", b"fo", b"foo", b"foob", &[0, 255, 128, 7]];
+        for bytes in cases {
+            assert_eq!(base64_decode(&base64_encode(bytes)).as_deref(), Some(bytes));
+        }
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_decode("Zm9v\nYg=="), Some(b"foob".to_vec()));
+        assert_eq!(base64_decode("Zm9v!"), None);
     }
 }

@@ -20,6 +20,18 @@ copied into each app (ProCraft: `crates/craft-plugin-host`) by its `tools/sync_c
   app's runtime has handlers of its own).
 - `app`: the traits an app implements (`ArtworkAccess`, `AppCommands`, `PluginPlatform`, `Storage`)
   and the values of its features plugins may hold (`AppValue`).
+- `stop`: why a plugin stopped (`Stop`), in the words its card shows, and a panic counted as a crash.
+- `doors`: the doors there are (`DOORS`, only ever added to; each app answers its own list), the copy
+  of a plugin's code a door goes through (`DoorCopy`: its own memory, told the plugin's settings,
+  exports under its module's prefix, calling nothing of the app's, capped), and which plugin answers
+  each door (`OpenDoors`).
+- `brushes`: brush engines behind the `brush_engine` door: the engines a plugin declares, the
+  records each call is handed and answers, looks and dabs read back app-neutrally, and the calls on
+  a door copy. Laying the dabs is each app's own.
+- `records`: the field records doors hand back and forth.
+- `events`: every event a plugin may subscribe to, its name and bit, the same in every app.
+- `folders`: folders a person grants a plugin (`Grants`, kept with it), the app's way into them
+  (`FolderAccess`; `PlainFolderAccess` on the desktop) and the `files.*` methods with a `folder`.
 
 Nothing here names an app's document, interface or bindings.
 

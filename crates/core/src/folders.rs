@@ -485,6 +485,11 @@ impl Folders {
         })
     }
 
+    /// The app's way into folders, if it gave one.
+    pub(crate) fn access(&self) -> Option<Arc<dyn FolderAccess>> {
+        locked(&self.access).clone()
+    }
+
     pub(crate) fn use_access(&self, access: Arc<dyn FolderAccess>, work: PathBuf) {
         *locked(&self.access) = Some(access);
         *locked(&self.work) = Some(work);
@@ -1081,6 +1086,54 @@ fn import_package(source: &Path, dir: &Path, copy: Option<&str>) -> Result<(), S
     let _ = std::fs::remove_dir_all(&segments);
     crate::project::keep_package_thumbnail(path, at);
     Ok(())
+}
+
+/// The app's way into folders as the shared host reaches it, for version 2 plugins' `files.*` with a
+/// `folder`.
+pub(crate) struct HostAccess(pub(crate) Arc<dyn FolderAccess>);
+
+fn host_error(e: FolderError) -> craft_plugin_host::folders::FolderError {
+    match e {
+        FolderError::Unreachable { reason } => craft_plugin_host::folders::FolderError::Unreachable(reason),
+        FolderError::Failed { reason } => craft_plugin_host::folders::FolderError::Failed(reason),
+    }
+}
+
+fn host_entry(e: FolderEntry) -> craft_plugin_host::folders::FolderEntry {
+    craft_plugin_host::folders::FolderEntry { name: e.name, size: e.size, modified_ms: e.modified_ms }
+}
+
+impl craft_plugin_host::folders::FolderAccess for HostAccess {
+    fn list(
+        &self,
+        location: &str,
+    ) -> Result<Vec<craft_plugin_host::folders::FolderEntry>, craft_plugin_host::folders::FolderError> {
+        self.0.list(location.to_owned()).map(|l| l.into_iter().map(host_entry).collect()).map_err(host_error)
+    }
+
+    fn write_whole(
+        &self,
+        location: &str,
+        name: &str,
+        from: &Path,
+    ) -> Result<craft_plugin_host::folders::FolderEntry, craft_plugin_host::folders::FolderError> {
+        let from = from.to_string_lossy().into_owned();
+        self.0.write_whole(location.to_owned(), name.to_owned(), from).map(host_entry).map_err(host_error)
+    }
+
+    fn read_whole(&self, location: &str, name: &str, to: &Path) -> Result<(), craft_plugin_host::folders::FolderError> {
+        let to = to.to_string_lossy().into_owned();
+        self.0.read_whole(location.to_owned(), name.to_owned(), to).map_err(host_error)
+    }
+
+    fn rename(
+        &self,
+        location: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<craft_plugin_host::folders::FolderEntry, craft_plugin_host::folders::FolderError> {
+        self.0.rename(location.to_owned(), from.to_owned(), to.to_owned()).map(host_entry).map_err(host_error)
+    }
 }
 
 /// A folder's files as plain files on the device: the desktop's way into a folder, and the tests'.

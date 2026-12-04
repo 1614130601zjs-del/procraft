@@ -211,6 +211,14 @@ pub trait PluginPlatform: Send + Sync {
     /// (extensions or kinds); whether it could be.
     fn pick_file(&self, plugin: &str, request: u64, accept: &[String]) -> bool;
 
+    /// The folder picker shown for plugin `plugin`'s request `request` (`files.pick_folder`);
+    /// whether it could be. The folder picked comes back as a location the app's
+    /// [`crate::folders::FolderAccess`] reaches, granted to the plugin ([`crate::folders::Grants`]).
+    fn pick_folder(&self, plugin: &str, request: u64) -> bool {
+        let _ = (plugin, request);
+        false
+    }
+
     /// A short notice, as the app's own.
     fn say(&self, words: &str);
 }

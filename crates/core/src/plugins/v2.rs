@@ -112,6 +112,20 @@ pub(super) fn community(list: &Listed, id: &str) -> bool {
     list.shipped.community(id, kept)
 }
 
+/// A plugin whose door copies start slowly, as compiling one under load does, and how slowly: for
+/// the tests that change its settings meanwhile.
+#[cfg(test)]
+pub(crate) static SLOW_DOOR_START: std::sync::Mutex<Option<(String, std::time::Duration)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn slow_door_start(id: &str) {
+    let slow = SLOW_DOOR_START.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some((_, wait)) = slow.filter(|(slow, _)| slow == id) {
+        std::thread::sleep(wait);
+    }
+}
+
 impl Plugins {
     // ---- Restricted mode
 
@@ -240,6 +254,8 @@ impl Plugins {
                 .map_err(|stop| format!("its doors couldn't start: {}", stop.text()))?;
             running.own(&host.id);
             running.own_marks(&host.id);
+            #[cfg(test)]
+            slow_door_start(&host.id);
             Some(running)
         };
         host.registry().doors.clone_from(&doors);
@@ -251,10 +267,87 @@ impl Plugins {
                 features: Arc::from([]),
                 marks: host.id.clone(),
             };
-            self.hooks.put_on_copy(copy, running, &doors);
+            // a brush engine's engines and imports there as soon as its copy is
+            let (engines, copier) = if doors.contains(&crate::plugin_run::Hook::Brushes) {
+                self.brush_engines_of(host, values)
+            } else {
+                (Vec::new(), None)
+            };
+            self.hooks.put_on_copy_with(copy, running, &doors, engines, copier);
+            self.tell_doors_again(host);
         }
         self.note_live();
         Ok(())
+    }
+
+    /// Version 2 plugin `host`'s copy behind its doors, just put on, told its settings as they are
+    /// now: one changed while the copy was starting (compiling it can take a second) told only the
+    /// copy that was on then. Each is read and told under the lock its changes are told under (a
+    /// card's under the list's, its own settings' under its registry's), so the last word is the
+    /// latest value either way.
+    fn tell_doors_again(&self, host: &Arc<HostShared>) {
+        // (as `open_doors` read them: its card's controls, or the settings it gave if it has none)
+        let list = self.listed();
+        let card = list.shapes.get(&host.id).is_some_and(|shape| shape.card);
+        let plugin = list.files.iter().find(|p| p.id == host.id && card && !p.controls.is_empty());
+        if let Some(plugin) = plugin {
+            for (at, control) in plugin.controls.iter().enumerate() {
+                self.hooks.control(&host.id, at, control.number());
+            }
+            return;
+        }
+        drop(list);
+        let registry = host.registry();
+        for (at, control) in registry.settings.iter().enumerate() {
+            self.hooks.control(&host.id, at, control.number());
+        }
+    }
+
+    /// Version 2 plugin `host` opening the brush engine door: the engines its card declares, and
+    /// how their imports are made on a copy of its code of their own (as version 1's are), told its
+    /// settings `values`.
+    fn brush_engines_of(
+        &self,
+        host: &Arc<HostShared>,
+        values: Vec<f32>,
+    ) -> (Vec<crate::plugin_brushes::BrushEngine>, Option<crate::hooks::Copier>) {
+        let Some(store) = self.store.as_deref() else { return (Vec::new(), None) };
+        let engines = crate::plugin_file::read_brush_engines(store, &host.id, &host.version);
+        let copier = crate::plugin_v2::read_code(store, &host.id, &host.version).map(|bytes| {
+            let id = host.id.clone();
+            let copier: crate::hooks::Copier = Arc::new(move |memory| {
+                let mut running = crate::plugin_run::Running::start_door_within(&bytes, &values, memory)?;
+                running.own(&id);
+                Ok(running)
+            });
+            copier
+        });
+        (engines, copier)
+    }
+
+    /// The folders granted to plugin `id`: those it was given (kept with it) and its card's folder
+    /// controls with a folder chosen, by their keys (`folder` for `<id>.folder`).
+    pub(crate) fn folder_grants(&self, id: &str) -> craft_plugin_host::folders::Grants {
+        let mut grants =
+            self.store.as_deref().map(|store| craft_plugin_host::folders::Grants::read(store, id)).unwrap_or_default();
+        let list = self.listed();
+        if let Some(plugin) = list.files.iter().find(|p| p.id == id) {
+            for control in &plugin.controls {
+                if let super::PluginControl::Folder { control } = control
+                    && let Some(location) = control.location.clone()
+                {
+                    let short = control.key.strip_prefix(id).and_then(|k| k.strip_prefix('.')).unwrap_or(&control.key);
+                    let label = control.chosen.clone().unwrap_or_else(|| control.label.clone());
+                    grants.insert(short, craft_plugin_host::folders::Grant { location, label });
+                }
+            }
+        }
+        grants
+    }
+
+    /// The app's way into folders, if it gave one.
+    pub(crate) fn folder_access(&self) -> Option<Arc<dyn crate::folders::FolderAccess>> {
+        self.folders.access()
     }
 
     /// Version 2 plugin `id`'s doors told its setting at `at` is `value` now.

@@ -118,7 +118,7 @@ impl Host {
 
     /// The `len` bytes at `from` were handed a utility: how far into the file it makes brushes of
     /// they reach, if they are of it.
-    fn reads(&self, from: i32, len: i32) {
+    pub(crate) fn reads(&self, from: i32, len: i32) {
         let (Some((start, size)), Some(read)) = (self.file_span, self.read.as_ref()) else { return };
         let (Ok(from), Ok(len)) = (usize::try_from(from), usize::try_from(len)) else { return };
         let end = from.saturating_add(len);
@@ -231,6 +231,12 @@ pub(crate) fn decoded_image(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     };
     let (width, height) = (u32::try_from(w).ok()?, u32::try_from(h).ok()?);
     (rgba.len() == w * h * 4).then_some((width, height, rgba))
+}
+
+/// The app's picture decoder given to the shared host's utilities (version 2's `decode_image`),
+/// once.
+pub(crate) fn give_decoder() {
+    craft_plugin_host::utilities::set_decoder(decoded_image);
 }
 
 /// The utilities, put in `linker` for any plugin's module to import.

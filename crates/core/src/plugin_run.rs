@@ -204,14 +204,14 @@
 //!   if it has it, `procraft_brush_under(stroke: i32, len: i32) -> i32` takes the colours under the
 //!   dabs it asked about.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
 use crate::plugin_commands::{Host, PluginPermission};
 use craft_plugin_host::runtime::{
-    self, Budget, Config, Engine, ErrorKind, Linker, Memory, Module, Store, StoreLimitsBuilder, TypedFunc, ValType,
-    WasmParams, WasmResults,
+    self, Budget, Config, Engine, Linker, Memory, Module, Store, StoreLimitsBuilder, TypedFunc, ValType, WasmParams,
+    WasmResults,
 };
+pub(crate) use craft_plugin_host::stop::{Stop, guarded};
 
 /// The module's name in a plugin's folder.
 pub(crate) const MODULE: &str = "plugin.wasm";
@@ -437,7 +437,9 @@ enum Linkage<'a> {
 pub(crate) fn doors_fit(bytes: &[u8], hooks: &[Hook]) -> bool {
     guarded(|| {
         let module = Module::new(&checker(), bytes).map_err(|_| Stop::Damaged)?;
-        Ok(hooks.iter().all(|hook| hook.fits(&module)))
+        // a door's exports carry its module's prefix
+        let family = craft_plugin_host::abi::names(&module).map_or("procraft", |n| n.family);
+        Ok(hooks.iter().all(|hook| hook.fits(&module, family)))
     })
     .unwrap_or(false)
 }
@@ -548,6 +550,7 @@ pub(crate) const DOORS: &[(&str, Hook)] = &[
     ("interface_colour", Hook::InterfaceColour),
     ("slider_look", Hook::SliderLook),
     ("brush_preview_colour", Hook::BrushPreviewColour),
+    ("brush_engine", Hook::Brushes),
 ];
 
 impl Hook {
@@ -666,111 +669,125 @@ impl Hook {
     }
 
     /// Whether `module` exports what this hook calls.
-    fn fits(self, module: &Module) -> bool {
+    fn fits(self, module: &Module, family: &str) -> bool {
         match self {
-            Hook::Position => exports(module, POSITION, &[ValType::F32, ValType::F32], &[ValType::I64]),
-            Hook::PickLayer => exports(module, PICK_LAYER, &[], &[ValType::I32]),
-            Hook::FillAllLayers => exports(module, FILL_ALL_LAYERS, &[], &[ValType::I32]),
-            Hook::RadialSegments => exports(module, RADIAL_SEGMENTS, &[], &[ValType::I32]),
-            Hook::HideUndoNotice => exports(module, HIDE_UNDO_NOTICE, &[], &[ValType::I32]),
-            Hook::InterfaceColour => exports(module, INTERFACE_COLOUR, &[ValType::I32], &[ValType::I32]),
-            Hook::PinPanels => exports(module, PIN_PANELS, &[], &[ValType::I32]),
-            Hook::KeepClear => exports(module, KEEP_CLEAR, &[], &[ValType::I32]),
-            Hook::InterfacePartScale => exports(module, INTERFACE_PART_SCALE, &[ValType::I32], &[ValType::F32]),
-            Hook::FloatingPickerOnly => exports(module, FLOATING_PICKER_ONLY, &[], &[ValType::I32]),
-            Hook::HideNotices => exports(module, HIDE_NOTICE, &[ValType::I32], &[ValType::I32]),
-            Hook::FloatingPanels => exports(module, FLOATING_PANEL, &[ValType::I32], &[ValType::I32]),
-            Hook::GestureLock => exports(module, GESTURE_LOCK, &[ValType::I32], &[ValType::I32]),
-            Hook::ViewLook => exports(module, VIEW_LOOK, &[ValType::I32], &[ValType::F32]),
+            Hook::Position => exports(module, &named(family, POSITION), &[ValType::F32, ValType::F32], &[ValType::I64]),
+            Hook::PickLayer => exports(module, &named(family, PICK_LAYER), &[], &[ValType::I32]),
+            Hook::FillAllLayers => exports(module, &named(family, FILL_ALL_LAYERS), &[], &[ValType::I32]),
+            Hook::RadialSegments => exports(module, &named(family, RADIAL_SEGMENTS), &[], &[ValType::I32]),
+            Hook::HideUndoNotice => exports(module, &named(family, HIDE_UNDO_NOTICE), &[], &[ValType::I32]),
+            Hook::InterfaceColour => {
+                exports(module, &named(family, INTERFACE_COLOUR), &[ValType::I32], &[ValType::I32])
+            }
+            Hook::PinPanels => exports(module, &named(family, PIN_PANELS), &[], &[ValType::I32]),
+            Hook::KeepClear => exports(module, &named(family, KEEP_CLEAR), &[], &[ValType::I32]),
+            Hook::InterfacePartScale => {
+                exports(module, &named(family, INTERFACE_PART_SCALE), &[ValType::I32], &[ValType::F32])
+            }
+            Hook::FloatingPickerOnly => exports(module, &named(family, FLOATING_PICKER_ONLY), &[], &[ValType::I32]),
+            Hook::HideNotices => exports(module, &named(family, HIDE_NOTICE), &[ValType::I32], &[ValType::I32]),
+            Hook::FloatingPanels => exports(module, &named(family, FLOATING_PANEL), &[ValType::I32], &[ValType::I32]),
+            Hook::GestureLock => exports(module, &named(family, GESTURE_LOCK), &[ValType::I32], &[ValType::I32]),
+            Hook::ViewLook => exports(module, &named(family, VIEW_LOOK), &[ValType::I32], &[ValType::F32]),
             Hook::Paper => {
-                exports(module, PAPER, &[ValType::I32], &[ValType::I32])
-                    && exports(module, PAPER_LOOK, &[ValType::I32], &[ValType::F32])
-                    && exports(module, PAPER_COLOUR, &[], &[ValType::I32])
+                exports(module, &named(family, PAPER), &[ValType::I32], &[ValType::I32])
+                    && exports(module, &named(family, PAPER_LOOK), &[ValType::I32], &[ValType::F32])
+                    && exports(module, &named(family, PAPER_COLOUR), &[], &[ValType::I32])
                     && has_memory(module)
             }
-            Hook::ReferenceWindows => exports(module, REFERENCE_WINDOWS, &[], &[ValType::I32]),
+            Hook::ReferenceWindows => exports(module, &named(family, REFERENCE_WINDOWS), &[], &[ValType::I32]),
             Hook::Pressure => {
                 use ValType::{F32, I32};
-                exports(module, PRESSURE, &[I32, I32, F32, F32, F32, F32], &[F32])
-                    && exports(module, PRESSURE_TAPER, &[I32, I32], &[F32])
+                exports(module, &named(family, PRESSURE), &[I32, I32, F32, F32, F32, F32], &[F32])
+                    && exports(module, &named(family, PRESSURE_TAPER), &[I32, I32], &[F32])
             }
-            Hook::BrushPreviewColour => exports(module, BRUSH_PREVIEW_COLOUR, &[ValType::I32; 2], &[ValType::I32]),
-            Hook::LayerLabel => exports(module, LAYER_LABEL, &[ValType::I64], &[ValType::I32]),
-            Hook::SurroundPicture => exports(module, SURROUND_PICTURE, &[], &[ValType::I32]),
-            Hook::SliderLook => exports(module, SLIDER_LOOK, &[ValType::I32], &[ValType::F32]),
-            Hook::StrokeFill => exports(module, STROKE_FILL, &[ValType::I32, ValType::I32], &[ValType::I32]),
-            Hook::ColourPanel => exports(module, COLOUR_PANEL, &[ValType::I32], &[ValType::I32]),
-            Hook::ViewDimOthers => exports(module, VIEW_DIM_OTHERS, &[], &[ValType::F32]),
-            Hook::PanelLayout => exports(module, PANEL_LAYOUT, &[ValType::I32], &[ValType::F32]),
-            Hook::ArtworkSaved => exports(module, ARTWORK_SAVED, &[], &[ValType::I32]),
-            Hook::VideoExported => exports(module, VIDEO_EXPORTED, &[], &[ValType::I32]),
-            Hook::GalleryOpened => exports(module, GALLERY_OPENED, &[], &[ValType::I32]),
-            Hook::ViewSmooth => exports(module, VIEW_SMOOTH, &[], &[ValType::I32]),
-            Hook::OpacityTogether => exports(module, OPACITY_TOGETHER, &[], &[ValType::I32]),
-            Hook::RandomiseBrush => exports(module, RANDOMISE, &[ValType::I32, ValType::I32], &[ValType::F32]),
-            Hook::ColourTriangle => exports(module, COLOUR_TRIANGLE, &[], &[ValType::I32]),
-            Hook::StrokeKept | Hook::LayerAdded => exports(module, EVENT, &[ValType::I32], &[ValType::I32]),
+            Hook::BrushPreviewColour => {
+                exports(module, &named(family, BRUSH_PREVIEW_COLOUR), &[ValType::I32; 2], &[ValType::I32])
+            }
+            Hook::LayerLabel => exports(module, &named(family, LAYER_LABEL), &[ValType::I64], &[ValType::I32]),
+            Hook::SurroundPicture => exports(module, &named(family, SURROUND_PICTURE), &[], &[ValType::I32]),
+            Hook::SliderLook => exports(module, &named(family, SLIDER_LOOK), &[ValType::I32], &[ValType::F32]),
+            Hook::StrokeFill => {
+                exports(module, &named(family, STROKE_FILL), &[ValType::I32, ValType::I32], &[ValType::I32])
+            }
+            Hook::ColourPanel => exports(module, &named(family, COLOUR_PANEL), &[ValType::I32], &[ValType::I32]),
+            Hook::ViewDimOthers => exports(module, &named(family, VIEW_DIM_OTHERS), &[], &[ValType::F32]),
+            Hook::PanelLayout => exports(module, &named(family, PANEL_LAYOUT), &[ValType::I32], &[ValType::F32]),
+            Hook::ArtworkSaved => exports(module, &named(family, ARTWORK_SAVED), &[], &[ValType::I32]),
+            Hook::VideoExported => exports(module, &named(family, VIDEO_EXPORTED), &[], &[ValType::I32]),
+            Hook::GalleryOpened => exports(module, &named(family, GALLERY_OPENED), &[], &[ValType::I32]),
+            Hook::ViewSmooth => exports(module, &named(family, VIEW_SMOOTH), &[], &[ValType::I32]),
+            Hook::OpacityTogether => exports(module, &named(family, OPACITY_TOGETHER), &[], &[ValType::I32]),
+            Hook::RandomiseBrush => {
+                exports(module, &named(family, RANDOMISE), &[ValType::I32, ValType::I32], &[ValType::F32])
+            }
+            Hook::ColourTriangle => exports(module, &named(family, COLOUR_TRIANGLE), &[], &[ValType::I32]),
+            Hook::StrokeKept | Hook::LayerAdded => {
+                exports(module, &named(family, EVENT), &[ValType::I32], &[ValType::I32])
+            }
             Hook::Layers => {
-                exports(module, LAYER_IN, &[ValType::I32], &[ValType::I32])
-                    && exports(module, LAYER_OUT, &[], &[ValType::I32])
-                    && exports(module, LAYER_LOAD, &[ValType::I32, ValType::I32], &[ValType::I32])
-                    && exports(module, LAYER_ADD, &[ValType::I32], &[ValType::I32])
-                    && exports(module, LAYER_SAVE, &[], &[ValType::I32])
-                    && exports(module, LAYER_DRAW, &[], &[ValType::I32])
+                exports(module, &named(family, LAYER_IN), &[ValType::I32], &[ValType::I32])
+                    && exports(module, &named(family, LAYER_OUT), &[], &[ValType::I32])
+                    && exports(module, &named(family, LAYER_LOAD), &[ValType::I32, ValType::I32], &[ValType::I32])
+                    && exports(module, &named(family, LAYER_ADD), &[ValType::I32], &[ValType::I32])
+                    && exports(module, &named(family, LAYER_SAVE), &[], &[ValType::I32])
+                    && exports(module, &named(family, LAYER_DRAW), &[], &[ValType::I32])
                     && has_memory(module)
             }
             Hook::Brushes => {
                 use ValType::I32;
-                exports(module, BRUSH_IN, &[I32], &[I32])
-                    && exports(module, BRUSH_OUT, &[], &[I32])
-                    && exports(module, BRUSH_IMPORT, &[I32, I32], &[I32])
-                    && exports(module, BRUSH_LOAD, &[I32, I32], &[I32])
-                    && exports(module, BRUSH_BEGIN, &[I32], &[I32])
-                    && exports(module, BRUSH_ADD, &[I32, I32], &[I32])
-                    && exports(module, BRUSH_END, &[I32], &[I32])
+                exports(module, &named(family, BRUSH_IN), &[I32], &[I32])
+                    && exports(module, &named(family, BRUSH_OUT), &[], &[I32])
+                    && exports(module, &named(family, BRUSH_IMPORT), &[I32, I32], &[I32])
+                    && exports(module, &named(family, BRUSH_LOAD), &[I32, I32], &[I32])
+                    && exports(module, &named(family, BRUSH_BEGIN), &[I32], &[I32])
+                    && exports(module, &named(family, BRUSH_ADD), &[I32, I32], &[I32])
+                    && exports(module, &named(family, BRUSH_END), &[I32], &[I32])
                     && has_memory(module)
             }
             Hook::KeyShortcut => {
-                exports(module, KEY_BUFFER, &[ValType::I32], &[ValType::I32])
-                    && exports(module, KEY_SHORTCUT, &[ValType::I32], &[ValType::I64])
-                    && exports(module, KEY_SHORTCUT_KEYS, &[ValType::I32], &[ValType::I64])
+                exports(module, &named(family, KEY_BUFFER), &[ValType::I32], &[ValType::I32])
+                    && exports(module, &named(family, KEY_SHORTCUT), &[ValType::I32], &[ValType::I64])
+                    && exports(module, &named(family, KEY_SHORTCUT_KEYS), &[ValType::I32], &[ValType::I64])
                     && has_memory(module)
             }
             Hook::Picker => {
-                exports(module, PICKER_PICK, &[ValType::F32, ValType::F32], &[ValType::I64])
-                    && exports(module, PICKER_POINT, &[ValType::F32, ValType::F32], &[ValType::I64])
+                exports(module, &named(family, PICKER_PICK), &[ValType::F32, ValType::F32], &[ValType::I64])
+                    && exports(module, &named(family, PICKER_POINT), &[ValType::F32, ValType::F32], &[ValType::I64])
             }
             Hook::QuickshapeCurve => {
-                exports(module, CURVE_BEGIN, &[ValType::I32, ValType::I32], &[ValType::I32])
-                    && exports(module, CURVE_RUN, &[], &[ValType::I32])
-                    && exports(module, CURVE_NODES, &[], &[ValType::I32])
+                exports(module, &named(family, CURVE_BEGIN), &[ValType::I32, ValType::I32], &[ValType::I32])
+                    && exports(module, &named(family, CURVE_RUN), &[], &[ValType::I32])
+                    && exports(module, &named(family, CURVE_NODES), &[], &[ValType::I32])
                     && has_memory(module)
             }
             Hook::StrokeSound => {
                 use ValType::{F32, I32};
-                exports(module, STROKE_SOUND, &[I32, I32, F32, F32, F32, I32, F32, F32, F32], &[I32])
+                exports(module, &named(family, STROKE_SOUND), &[I32, I32, F32, F32, F32, I32, F32, F32, F32], &[I32])
                     && has_memory(module)
             }
             Hook::Inbetween => {
-                exports(module, BETWEEN_BEGIN, &[ValType::I32, ValType::I32], &[ValType::I32])
-                    && exports(module, BETWEEN_ROW, &[ValType::I32, ValType::I32], &[])
-                    && exports(module, BETWEEN_RUN, &[], &[ValType::I32])
-                    && exports(module, BETWEEN_OUT, &[ValType::I32], &[])
+                exports(module, &named(family, BETWEEN_BEGIN), &[ValType::I32, ValType::I32], &[ValType::I32])
+                    && exports(module, &named(family, BETWEEN_ROW), &[ValType::I32, ValType::I32], &[])
+                    && exports(module, &named(family, BETWEEN_RUN), &[], &[ValType::I32])
+                    && exports(module, &named(family, BETWEEN_OUT), &[ValType::I32], &[])
                     && has_memory(module)
             }
-            Hook::InterfaceScale => exports(module, INTERFACE_SCALE, &[ValType::F32, ValType::F32], &[ValType::F32]),
+            Hook::InterfaceScale => {
+                exports(module, &named(family, INTERFACE_SCALE), &[ValType::F32, ValType::F32], &[ValType::F32])
+            }
             Hook::PasteMask => {
-                exports(module, PASTE_MASK, &[], &[ValType::I32])
-                    && exports(module, ROW_BUFFER, &[ValType::I32], &[ValType::I32])
-                    && exports(module, PASTE_ROW, &[ValType::I32, ValType::I32], &[])
+                exports(module, &named(family, PASTE_MASK), &[], &[ValType::I32])
+                    && exports(module, &named(family, ROW_BUFFER), &[ValType::I32], &[ValType::I32])
+                    && exports(module, &named(family, PASTE_ROW), &[ValType::I32, ValType::I32], &[])
                     && has_memory(module)
             }
             Hook::FillMask => {
-                exports(module, FILL_MASK, &[], &[ValType::I32])
-                    && exports(module, FILL_BEGIN, &[ValType::I32; 4], &[ValType::I32])
-                    && exports(module, FILL_ROW, &[ValType::I32], &[])
-                    && exports(module, FILL_RUN, &[], &[ValType::I32])
-                    && exports(module, FILL_OUT, &[ValType::I32], &[])
+                exports(module, &named(family, FILL_MASK), &[], &[ValType::I32])
+                    && exports(module, &named(family, FILL_BEGIN), &[ValType::I32; 4], &[ValType::I32])
+                    && exports(module, &named(family, FILL_ROW), &[ValType::I32], &[])
+                    && exports(module, &named(family, FILL_RUN), &[], &[ValType::I32])
+                    && exports(module, &named(family, FILL_OUT), &[ValType::I32], &[])
                     && has_memory(module)
             }
         }
@@ -786,46 +803,11 @@ fn picker_pair(
 ) -> Result<(f32, f32), Stop> {
     let packed = guarded(|| {
         store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-        func.call(&mut *store, asked).map_err(|e| stop_of(&e))
+        func.call(&mut *store, asked).map_err(|e| Stop::of(&e))
     })?;
     let bits = packed as u64;
     let (a, b) = (f32::from_bits(bits as u32), f32::from_bits((bits >> 32) as u32));
     if a.is_finite() && b.is_finite() { Ok((a.clamp(0.0, 1.0), b.clamp(0.0, 1.0))) } else { Err(Stop::Nonsense) }
-}
-
-/// Why a plugin stopped, or never ran. Each stays on its card, in plain words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stop {
-    TooSlow,
-    Crashed,
-    Memory,
-    Nonsense,
-    Damaged,
-    /// What it was doing was no longer wanted (an import's Cancel): nothing wrong with it.
-    Cancelled,
-}
-
-impl Stop {
-    pub(crate) fn text(self) -> &'static str {
-        match self {
-            Stop::TooSlow => "Switched off: it took too long.",
-            Stop::Crashed => "Switched off: it crashed.",
-            Stop::Memory => "Switched off: it asked for too much memory.",
-            Stop::Nonsense => "Switched off: it gave an answer that makes no sense.",
-            Stop::Damaged => "Can't run: its files don't hold up.",
-            Stop::Cancelled => "Stopped: what it was doing was cancelled.",
-        }
-    }
-}
-
-fn stop_of(error: &runtime::Error) -> Stop {
-    match error.kind() {
-        ErrorKind::OutOfFuel | ErrorKind::OutOfTime => Stop::TooSlow,
-        ErrorKind::Cancelled => Stop::Cancelled,
-        // its imports checked before, all that can keep one from starting is the caps
-        ErrorKind::Memory | ErrorKind::Instantiation => Stop::Memory,
-        _ => Stop::Crashed,
-    }
 }
 
 /// The most memory a plugin on `hooks` may ask for.
@@ -906,10 +888,6 @@ pub(crate) struct Following {
 
 /// `run`, a panic in the interpreter counting as a crash of the plugin: a file must not take the
 /// app down with it.
-fn guarded<T>(run: impl FnOnce() -> Result<T, Stop>) -> Result<T, Stop> {
-    catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(Stop::Crashed))
-}
-
 fn engine() -> Engine {
     Engine::new(Config::default().consume_fuel(true).set_max_recursion_depth(MOST_CALLS_DEEP))
 }
@@ -956,6 +934,15 @@ fn code_counts_hold(bytes: &[u8]) -> bool {
     true
 }
 
+/// Export `name` (a version 1 name, `procraft_…`) as a module of interface family `family` names it:
+/// a version 2 plugin's door copy answers under its module's prefix (`craft_…`, `tooncraft_…`).
+fn named(family: &str, name: &'static str) -> std::borrow::Cow<'static, str> {
+    match name.strip_prefix("procraft_") {
+        Some(rest) if family != "procraft" => std::borrow::Cow::Owned(format!("{family}_{rest}")),
+        _ => std::borrow::Cow::Borrowed(name),
+    }
+}
+
 fn exports(module: &Module, name: &str, params: &[ValType], results: &[ValType]) -> bool {
     module.exports().any(|export| {
         export.name() == name
@@ -990,7 +977,7 @@ pub(crate) fn can_act(
     let fits = guarded(|| {
         let module = Module::new(&checker(), bytes).map_err(|_| Stop::Damaged)?;
         Ok(crate::plugin_commands::imports_fit(&module, permissions)
-            && hooks.iter().all(|hook| hook.fits(&module))
+            && hooks.iter().all(|hook| hook.fits(&module, "procraft"))
             && (!controls || exports(&module, CONTROL, &[ValType::I32, ValType::F32], &[]))
             && (!actions || exports(&module, ACTION, &[ValType::I32], &[ValType::I32]))
             && (!permissions.contains(&PluginPermission::Panel)
@@ -1104,7 +1091,7 @@ fn long_call<P: WasmParams, R: WasmResults>(
     until: Instant,
 ) -> Result<R, Stop> {
     let budget = Budget { left, slice: FUEL_SLICE, until, later: runtime::not_later, cancelled: Host::cancelled };
-    func.call_sliced(store, params, budget).map_err(|e| stop_of(&e))
+    func.call_sliced(store, params, budget).map_err(|e| Stop::of(&e))
 }
 
 /// A plugin's module, instantiated, with what it has of ours to call.
@@ -1296,6 +1283,12 @@ impl Running {
     /// A version 2 plugin's code started as the copy of its own its doors go through
     /// (`doors.open`, `docs/plugins/v2.md`), under the caps of a plugin on `hooks`, told `controls`
     /// (its settings, in their order): `procraft@1` as a door has it, reaching nothing of the app's.
+    /// A door copy as [`Running::start_door`] starts one, with `most_memory` (a brush engine's
+    /// import has far more than its strokes).
+    pub(crate) fn start_door_within(bytes: &[u8], controls: &[f32], most_memory: usize) -> Result<Running, Stop> {
+        Running::start_linked(bytes, controls, most_memory, Linkage::Door)
+    }
+
     pub(crate) fn start_door(bytes: &[u8], controls: &[f32], hooks: &[Hook]) -> Result<Running, Stop> {
         let mut running = Running::start_linked(bytes, controls, memory_on(hooks), Linkage::Door)?;
         if hooks.contains(&Hook::KeyShortcut) {
@@ -1305,6 +1298,11 @@ impl Running {
     }
 
     fn start_linked(bytes: &[u8], controls: &[f32], most_memory: usize, linkage: Linkage<'_>) -> Result<Running, Stop> {
+        // a door copy's exports carry its module's prefix; version 1's are `procraft_…`
+        let family = match linkage {
+            Linkage::Door => craft_plugin_host::abi::can_load(bytes).map_or("procraft", |n| n.family),
+            Linkage::Version1(_) => "procraft",
+        };
         let mut running = guarded(|| {
             let module = Module::new(&engine(), bytes).map_err(|_| Stop::Damaged)?;
             let engine = module.engine();
@@ -1325,139 +1323,139 @@ impl Running {
                 Linkage::Door => crate::plugin_host::link_door(&mut linker),
             }
             .map_err(|_| Stop::Damaged)?;
-            let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| stop_of(&e))?;
-            let position = instance.get_typed_func(&mut store, POSITION).ok();
-            let pick_layer = instance.get_typed_func(&mut store, PICK_LAYER).ok();
-            let interface_scale = instance.get_typed_func(&mut store, INTERFACE_SCALE).ok();
-            let paste_mask = instance.get_typed_func(&mut store, PASTE_MASK).ok();
-            let row_buffer = instance.get_typed_func(&mut store, ROW_BUFFER).ok();
-            let paste_row = instance.get_typed_func(&mut store, PASTE_ROW).ok();
+            let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| Stop::of(&e))?;
+            let position = instance.get_typed_func(&mut store, &named(family, POSITION)).ok();
+            let pick_layer = instance.get_typed_func(&mut store, &named(family, PICK_LAYER)).ok();
+            let interface_scale = instance.get_typed_func(&mut store, &named(family, INTERFACE_SCALE)).ok();
+            let paste_mask = instance.get_typed_func(&mut store, &named(family, PASTE_MASK)).ok();
+            let row_buffer = instance.get_typed_func(&mut store, &named(family, ROW_BUFFER)).ok();
+            let paste_row = instance.get_typed_func(&mut store, &named(family, PASTE_ROW)).ok();
             let fill = (|| {
                 Some(FillCalls {
-                    mask: instance.get_typed_func(&mut store, FILL_MASK).ok()?,
-                    begin: instance.get_typed_func(&mut store, FILL_BEGIN).ok()?,
-                    row: instance.get_typed_func(&mut store, FILL_ROW).ok()?,
-                    run: instance.get_typed_func(&mut store, FILL_RUN).ok()?,
-                    out: instance.get_typed_func(&mut store, FILL_OUT).ok()?,
+                    mask: instance.get_typed_func(&mut store, &named(family, FILL_MASK)).ok()?,
+                    begin: instance.get_typed_func(&mut store, &named(family, FILL_BEGIN)).ok()?,
+                    row: instance.get_typed_func(&mut store, &named(family, FILL_ROW)).ok()?,
+                    run: instance.get_typed_func(&mut store, &named(family, FILL_RUN)).ok()?,
+                    out: instance.get_typed_func(&mut store, &named(family, FILL_OUT)).ok()?,
                 })
             })();
-            let fill_all_layers = instance.get_typed_func(&mut store, FILL_ALL_LAYERS).ok();
-            let radial_segments = instance.get_typed_func(&mut store, RADIAL_SEGMENTS).ok();
-            let hide_undo_notice = instance.get_typed_func(&mut store, HIDE_UNDO_NOTICE).ok();
-            let interface_colour = instance.get_typed_func(&mut store, INTERFACE_COLOUR).ok();
-            let pin_panels = instance.get_typed_func(&mut store, PIN_PANELS).ok();
-            let keep_clear = instance.get_typed_func(&mut store, KEEP_CLEAR).ok();
-            let opacity_together = instance.get_typed_func(&mut store, OPACITY_TOGETHER).ok();
-            let randomise = instance.get_typed_func(&mut store, RANDOMISE).ok();
-            let colour_triangle = instance.get_typed_func(&mut store, COLOUR_TRIANGLE).ok();
-            let picker_pick = instance.get_typed_func(&mut store, PICKER_PICK).ok();
-            let picker_point = instance.get_typed_func(&mut store, PICKER_POINT).ok();
-            let picker_on = instance.get_typed_func(&mut store, PICKER_ON).ok();
-            let picker_hue = instance.get_typed_func(&mut store, PICKER_HUE).ok();
-            let picker_hue_point = instance.get_typed_func(&mut store, PICKER_HUE_POINT).ok();
-            let interface_part_scale = instance.get_typed_func(&mut store, INTERFACE_PART_SCALE).ok();
-            let floating_picker_only = instance.get_typed_func(&mut store, FLOATING_PICKER_ONLY).ok();
-            let hide_notice = instance.get_typed_func(&mut store, HIDE_NOTICE).ok();
-            let floating_panel = instance.get_typed_func(&mut store, FLOATING_PANEL).ok();
-            let gesture_lock = instance.get_typed_func(&mut store, GESTURE_LOCK).ok();
-            let view_look = instance.get_typed_func(&mut store, VIEW_LOOK).ok();
+            let fill_all_layers = instance.get_typed_func(&mut store, &named(family, FILL_ALL_LAYERS)).ok();
+            let radial_segments = instance.get_typed_func(&mut store, &named(family, RADIAL_SEGMENTS)).ok();
+            let hide_undo_notice = instance.get_typed_func(&mut store, &named(family, HIDE_UNDO_NOTICE)).ok();
+            let interface_colour = instance.get_typed_func(&mut store, &named(family, INTERFACE_COLOUR)).ok();
+            let pin_panels = instance.get_typed_func(&mut store, &named(family, PIN_PANELS)).ok();
+            let keep_clear = instance.get_typed_func(&mut store, &named(family, KEEP_CLEAR)).ok();
+            let opacity_together = instance.get_typed_func(&mut store, &named(family, OPACITY_TOGETHER)).ok();
+            let randomise = instance.get_typed_func(&mut store, &named(family, RANDOMISE)).ok();
+            let colour_triangle = instance.get_typed_func(&mut store, &named(family, COLOUR_TRIANGLE)).ok();
+            let picker_pick = instance.get_typed_func(&mut store, &named(family, PICKER_PICK)).ok();
+            let picker_point = instance.get_typed_func(&mut store, &named(family, PICKER_POINT)).ok();
+            let picker_on = instance.get_typed_func(&mut store, &named(family, PICKER_ON)).ok();
+            let picker_hue = instance.get_typed_func(&mut store, &named(family, PICKER_HUE)).ok();
+            let picker_hue_point = instance.get_typed_func(&mut store, &named(family, PICKER_HUE_POINT)).ok();
+            let interface_part_scale = instance.get_typed_func(&mut store, &named(family, INTERFACE_PART_SCALE)).ok();
+            let floating_picker_only = instance.get_typed_func(&mut store, &named(family, FLOATING_PICKER_ONLY)).ok();
+            let hide_notice = instance.get_typed_func(&mut store, &named(family, HIDE_NOTICE)).ok();
+            let floating_panel = instance.get_typed_func(&mut store, &named(family, FLOATING_PANEL)).ok();
+            let gesture_lock = instance.get_typed_func(&mut store, &named(family, GESTURE_LOCK)).ok();
+            let view_look = instance.get_typed_func(&mut store, &named(family, VIEW_LOOK)).ok();
             let paper = (|| {
                 Some(PaperCalls {
-                    tile: instance.get_typed_func(&mut store, PAPER).ok()?,
-                    look: instance.get_typed_func(&mut store, PAPER_LOOK).ok()?,
-                    colour: instance.get_typed_func(&mut store, PAPER_COLOUR).ok()?,
-                    picture: instance.get_typed_func(&mut store, PAPER_PICTURE).ok(),
-                    grain: instance.get_typed_func(&mut store, PAPER_GRAIN).ok(),
+                    tile: instance.get_typed_func(&mut store, &named(family, PAPER)).ok()?,
+                    look: instance.get_typed_func(&mut store, &named(family, PAPER_LOOK)).ok()?,
+                    colour: instance.get_typed_func(&mut store, &named(family, PAPER_COLOUR)).ok()?,
+                    picture: instance.get_typed_func(&mut store, &named(family, PAPER_PICTURE)).ok(),
+                    grain: instance.get_typed_func(&mut store, &named(family, PAPER_GRAIN)).ok(),
                 })
             })();
-            let reference_windows = instance.get_typed_func(&mut store, REFERENCE_WINDOWS).ok();
-            let pressure = instance.get_typed_func(&mut store, PRESSURE).ok();
-            let pressure_taper = instance.get_typed_func(&mut store, PRESSURE_TAPER).ok();
-            let brush_preview_colour = instance.get_typed_func(&mut store, BRUSH_PREVIEW_COLOUR).ok();
-            let layer_label = instance.get_typed_func(&mut store, LAYER_LABEL).ok();
-            let surround_picture = instance.get_typed_func(&mut store, SURROUND_PICTURE).ok();
-            let slider_look = instance.get_typed_func(&mut store, SLIDER_LOOK).ok();
-            let stroke_fill = instance.get_typed_func(&mut store, STROKE_FILL).ok();
-            let colour_panel = instance.get_typed_func(&mut store, COLOUR_PANEL).ok();
-            let view_dim_others = instance.get_typed_func(&mut store, VIEW_DIM_OTHERS).ok();
-            let view_smooth = instance.get_typed_func(&mut store, VIEW_SMOOTH).ok();
-            let panel_layout = instance.get_typed_func(&mut store, PANEL_LAYOUT).ok();
+            let reference_windows = instance.get_typed_func(&mut store, &named(family, REFERENCE_WINDOWS)).ok();
+            let pressure = instance.get_typed_func(&mut store, &named(family, PRESSURE)).ok();
+            let pressure_taper = instance.get_typed_func(&mut store, &named(family, PRESSURE_TAPER)).ok();
+            let brush_preview_colour = instance.get_typed_func(&mut store, &named(family, BRUSH_PREVIEW_COLOUR)).ok();
+            let layer_label = instance.get_typed_func(&mut store, &named(family, LAYER_LABEL)).ok();
+            let surround_picture = instance.get_typed_func(&mut store, &named(family, SURROUND_PICTURE)).ok();
+            let slider_look = instance.get_typed_func(&mut store, &named(family, SLIDER_LOOK)).ok();
+            let stroke_fill = instance.get_typed_func(&mut store, &named(family, STROKE_FILL)).ok();
+            let colour_panel = instance.get_typed_func(&mut store, &named(family, COLOUR_PANEL)).ok();
+            let view_dim_others = instance.get_typed_func(&mut store, &named(family, VIEW_DIM_OTHERS)).ok();
+            let view_smooth = instance.get_typed_func(&mut store, &named(family, VIEW_SMOOTH)).ok();
+            let panel_layout = instance.get_typed_func(&mut store, &named(family, PANEL_LAYOUT)).ok();
             let folders = [ARTWORK_SAVED, VIDEO_EXPORTED, GALLERY_OPENED]
-                .map(|name| instance.get_typed_func(&mut store, name).ok());
+                .map(|name| instance.get_typed_func(&mut store, &named(family, name)).ok());
             let curve = (|| {
                 Some(CurveCalls {
-                    begin: instance.get_typed_func(&mut store, CURVE_BEGIN).ok()?,
-                    run: instance.get_typed_func(&mut store, CURVE_RUN).ok()?,
-                    nodes: instance.get_typed_func(&mut store, CURVE_NODES).ok()?,
+                    begin: instance.get_typed_func(&mut store, &named(family, CURVE_BEGIN)).ok()?,
+                    run: instance.get_typed_func(&mut store, &named(family, CURVE_RUN)).ok()?,
+                    nodes: instance.get_typed_func(&mut store, &named(family, CURVE_NODES)).ok()?,
                 })
             })();
-            let stroke_sound = instance.get_typed_func(&mut store, STROKE_SOUND).ok();
-            let sound_prepare = instance.get_typed_func(&mut store, SOUND_PREPARE).ok();
-            let text_buffer = instance.get_typed_func(&mut store, TEXT_BUFFER).ok();
-            let brush = instance.get_typed_func(&mut store, BRUSH).ok();
-            let brush_control = instance.get_typed_func(&mut store, BRUSH_CONTROL).ok();
-            let file_buffer = instance.get_typed_func(&mut store, FILE_BUFFER).ok();
-            let file = instance.get_typed_func(&mut store, FILE).ok();
+            let stroke_sound = instance.get_typed_func(&mut store, &named(family, STROKE_SOUND)).ok();
+            let sound_prepare = instance.get_typed_func(&mut store, &named(family, SOUND_PREPARE)).ok();
+            let text_buffer = instance.get_typed_func(&mut store, &named(family, TEXT_BUFFER)).ok();
+            let brush = instance.get_typed_func(&mut store, &named(family, BRUSH)).ok();
+            let brush_control = instance.get_typed_func(&mut store, &named(family, BRUSH_CONTROL)).ok();
+            let file_buffer = instance.get_typed_func(&mut store, &named(family, FILE_BUFFER)).ok();
+            let file = instance.get_typed_func(&mut store, &named(family, FILE)).ok();
             let between = (|| {
                 Some(BetweenCalls {
-                    begin: instance.get_typed_func(&mut store, BETWEEN_BEGIN).ok()?,
-                    row: instance.get_typed_func(&mut store, BETWEEN_ROW).ok()?,
-                    run: instance.get_typed_func(&mut store, BETWEEN_RUN).ok()?,
-                    out: instance.get_typed_func(&mut store, BETWEEN_OUT).ok()?,
+                    begin: instance.get_typed_func(&mut store, &named(family, BETWEEN_BEGIN)).ok()?,
+                    row: instance.get_typed_func(&mut store, &named(family, BETWEEN_ROW)).ok()?,
+                    run: instance.get_typed_func(&mut store, &named(family, BETWEEN_RUN)).ok()?,
+                    out: instance.get_typed_func(&mut store, &named(family, BETWEEN_OUT)).ok()?,
                 })
             })();
             let memory = instance.get_memory(&mut store, MEMORY);
-            let control = instance.get_typed_func(&mut store, CONTROL).ok();
-            let action = instance.get_typed_func(&mut store, ACTION).ok();
-            let panel_event = instance.get_typed_func(&mut store, PANEL_EVENT).ok();
-            let event = instance.get_typed_func(&mut store, EVENT).ok();
+            let control = instance.get_typed_func(&mut store, &named(family, CONTROL)).ok();
+            let action = instance.get_typed_func(&mut store, &named(family, ACTION)).ok();
+            let panel_event = instance.get_typed_func(&mut store, &named(family, PANEL_EVENT)).ok();
+            let event = instance.get_typed_func(&mut store, &named(family, EVENT)).ok();
             let canvas = (|| {
                 Some(CanvasCalls {
-                    new: instance.get_typed_func(&mut store, CANVAS_NEW).ok()?,
-                    touch: instance.get_typed_func(&mut store, CANVAS_TOUCH).ok()?,
-                    draw: instance.get_typed_func(&mut store, CANVAS_DRAW).ok()?,
-                    out: instance.get_typed_func(&mut store, CANVAS_OUT).ok()?,
-                    save: instance.get_typed_func(&mut store, CANVAS_SAVE).ok()?,
-                    input: instance.get_typed_func(&mut store, CANVAS_IN).ok()?,
-                    load: instance.get_typed_func(&mut store, CANVAS_LOAD).ok()?,
-                    tool: instance.get_typed_func(&mut store, CANVAS_TOOL).ok(),
+                    new: instance.get_typed_func(&mut store, &named(family, CANVAS_NEW)).ok()?,
+                    touch: instance.get_typed_func(&mut store, &named(family, CANVAS_TOUCH)).ok()?,
+                    draw: instance.get_typed_func(&mut store, &named(family, CANVAS_DRAW)).ok()?,
+                    out: instance.get_typed_func(&mut store, &named(family, CANVAS_OUT)).ok()?,
+                    save: instance.get_typed_func(&mut store, &named(family, CANVAS_SAVE)).ok()?,
+                    input: instance.get_typed_func(&mut store, &named(family, CANVAS_IN)).ok()?,
+                    load: instance.get_typed_func(&mut store, &named(family, CANVAS_LOAD)).ok()?,
+                    tool: instance.get_typed_func(&mut store, &named(family, CANVAS_TOOL)).ok(),
                 })
             })();
             let layers = (|| {
                 Some(LayerCalls {
-                    input: instance.get_typed_func(&mut store, LAYER_IN).ok()?,
-                    out: instance.get_typed_func(&mut store, LAYER_OUT).ok()?,
-                    load: instance.get_typed_func(&mut store, LAYER_LOAD).ok()?,
-                    add: instance.get_typed_func(&mut store, LAYER_ADD).ok()?,
-                    save: instance.get_typed_func(&mut store, LAYER_SAVE).ok()?,
-                    draw: instance.get_typed_func(&mut store, LAYER_DRAW).ok()?,
-                    select: instance.get_typed_func(&mut store, LAYER_SELECT).ok(),
-                    edit: instance.get_typed_func(&mut store, LAYER_EDIT).ok(),
-                    fill: instance.get_typed_func(&mut store, LAYER_FILL).ok(),
-                    export: instance.get_typed_func(&mut store, LAYER_EXPORT).ok(),
-                    hit: instance.get_typed_func(&mut store, LAYER_HIT).ok(),
+                    input: instance.get_typed_func(&mut store, &named(family, LAYER_IN)).ok()?,
+                    out: instance.get_typed_func(&mut store, &named(family, LAYER_OUT)).ok()?,
+                    load: instance.get_typed_func(&mut store, &named(family, LAYER_LOAD)).ok()?,
+                    add: instance.get_typed_func(&mut store, &named(family, LAYER_ADD)).ok()?,
+                    save: instance.get_typed_func(&mut store, &named(family, LAYER_SAVE)).ok()?,
+                    draw: instance.get_typed_func(&mut store, &named(family, LAYER_DRAW)).ok()?,
+                    select: instance.get_typed_func(&mut store, &named(family, LAYER_SELECT)).ok(),
+                    edit: instance.get_typed_func(&mut store, &named(family, LAYER_EDIT)).ok(),
+                    fill: instance.get_typed_func(&mut store, &named(family, LAYER_FILL)).ok(),
+                    export: instance.get_typed_func(&mut store, &named(family, LAYER_EXPORT)).ok(),
+                    hit: instance.get_typed_func(&mut store, &named(family, LAYER_HIT)).ok(),
                 })
             })();
             let brushes = (|| {
                 Some(BrushCalls {
-                    input: instance.get_typed_func(&mut store, BRUSH_IN).ok()?,
-                    out: instance.get_typed_func(&mut store, BRUSH_OUT).ok()?,
-                    import: instance.get_typed_func(&mut store, BRUSH_IMPORT).ok()?,
-                    load: instance.get_typed_func(&mut store, BRUSH_LOAD).ok()?,
-                    begin: instance.get_typed_func(&mut store, BRUSH_BEGIN).ok()?,
-                    add: instance.get_typed_func(&mut store, BRUSH_ADD).ok()?,
-                    end: instance.get_typed_func(&mut store, BRUSH_END).ok()?,
-                    under: instance.get_typed_func(&mut store, BRUSH_UNDER).ok(),
+                    input: instance.get_typed_func(&mut store, &named(family, BRUSH_IN)).ok()?,
+                    out: instance.get_typed_func(&mut store, &named(family, BRUSH_OUT)).ok()?,
+                    import: instance.get_typed_func(&mut store, &named(family, BRUSH_IMPORT)).ok()?,
+                    load: instance.get_typed_func(&mut store, &named(family, BRUSH_LOAD)).ok()?,
+                    begin: instance.get_typed_func(&mut store, &named(family, BRUSH_BEGIN)).ok()?,
+                    add: instance.get_typed_func(&mut store, &named(family, BRUSH_ADD)).ok()?,
+                    end: instance.get_typed_func(&mut store, &named(family, BRUSH_END)).ok()?,
+                    under: instance.get_typed_func(&mut store, &named(family, BRUSH_UNDER)).ok(),
                 })
             })();
-            let key_buffer = instance.get_typed_func(&mut store, KEY_BUFFER).ok();
-            let key_shortcut = instance.get_typed_func(&mut store, KEY_SHORTCUT).ok();
-            let key_shortcut_keys = instance.get_typed_func(&mut store, KEY_SHORTCUT_KEYS).ok();
-            let key_shortcuts = instance.get_typed_func(&mut store, KEY_SHORTCUTS).ok();
-            let panel_key = instance.get_typed_func(&mut store, PANEL_KEY).ok();
-            let kept_buffer = instance.get_typed_func(&mut store, KEPT_BUFFER).ok();
-            let kept = instance.get_typed_func(&mut store, KEPT).ok();
-            let keep = instance.get_typed_func(&mut store, KEEP).ok();
+            let key_buffer = instance.get_typed_func(&mut store, &named(family, KEY_BUFFER)).ok();
+            let key_shortcut = instance.get_typed_func(&mut store, &named(family, KEY_SHORTCUT)).ok();
+            let key_shortcut_keys = instance.get_typed_func(&mut store, &named(family, KEY_SHORTCUT_KEYS)).ok();
+            let key_shortcuts = instance.get_typed_func(&mut store, &named(family, KEY_SHORTCUTS)).ok();
+            let panel_key = instance.get_typed_func(&mut store, &named(family, PANEL_KEY)).ok();
+            let kept_buffer = instance.get_typed_func(&mut store, &named(family, KEPT_BUFFER)).ok();
+            let kept = instance.get_typed_func(&mut store, &named(family, KEPT)).ok();
+            let keep = instance.get_typed_func(&mut store, &named(family, KEEP)).ok();
             Ok(Running {
                 store,
                 position,
@@ -1589,7 +1587,7 @@ impl Running {
         let len = i32::try_from(text.len()).map_err(|_| Stop::Nonsense)?;
         guarded(|| {
             store.set_fuel(KEY_FUEL).map_err(|_| Stop::Damaged)?;
-            let at = buffer.call(&mut *store, len).map_err(|e| stop_of(&e))?;
+            let at = buffer.call(&mut *store, len).map_err(|e| Stop::of(&e))?;
             let place = usize::try_from(at).map_err(|_| Stop::Nonsense)?;
             memory.write(&mut *store, place, text.as_bytes()).map_err(|_| Stop::Nonsense)?;
             Ok(len)
@@ -1605,7 +1603,7 @@ impl Running {
         let store = &mut self.store;
         let packed = guarded(|| {
             store.set_fuel(KEY_FUEL).map_err(|_| Stop::Damaged)?;
-            func.call(&mut *store, len).map_err(|e| stop_of(&e))
+            func.call(&mut *store, len).map_err(|e| Stop::of(&e))
         })?;
         key_answer(store, &memory, packed)?.map(|text| presses(&text)).transpose()
     }
@@ -1766,7 +1764,7 @@ impl Running {
         let Some(call) = canvas.as_ref().and_then(|c| c.tool.as_ref()) else { return Ok(()) };
         guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            call.call(&mut *store, (tool as i32, rgba as i32, size, opacity)).map_err(|e| stop_of(&e))
+            call.call(&mut *store, (tool as i32, rgba as i32, size, opacity)).map_err(|e| Stop::of(&e))
         })
     }
 
@@ -2158,7 +2156,7 @@ impl Running {
         let Some(control) = control else { return Ok(()) };
         guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            control.call(&mut *store, (index as i32, value)).map_err(|e| stop_of(&e))
+            control.call(&mut *store, (index as i32, value)).map_err(|e| Stop::of(&e))
         })
     }
 
@@ -2168,7 +2166,7 @@ impl Running {
         let Some(pick_layer) = pick_layer else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            pick_layer.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            pick_layer.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2179,7 +2177,7 @@ impl Running {
         let Some(fill_all_layers) = fill_all_layers else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            fill_all_layers.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            fill_all_layers.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2190,7 +2188,7 @@ impl Running {
         let Some(interface_colour) = interface_colour else { return Ok(None) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            interface_colour.call(&mut *store, role).map_err(|e| stop_of(&e))
+            interface_colour.call(&mut *store, role).map_err(|e| Stop::of(&e))
         })?;
         match said {
             -1 => Ok(None),
@@ -2268,7 +2266,7 @@ impl Running {
         let args = (count, rate, m.speed, m.pressure, m.since_ms, m.state, m.hover.0, m.hover.1, m.height);
         let at = guarded(|| {
             store.set_fuel(SOUND_FUEL + SOUND_FRAME_FUEL * frames as u64).map_err(|_| Stop::Damaged)?;
-            call.call(&mut *store, args).map_err(|e| stop_of(&e))
+            call.call(&mut *store, args).map_err(|e| Stop::of(&e))
         })?;
         let place = usize::try_from(at).map_err(|_| Stop::Nonsense)?;
         let mut bytes = vec![0_u8; frames * 4];
@@ -2297,11 +2295,11 @@ impl Running {
             let length = |n: usize| i32::try_from(n).map_err(|_| Stop::Nonsense);
             guarded(|| {
                 store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-                let at = text_buffer.call(&mut *store, length(text.len())?).map_err(|e| stop_of(&e))?;
+                let at = text_buffer.call(&mut *store, length(text.len())?).map_err(|e| Stop::of(&e))?;
                 let place = usize::try_from(at).map_err(|_| Stop::Nonsense)?;
                 memory.write(&mut *store, place, &text).map_err(|_| Stop::Nonsense)?;
                 store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-                named.call(&mut *store, (length(brush.name.len())?, length(brush.set.len())?)).map_err(|e| stop_of(&e))
+                named.call(&mut *store, (length(brush.name.len())?, length(brush.set.len())?)).map_err(|e| Stop::of(&e))
             })?;
         }
         if let Some(brush_control) = brush_control.as_ref() {
@@ -2309,7 +2307,7 @@ impl Running {
                 let index = i32::try_from(index).map_err(|_| Stop::Nonsense)?;
                 guarded(|| {
                     store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-                    brush_control.call(&mut *store, (index, *value)).map_err(|e| stop_of(&e))
+                    brush_control.call(&mut *store, (index, *value)).map_err(|e| Stop::of(&e))
                 })?;
             }
         }
@@ -2383,7 +2381,7 @@ impl Running {
         let Some(colour_triangle) = colour_triangle else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            colour_triangle.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            colour_triangle.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2410,7 +2408,7 @@ impl Running {
         let Some(picker_on) = picker_on else { return Ok(true) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            picker_on.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            picker_on.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2422,7 +2420,7 @@ impl Running {
         let Some(picker_hue) = picker_hue else { return Ok(None) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            picker_hue.call(&mut *store, (x, y)).map_err(|e| stop_of(&e))
+            picker_hue.call(&mut *store, (x, y)).map_err(|e| Stop::of(&e))
         })?;
         if !said.is_finite() {
             Err(Stop::Nonsense)
@@ -2440,7 +2438,7 @@ impl Running {
         let Some(point) = picker_hue_point else { return Ok(None) };
         let packed = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            point.call(&mut *store, h).map_err(|e| stop_of(&e))
+            point.call(&mut *store, h).map_err(|e| Stop::of(&e))
         })?;
         let bits = packed as u64;
         let (x, y) = (f32::from_bits(bits as u32), f32::from_bits((bits >> 32) as u32));
@@ -2459,7 +2457,7 @@ impl Running {
         let Some(scale) = interface_part_scale else { return Ok(1.0) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            scale.call(&mut *store, part).map_err(|e| stop_of(&e))
+            scale.call(&mut *store, part).map_err(|e| Stop::of(&e))
         })?;
         if SCALES.contains(&said) { Ok(said) } else { Err(Stop::Nonsense) }
     }
@@ -2470,7 +2468,7 @@ impl Running {
         let Some(floating_picker_only) = floating_picker_only else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            floating_picker_only.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            floating_picker_only.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2481,7 +2479,7 @@ impl Running {
         let Some(hide_notice) = hide_notice else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            hide_notice.call(&mut *store, kind).map_err(|e| stop_of(&e))
+            hide_notice.call(&mut *store, kind).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2492,7 +2490,7 @@ impl Running {
         let Some(floating_panel) = floating_panel else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            floating_panel.call(&mut *store, panel).map_err(|e| stop_of(&e))
+            floating_panel.call(&mut *store, panel).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2503,7 +2501,7 @@ impl Running {
         let Some(gesture_lock) = gesture_lock else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            gesture_lock.call(&mut *store, part).map_err(|e| stop_of(&e))
+            gesture_lock.call(&mut *store, part).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2518,7 +2516,7 @@ impl Running {
         for (entry, at) in rows.iter_mut().flatten().zip(0..) {
             let said = guarded(|| {
                 store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-                view_look.call(&mut *store, at).map_err(|e| stop_of(&e))
+                view_look.call(&mut *store, at).map_err(|e| Stop::of(&e))
             })?;
             if !said.is_finite() || said.abs() > MOST_VIEW_LOOK {
                 return Err(Stop::Nonsense);
@@ -2596,7 +2594,7 @@ impl Running {
         let Some(reference_windows) = reference_windows else { return Ok(1) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            reference_windows.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            reference_windows.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         if (1..=MOST_REFERENCE_WINDOWS).contains(&said) { Ok(said as u32) } else { Err(Stop::Nonsense) }
     }
@@ -2609,7 +2607,7 @@ impl Running {
         let PressureAsked { pointer, first, x, y, ms, pressure: came } = asked;
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            pressure.call(&mut *store, (pointer, i32::from(first), x, y, ms, came)).map_err(|e| stop_of(&e))
+            pressure.call(&mut *store, (pointer, i32::from(first), x, y, ms, came)).map_err(|e| Stop::of(&e))
         })?;
         match said {
             _ if said.is_nan() || said > 1.0 => Err(Stop::Nonsense),
@@ -2626,7 +2624,7 @@ impl Running {
         let Some(pressure_taper) = pressure_taper else { return Ok(0.0) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            pressure_taper.call(&mut *store, (pointer, end)).map_err(|e| stop_of(&e))
+            pressure_taper.call(&mut *store, (pointer, end)).map_err(|e| Stop::of(&e))
         })?;
         if (0.0..=MOST_PRESSURE_TAPER).contains(&said) { Ok(said) } else { Err(Stop::Nonsense) }
     }
@@ -2640,7 +2638,7 @@ impl Running {
         let current = i32::try_from(current & 0xFF_FFFF).unwrap_or(0);
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            brush_preview_colour.call(&mut *store, (current, i32::from(chosen))).map_err(|e| stop_of(&e))
+            brush_preview_colour.call(&mut *store, (current, i32::from(chosen))).map_err(|e| Stop::of(&e))
         })?;
         match said {
             -1 => Ok(None),
@@ -2656,7 +2654,7 @@ impl Running {
         let Some(layer_label) = layer_label else { return Ok(None) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            layer_label.call(&mut *store, mark).map_err(|e| stop_of(&e))
+            layer_label.call(&mut *store, mark).map_err(|e| Stop::of(&e))
         })?;
         match said {
             -1 => Ok(None),
@@ -2672,7 +2670,7 @@ impl Running {
         let Some(surround_picture) = surround_picture else { return Ok(None) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            surround_picture.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            surround_picture.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         match said {
             -1 => Ok(None),
@@ -2688,7 +2686,7 @@ impl Running {
         let Some(slider_look) = slider_look else { return Ok(None) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            slider_look.call(&mut *store, what).map_err(|e| stop_of(&e))
+            slider_look.call(&mut *store, what).map_err(|e| Stop::of(&e))
         })?;
         match said {
             _ if said.is_nan() || said > 1.0 => Err(Stop::Nonsense),
@@ -2706,7 +2704,7 @@ impl Running {
         let Some(panel_layout) = panel_layout else { return Ok(None) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            panel_layout.call(&mut *store, part).map_err(|e| stop_of(&e))
+            panel_layout.call(&mut *store, part).map_err(|e| Stop::of(&e))
         })?;
         let most = if part == crate::hooks::LAYOUT_SNAP { crate::layout::MOST_SNAP } else { 1.0 };
         match said {
@@ -2730,7 +2728,7 @@ impl Running {
         let Some(Some(call)) = folders.get(at) else { return Ok(None) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            call.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            call.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         match said {
             _ if said < 0 => Ok(None),
@@ -2746,7 +2744,7 @@ impl Running {
         let Some(view_dim_others) = view_dim_others else { return Ok(0.0) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            view_dim_others.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            view_dim_others.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         if (0.0..=1.0).contains(&said) { Ok(said) } else { Err(Stop::Nonsense) }
     }
@@ -2758,7 +2756,7 @@ impl Running {
         let Some(view_smooth) = view_smooth else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            view_smooth.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            view_smooth.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2769,7 +2767,7 @@ impl Running {
         let Some(colour_panel) = colour_panel else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            colour_panel.call(&mut *store, part).map_err(|e| stop_of(&e))
+            colour_panel.call(&mut *store, part).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2795,7 +2793,7 @@ impl Running {
         let Some(stroke_fill) = stroke_fill else { return Ok(0) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            stroke_fill.call(&mut *store, (tool, pointer)).map_err(|e| stop_of(&e))
+            stroke_fill.call(&mut *store, (tool, pointer)).map_err(|e| Stop::of(&e))
         })?;
         u8::try_from(said).ok().filter(|said| *said <= 2).ok_or(Stop::Nonsense)
     }
@@ -2806,7 +2804,7 @@ impl Running {
         let Some(randomise) = randomise else { return Ok(None) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            randomise.call(&mut *store, (setting, seed)).map_err(|e| stop_of(&e))
+            randomise.call(&mut *store, (setting, seed)).map_err(|e| Stop::of(&e))
         })?;
         if said.is_nan() || said > 1.0 {
             Err(Stop::Nonsense)
@@ -2823,7 +2821,7 @@ impl Running {
         let Some(opacity_together) = opacity_together else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            opacity_together.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            opacity_together.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2834,7 +2832,7 @@ impl Running {
         let Some(pin_panels) = pin_panels else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            pin_panels.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            pin_panels.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2845,7 +2843,7 @@ impl Running {
         let Some(keep_clear) = keep_clear else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            keep_clear.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            keep_clear.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2856,7 +2854,7 @@ impl Running {
         let Some(hide_undo_notice) = hide_undo_notice else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            hide_undo_notice.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            hide_undo_notice.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2867,7 +2865,7 @@ impl Running {
         let Some(radial_segments) = radial_segments else { return Ok(None) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            radial_segments.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            radial_segments.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         if RADIAL_PARTS.contains(&said) { Ok(u32::try_from(said).ok()) } else { Err(Stop::Nonsense) }
     }
@@ -2878,7 +2876,7 @@ impl Running {
         let Some(interface_scale) = interface_scale else { return Ok(1.0) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            interface_scale.call(&mut *store, (width, height)).map_err(|e| stop_of(&e))
+            interface_scale.call(&mut *store, (width, height)).map_err(|e| Stop::of(&e))
         })?;
         if SCALES.contains(&said) { Ok(said) } else { Err(Stop::Nonsense) }
     }
@@ -2889,7 +2887,7 @@ impl Running {
         let Some(paste_mask) = paste_mask else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            paste_mask.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            paste_mask.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2905,13 +2903,13 @@ impl Running {
         let bytes = width * 4;
         guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            let at = row_buffer.call(&mut *store, bytes as i32).map_err(|e| stop_of(&e))?;
+            let at = row_buffer.call(&mut *store, bytes as i32).map_err(|e| Stop::of(&e))?;
             let place = usize::try_from(at).map_err(|_| Stop::Nonsense)?;
             let fuel = ROW_FUEL + PIXEL_FUEL * width as u64;
             for row in rgba.chunks_exact_mut(bytes.max(1)) {
                 memory.write(&mut *store, place, row).map_err(|_| Stop::Nonsense)?;
                 store.set_fuel(fuel).map_err(|_| Stop::Damaged)?;
-                paste_row.call(&mut *store, (at, width as i32)).map_err(|e| stop_of(&e))?;
+                paste_row.call(&mut *store, (at, width as i32)).map_err(|e| Stop::of(&e))?;
                 memory.read(&*store, place, row).map_err(|_| Stop::Nonsense)?;
             }
             Ok(())
@@ -2924,7 +2922,7 @@ impl Running {
         let Some(fill) = fill else { return Ok(false) };
         let said = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            fill.mask.call(&mut *store, ()).map_err(|e| stop_of(&e))
+            fill.mask.call(&mut *store, ()).map_err(|e| Stop::of(&e))
         })?;
         Ok(said != 0)
     }
@@ -2977,7 +2975,7 @@ impl Running {
         let Some(position) = position else { return Ok((x, y)) };
         let packed = guarded(|| {
             store.set_fuel(SAMPLE_FUEL).map_err(|_| Stop::Damaged)?;
-            position.call(&mut *store, (x, y)).map_err(|e| stop_of(&e))
+            position.call(&mut *store, (x, y)).map_err(|e| Stop::of(&e))
         })? as u64;
         let (to_x, to_y) = (f32::from_bits(packed as u32), f32::from_bits((packed >> 32) as u32));
         let near = |to: f32, from: f32| to.is_finite() && (to - from).abs() <= MOST_MOVE;

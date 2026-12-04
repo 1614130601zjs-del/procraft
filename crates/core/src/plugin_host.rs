@@ -16,21 +16,20 @@
 //! (or the same under `procraft_`), and imports only the interface's functions.
 
 use std::collections::VecDeque;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use craft_plugin_host::runtime::{
-    self, Budget, Caller, Engine, ErrorKind, Extern, Linker, Memory, Module, Store, StoreLimitsBuilder, TypedFunc,
-    WasmParams, WasmResults,
+    self, Budget, Caller, Engine, Extern, Linker, Memory, Module, Store, StoreLimitsBuilder, TypedFunc, WasmParams,
+    WasmResults,
 };
 use serde_json::{Value, json};
 
 use crate::CanvasSession;
 use crate::plugin_commands::OwnedPluginStep;
-use crate::plugin_run::Stop;
+use crate::plugin_run::{Stop, guarded};
 use crate::plugins::{PluginAction, PluginControl, Plugins};
 
 const MEMORY: &str = craft_plugin_host::abi::MEMORY;
@@ -63,74 +62,26 @@ pub(crate) fn can_load(bytes: &[u8]) -> bool {
     craft_plugin_host::abi::can_load(bytes).is_some()
 }
 
-/// `run`, a panic in the interpreter or in our code counting as a crash of the plugin.
-fn guarded<T>(run: impl FnOnce() -> Result<T, Stop>) -> Result<T, Stop> {
-    catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(Stop::Crashed))
-}
-
 fn engine() -> Engine {
     craft_plugin_host::abi::engine()
 }
 
-fn stop_of(error: &runtime::Error) -> Stop {
-    match error.kind() {
-        ErrorKind::OutOfFuel | ErrorKind::OutOfTime => Stop::TooSlow,
-        ErrorKind::Cancelled => Stop::Cancelled,
-        // its imports checked before, all that can keep one from starting is the caps
-        ErrorKind::Memory | ErrorKind::Instantiation => Stop::Memory,
-        _ => Stop::Crashed,
-    }
-}
+/// What a plugin can be told of as it happens, if it subscribed (`events.subscribe`): the shared
+/// host's events, the same names in every app.
+pub(crate) use craft_plugin_host::events::Event as PluginEvent;
 
-/// What a plugin can be told of as it happens, if it subscribed (`events.subscribe`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PluginEvent {
-    StrokeEnd,
-    LayerAdd,
-    LayerChange,
-    DocumentOpen,
-    DocumentSave,
-    ColourChange,
-    ToolChange,
-}
-
-impl PluginEvent {
-    const ALL: [PluginEvent; 7] = [
-        PluginEvent::StrokeEnd,
-        PluginEvent::LayerAdd,
-        PluginEvent::LayerChange,
-        PluginEvent::DocumentOpen,
-        PluginEvent::DocumentSave,
-        PluginEvent::ColourChange,
-        PluginEvent::ToolChange,
-    ];
-
-    /// Its name, as a plugin subscribes to it and is told it. Never changed.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            PluginEvent::StrokeEnd => "stroke.end",
-            PluginEvent::LayerAdd => "layer.add",
-            PluginEvent::LayerChange => "layer.change",
-            PluginEvent::DocumentOpen => "document.open",
-            PluginEvent::DocumentSave => "document.save",
-            PluginEvent::ColourChange => "colour.change",
-            PluginEvent::ToolChange => "tool.change",
-        }
-    }
-
-    pub(crate) fn named(name: &str) -> Option<PluginEvent> {
-        PluginEvent::ALL.into_iter().find(|e| e.name() == name)
-    }
-
-    pub(crate) fn bit(self) -> u64 {
-        1 << (self as u32)
-    }
-
-    /// Whether only the latest of it matters: one waiting is replaced, not added to.
-    fn coalesces(self) -> bool {
-        matches!(self, PluginEvent::LayerChange | PluginEvent::ColourChange)
-    }
-}
+/// The events this app tells (none of frames: it has Animation Assist's, not a timeline's).
+pub(crate) const TOLD: &[PluginEvent] = &[
+    PluginEvent::StrokeEnd,
+    PluginEvent::LayerAdd,
+    PluginEvent::LayerChange,
+    PluginEvent::DocumentOpen,
+    PluginEvent::DocumentSave,
+    PluginEvent::ColourChange,
+    PluginEvent::ToolChange,
+    PluginEvent::ExportDone,
+    PluginEvent::GalleryOpen,
+];
 
 /// A command a plugin added (`commands.register`): run by name, `<plugin id>:<name>`.
 #[derive(Clone, Debug, PartialEq)]
@@ -325,13 +276,7 @@ impl HostShared {
         if self.events() & event.bit() == 0 {
             return;
         }
-        let mut message = json!({ "type": "event", "event": event.name() });
-        if let (Some(message), Some(fields)) = (message.as_object_mut(), fields.as_object()) {
-            for (k, v) in fields {
-                message.insert(k.clone(), v.clone());
-            }
-        }
-        self.post_as(Some(event), message);
+        self.post_as(Some(event), event.message(fields));
     }
 
     /// A timer, due in `after` and then every `every` (none: once): its number.
@@ -404,6 +349,14 @@ pub(crate) struct HostState {
     step: Option<OwnedPluginStep>,
     /// How long this message waited for a stroke being drawn to end: not counted against its time.
     waited: Duration,
+    /// What its last utility made (`craft_plugin_host::utilities`), until it reads it.
+    answer: Vec<u8>,
+}
+
+impl craft_plugin_host::utilities::UtilityData for HostState {
+    fn answer(&mut self) -> &mut Vec<u8> {
+        &mut self.answer
+    }
 }
 
 impl HostState {
@@ -462,7 +415,7 @@ fn long_call<P: WasmParams, R: WasmResults>(
         later: |state: &HostState| state.waited,
         cancelled: |state: &HostState| state.shared.stopping(),
     };
-    func.call_sliced(store, params, budget).map_err(|e| stop_of(&e))
+    func.call_sliced(store, params, budget).map_err(|e| Stop::of(&e))
 }
 
 fn memory_of(caller: &Caller<'_, HostState>) -> Option<Memory> {
@@ -496,53 +449,32 @@ fn rect_on(size: (u32, u32), x: i32, y: i32, w: i32, h: i32) -> Option<(procraft
 /// app's. A method answers the error `refused`, the pixel and mask doors nothing; it may write to
 /// the log.
 pub(crate) fn link_door(linker: &mut Linker<crate::plugin_commands::Host>) -> Result<(), runtime::Error> {
-    for family in craft_plugin_host::format::FAMILIES {
-        link_door_as(linker, &craft_plugin_host::format::interface(family, craft_plugin_host::abi::API))?;
-    }
-    Ok(())
+    craft_plugin_host::doors::link(linker)
 }
 
-fn link_door_as(linker: &mut Linker<crate::plugin_commands::Host>, interface: &str) -> Result<(), runtime::Error> {
-    type DoorCaller<'a> = Caller<'a, crate::plugin_commands::Host>;
-    linker.func_wrap(interface, "call", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32| -> i32 { -1 })?;
-    linker.func_wrap(interface, "reply", |_: DoorCaller<'_>, _: i32| -> i32 { 0 })?;
-    linker.func_wrap(
-        interface,
-        "read_pixels",
-        |_: DoorCaller<'_>, _: i64, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 },
-    )?;
-    linker.func_wrap(
-        interface,
-        "write_pixels",
-        |_: DoorCaller<'_>, _: i64, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 },
-    )?;
-    linker
-        .func_wrap(interface, "read_mask", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 })?;
-    linker
-        .func_wrap(interface, "write_mask", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 })?;
-    linker.func_wrap(interface, "log", |caller: DoorCaller<'_>, level: i32, at: i32, len: i32| {
-        let memory = caller.get_export(MEMORY).and_then(Extern::into_memory);
-        let (Some(memory), Ok(at), Ok(len)) = (memory, usize::try_from(at), usize::try_from(len)) else { return };
-        let mut bytes = vec![0_u8; len.min(4096)];
-        if memory.read(&caller, at, &mut bytes).is_err() {
-            return;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let id = &caller.data().owner;
-        match level {
-            2 => log::error!("plugin {id} (a door): {text}"),
-            1 => log::warn!("plugin {id} (a door): {text}"),
-            _ => log::info!("plugin {id} (a door): {text}"),
-        }
-    })?;
-    Ok(())
+impl craft_plugin_host::utilities::UtilityData for crate::plugin_commands::Host {
+    fn answer(&mut self) -> &mut Vec<u8> {
+        &mut self.answer
+    }
+
+    fn handed(&self, from: i32, len: i32) {
+        self.reads(from, len);
+    }
+}
+
+impl craft_plugin_host::doors::DoorData for crate::plugin_commands::Host {
+    fn owner(&self) -> &str {
+        &self.owner
+    }
 }
 
 /// The first interface's functions, put in `linker` under each of its names (`craft@1`,
 /// `procraft@1`, …): a module imports from one.
 fn link_1(linker: &mut Linker<HostState>) -> Result<(), runtime::Error> {
     for family in craft_plugin_host::format::FAMILIES {
-        link_1_as(linker, &craft_plugin_host::format::interface(family, craft_plugin_host::abi::API))?;
+        let interface = craft_plugin_host::format::interface(family, craft_plugin_host::abi::API);
+        link_1_as(linker, &interface)?;
+        craft_plugin_host::utilities::link(linker, &interface)?;
     }
     Ok(())
 }
@@ -660,12 +592,15 @@ impl Running {
             .tables(1)
             .trap_on_grow_failure(true)
             .build();
-        let mut store =
-            Store::new(engine, HostState { shared, reply: Vec::new(), step: None, waited: Duration::ZERO }, limits);
+        let mut store = Store::new(
+            engine,
+            HostState { shared, reply: Vec::new(), step: None, waited: Duration::ZERO, answer: Vec::new() },
+            limits,
+        );
         store.set_fuel(START_FUEL).map_err(|_| Stop::Damaged)?;
         let mut linker = Linker::new(engine);
         link_1(&mut linker).map_err(|_| Stop::Damaged)?;
-        let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| stop_of(&e))?;
+        let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| Stop::of(&e))?;
         let calls = Calls {
             alloc: instance.get_typed_func(&mut store, &names.export(ALLOC)).map_err(|_| Stop::Damaged)?,
             message: instance.get_typed_func(&mut store, &names.export(MESSAGE)).map_err(|_| Stop::Damaged)?,
@@ -771,7 +706,7 @@ pub(crate) mod tests {
     /// What a plugin reaches, for calling the API with no app around it.
     pub(crate) fn state() -> HostState {
         let shared = HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new());
-        HostState { shared, reply: Vec::new(), step: None, waited: Duration::ZERO }
+        HostState { shared, reply: Vec::new(), step: None, waited: Duration::ZERO, answer: Vec::new() }
     }
 
     #[test]
@@ -807,17 +742,6 @@ pub(crate) mod tests {
         .unwrap();
         assert!(!can_load(&newer));
         assert!(!can_load(b"\0asm not a module"));
-    }
-
-    #[test]
-    fn events_have_names_of_their_own_and_bits_of_their_own() {
-        let mut bits = 0;
-        for event in PluginEvent::ALL {
-            assert_eq!(PluginEvent::named(event.name()), Some(event));
-            assert_eq!(bits & event.bit(), 0);
-            bits |= event.bit();
-        }
-        assert_eq!(PluginEvent::named("stroke.begin"), None);
     }
 
     #[test]

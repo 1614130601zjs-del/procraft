@@ -25,10 +25,18 @@ fn until(what: &str, mut ok: impl FnMut() -> bool) {
 }
 
 fn package(id: &str, module: &[u8]) -> Vec<u8> {
-    let manifest = json!({
+    package_with(id, module, json!({}))
+}
+
+/// The same, its manifest given `more` (a card, the apps it names).
+fn package_with(id: &str, module: &[u8], more: Value) -> Vec<u8> {
+    let mut manifest = json!({
         "id": id, "name": "Doors", "version": "1.0.0", "minAppVersion": "0.0.1", "api": 1,
         "author": "Jane Doe", "description": "A plugin of the tests."
     });
+    if let (Some(manifest), Some(more)) = (manifest.as_object_mut(), more.as_object()) {
+        manifest.extend(more.clone());
+    }
     let mut zip = procraft_engine::zip::ZipWriter::new();
     zip.add(crate::plugin_v2::MANIFEST, manifest.to_string().as_bytes());
     zip.add(crate::plugin_run::MODULE, module);
@@ -39,6 +47,12 @@ fn package(id: &str, module: &[u8]) -> Vec<u8> {
 /// command comes (any): its settings told to its doors as version 1's controls are, `procraft_control`
 /// keeping two numbers, and `extra` its other functions (doors).
 fn module(calls: &[(&str, String)], again: &[(&str, String)], extra: &str) -> Vec<u8> {
+    module_in("procraft", calls, again, extra)
+}
+
+/// The same under interface family `family`'s names (`craft@1` and `craft_…`, say), `extra`'s
+/// exports written with `procraft_` as theirs.
+fn module_in(family: &str, calls: &[(&str, String)], again: &[(&str, String)], extra: &str) -> Vec<u8> {
     let mut data = String::new();
     let mut at = 64;
     let mut call = |method: &str, args: &str| {
@@ -57,7 +71,7 @@ fn module(calls: &[(&str, String)], again: &[(&str, String)], extra: &str) -> Ve
     };
     let start: String = calls.iter().map(|(m, a)| call(m, a)).collect();
     let each: String = again.iter().map(|(m, a)| call(m, a)).collect();
-    wat::parse_str(format!(
+    let text = format!(
         r#"(module
             (import "procraft@1" "call" (func $call (param i32 i32 i32 i32) (result i32)))
             (memory (export "memory") 2)
@@ -72,7 +86,10 @@ fn module(calls: &[(&str, String)], again: &[(&str, String)], extra: &str) -> Ve
                     (then (global.set $c0 (local.get 1)))
                     (else (if (i32.eq (local.get 0) (i32.const 1)) (then (global.set $c1 (local.get 1)))))))
             {extra})"#
-    ))
+    );
+    wat::parse_str(
+        text.replace("\"procraft@1\"", &format!("\"{family}@1\"")).replace("\"procraft_", &format!("\"{family}_")),
+    )
     .unwrap()
 }
 
@@ -98,9 +115,13 @@ fn any() -> (&'static str, String) {
 }
 
 fn started(dir: &str, id: &str, module: &[u8]) -> Arc<Plugins> {
+    started_with(dir, id, module, json!({}))
+}
+
+fn started_with(dir: &str, id: &str, module: &[u8], more: Value) -> Arc<Plugins> {
     let plugins = Plugins::with_bundled(dir.to_owned());
     assert!(plugins.set_restricted(false));
-    assert_eq!(plugins.install(package(id, module)), None);
+    assert_eq!(plugins.install(package_with(id, module, more)), None);
     assert!(plugins.set_on(id.into(), true));
     until("it started", || plugins.hooks.v2_host(id).is_some());
     plugins
@@ -298,6 +319,91 @@ fn a_version_2_plugin_s_settings_show_and_are_kept_while_it_is_off() {
     assert!(plugins.set_on(id.into(), true));
     until("the door opened again", || hooks.listens(Hook::Position));
     assert_eq!(hooks.position(10.0, 20.0), (17.0, 20.0));
+    drop(plugins);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_door_of_a_module_under_another_name_answers_under_its_prefix() {
+    // a neutral module runs anywhere; one under another app's names, where its manifest names this app
+    for (family, more) in
+        [("craft", json!({})), ("tooncraft", json!({ "apps": { "procraft": "0.0.1", "tooncraft": "0.0.1" } }))]
+    {
+        let dir = store(&format!("prefix-{family}"));
+        let id = "jane.named";
+        let plugins = started_with(&dir, id, &module_in(family, &[settings(), open("position")], &[], POSITION), more);
+        let hooks = plugins.hooks();
+        until("the door opened", || hooks.listens(Hook::Position));
+        assert!(plugins.set_slider(format!("{id}.x"), 5.0).is_some());
+        assert_eq!(hooks.position(10.0, 20.0), (15.0, 20.0), "{family}");
+        drop(plugins);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `bytes` as a string in the text format.
+fn data(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("\\{b:02x}")).collect()
+}
+
+#[test]
+fn a_brush_engine_behind_its_door_makes_brushes_of_the_files_it_reads_and_goes_as_it_stops() {
+    use craft_plugin_host::brushes::field;
+    use craft_plugin_host::records::Record;
+    let mut ink = Record::default();
+    ink.field(field::MADE_NAME, b"Ink").field(field::MADE_DATA, b"settings");
+    let mut made = Record::default();
+    made.field(field::MADE, &ink.bytes());
+    let made = made.bytes();
+    let engine = format!(
+        r#"(global $out (mut i32) (i32.const 0))
+        (data (i32.const 60000) "{made}")
+        (func (export "procraft_brush_in") (param i32) (result i32) (i32.const 40000))
+        (func (export "procraft_brush_out") (result i32) (global.get $out))
+        (func (export "procraft_brush_import") (param i32 i32) (result i32)
+            (global.set $out (i32.const 60000)) (i32.const {len}))
+        (func (export "procraft_brush_load") (param i32 i32) (result i32) (i32.const -1))
+        (func (export "procraft_brush_begin") (param i32) (result i32) (i32.const -1))
+        (func (export "procraft_brush_add") (param i32 i32) (result i32) (i32.const 0))
+        (func (export "procraft_brush_end") (param i32) (result i32) (i32.const 0))"#,
+        made = data(&made),
+        len = made.len(),
+    );
+    let dir = store("engine");
+    let id = "jane.pens";
+    let card = json!({ "brush_engines": [{ "key": "pens", "label": "Pens", "accepts": ["pens"] }] });
+    let plugins = started_with(&dir, id, &module_in("craft", &[open("brush_engine")], &[], &engine), card);
+    let hooks = plugins.hooks();
+    until("the door opened", || hooks.listens(Hook::Brushes));
+    let brushes = crate::plugin_brushes::make_brushes(&hooks, "Set.pens", b"a file");
+    assert_eq!(brushes.len(), 1);
+    assert_eq!((brushes[0].engine.as_str(), brushes[0].name.as_str()), ("jane.pens.pens", "Ink"));
+    assert_eq!(brushes[0].data, b"settings");
+    assert!(crate::plugin_brushes::make_brushes(&hooks, "Set.abr", b"a file").is_empty(), "not a file it reads");
+    // off: its engines go with it
+    assert!(plugins.set_on(id.into(), false));
+    assert!(crate::plugin_brushes::make_brushes(&hooks, "Set.pens", b"a file").is_empty());
+    drop(plugins);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_setting_changed_while_a_door_s_copy_starts_reaches_the_copy() {
+    let dir = store("slow-start");
+    let id = "jane.slow";
+    // the door opens on its command, its copy starting slowly (as compiling one under load does)
+    let plugins = started(&dir, id, &module(&[settings(), any()], &[open("position")], POSITION));
+    *super::v2::SLOW_DOOR_START.lock().unwrap() = Some((id.to_owned(), Duration::from_millis(600)));
+    crate::plugin_migrate_tests::settled(&plugins);
+    assert!(plugins.run_plugin_command(&format!("{id}:any"), Value::Null));
+    // set while the copy is starting: the copy on before it (none) is told, the one starting isn't
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(plugins.set_slider(format!("{id}.x"), 5.0).is_some());
+    crate::plugin_migrate_tests::settled(&plugins);
+    *super::v2::SLOW_DOOR_START.lock().unwrap() = None;
+    let hooks = plugins.hooks();
+    assert!(hooks.listens(Hook::Position));
+    assert_eq!(hooks.position(10.0, 20.0), (15.0, 20.0), "the setting made while it started reached it");
     drop(plugins);
     let _ = std::fs::remove_dir_all(&dir);
 }

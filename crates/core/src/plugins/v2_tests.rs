@@ -474,3 +474,68 @@ fn every_plugin_in_the_compatibility_suite_still_loads() {
     }
     assert!(found >= 1, "the suite holds the example at least");
 }
+
+#[test]
+fn a_plugin_is_told_of_exports_and_subscribes_only_to_events_this_app_has() {
+    let dir = store("exports");
+    let plugins = Plugins::with_store(dir.clone());
+    assert!(plugins.set_restricted(false));
+    let id = "jane.exports";
+    let code = calling(
+        &[
+            ("events.subscribe", json!({ "events": ["export.done", "gallery.open"] })),
+            // (no frames to change here: refused, the rest kept)
+            ("events.subscribe", json!({ "events": ["frame.change"] })),
+        ],
+        &[("storage.set", json!({ "key": "told", "value": 1 }))],
+    );
+    assert_eq!(plugins.install(package(&manifest(id, "Exports"), &code)), None);
+    assert!(plugins.set_on(id.into(), true));
+    until("it subscribed", || plugins.hooks.v2_listens(crate::plugin_host::PluginEvent::ExportDone));
+    assert!(plugins.hooks.v2_listens(crate::plugin_host::PluginEvent::GalleryOpen));
+    assert!(!plugins.hooks.v2_listens(crate::plugin_host::PluginEvent::FrameChange), "no frames here");
+    assert_eq!(kept(&dir, id).storage.get("told"), None);
+    // a time-lapse exported: told, whether or not a folder takes it
+    assert!(!plugins.video_exported("cat.mp4".into(), "Cat".into()));
+    until("it was told", || kept(&dir, id).storage.get("told") == Some(&json!(1)));
+    drop(plugins);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_plugin_reaches_the_folder_its_card_was_given_and_no_other() {
+    let dir = store("granted");
+    let outside = std::env::temp_dir().join(format!("procraft-granted-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).unwrap();
+    let plugins = Plugins::with_store(dir.clone());
+    assert!(plugins.set_restricted(false));
+    plugins.use_folder_access(Arc::new(crate::folders::PlainFolderAccess), dir.clone());
+    let id = "jane.granted";
+    let mut m = manifest(id, "Granted");
+    m["controls"] = json!([{ "key": "folder", "type": "folder", "label": "Folder" }]);
+    let code = calling(
+        &[("commands.register", json!({ "name": "save", "label": "Save" }))],
+        &[
+            ("files.write", json!({ "folder": "folder", "path": "Cat.txt", "data": "Y2F0" })),
+            ("files.write", json!({ "folder": "elsewhere", "path": "Dog.txt", "data": "ZG9n" })),
+            ("storage.set", json!({ "key": "saved", "value": 1 })),
+        ],
+    );
+    assert_eq!(plugins.install(package(&m, &code)), None);
+    assert!(plugins.set_on(id.into(), true));
+    until("it started", || plugins.commands().iter().any(|c| c.name == format!("{id}:save")));
+    // no folder given yet: nothing written anywhere
+    assert!(plugins.run_command(format!("{id}:save"), String::new()));
+    until("it ran", || kept(&dir, id).storage.get("saved") == Some(&json!(1)));
+    assert!(!outside.join("Cat.txt").exists());
+    // given on its card: written there, whole; a folder it wasn't given still refused
+    assert!(plugins.set_folder(format!("{id}.folder"), outside.to_string_lossy().into_owned(), "Outside".into()));
+    assert!(plugins.run_command(format!("{id}:save"), String::new()));
+    until("it wrote", || outside.join("Cat.txt").exists());
+    assert_eq!(std::fs::read(outside.join("Cat.txt")).unwrap(), b"cat");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1, "only the file it was asked for");
+    drop(plugins);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}

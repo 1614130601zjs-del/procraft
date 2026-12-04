@@ -606,6 +606,19 @@ impl Hooks {
     /// The copy of a plugin's code `copy` says (one feature's, interface 16) on `hooks`, in place of
     /// the one there was. A plugin's copies go in their features' order.
     pub(crate) fn put_on_copy(&self, copy: OnCopy, running: Running, hooks: &[Hook]) {
+        self.put_on_copy_with(copy, running, hooks, Vec::new(), None);
+    }
+
+    /// The same, with the brush engines it has and how a copy of its code starts for their
+    /// imports, there as soon as it is (a version 2 plugin's `brush_engine` door).
+    pub(crate) fn put_on_copy_with(
+        &self,
+        copy: OnCopy,
+        running: Running,
+        hooks: &[Hook],
+        brush_engines: Vec<crate::plugin_brushes::BrushEngine>,
+        copier: Option<Copier>,
+    ) {
         let OnCopy { id, feature, features, marks } = copy;
         let mut working = self.working();
         working.on.retain(|p| p.id != id || (feature.is_some() && p.feature != feature));
@@ -625,9 +638,9 @@ impl Hooks {
                 picture: None,
                 events: None,
                 layer_kinds: Vec::new(),
-                brush_engines: Vec::new(),
+                brush_engines,
                 looks: Vec::new(),
-                copier: None,
+                copier,
                 no_looks: Vec::new(),
                 making: Vec::new(),
             },

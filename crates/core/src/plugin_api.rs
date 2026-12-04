@@ -194,42 +194,7 @@ fn own_name(name: &str) -> bool {
 
 // ---- base64, for files and bodies
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub(crate) fn base64(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let get = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let n = (get(0) << 16) | (get(1) << 8) | get(2);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                let digit = ALPHABET.get(((n >> (18 - 6 * i)) & 63) as usize).copied().unwrap_or(b'A');
-                out.push(char::from(digit));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn unbase64(text: &str) -> Option<Vec<u8>> {
-    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    let digits = digits.strip_suffix(b"==").or_else(|| digits.strip_suffix(b"=")).unwrap_or(&digits);
-    let mut out = Vec::with_capacity(digits.len() * 3 / 4);
-    let (mut acc, mut bits) = (0_u32, 0_u32);
-    for &d in digits {
-        let v = ALPHABET.iter().position(|&a| a == d)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
+pub(crate) use craft_plugin_host::text::{base64_decode as unbase64, base64_encode as base64};
 
 // ---- the methods
 
@@ -303,6 +268,22 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             }
             if let Some(opacity) = opacity {
                 session.set_brush_opacity(opacity as f32);
+            }
+            mark(state);
+            Ok(json!({}))
+        }
+        "brush.data" => {
+            let session = state.reading().ok_or_else(ApiError::no_document)?;
+            let data = session
+                .edited_brush_data(&state.shared.id)
+                .ok_or_else(|| ApiError::not_found("the brush isn't one of this plugin's brush engines' brushes"))?;
+            Ok(json!({ "data": base64(&data) }))
+        }
+        "brush.set_data" => {
+            let data = unbase64(text(&args, "data")?).ok_or_else(|| ApiError::bad("`data` is base64"))?;
+            let session = state.reading().ok_or_else(ApiError::no_document)?;
+            if !session.set_edited_brush_data(&state.shared.id, data) {
+                return Err(ApiError::not_found("the brush isn't one of this plugin's brush engines' brushes"));
             }
             mark(state);
             Ok(json!({}))
@@ -394,7 +375,7 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
                 arg(&args, "events").and_then(Value::as_array).ok_or_else(|| ApiError::bad("`events` is a list"))?;
             let mut bits = 0;
             for name in names {
-                let event = name.as_str().and_then(PluginEvent::named);
+                let event = name.as_str().and_then(PluginEvent::named).filter(|e| crate::plugin_host::TOLD.contains(e));
                 bits |= event.ok_or_else(|| ApiError::bad(format!("no event {name}")))?.bit();
             }
             let now = state.shared.events();
@@ -414,6 +395,10 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
                 state.shared.kept.lock().map(|k| k.storage.keys().cloned().collect()).unwrap_or_default();
             Ok(json!(keys))
         }
+        "files.read" | "files.write" | "files.list" | "files.rename" if arg(&args, "folder").is_some() => {
+            folder_call(state, method, &args)
+        }
+        "files.folders" => folder_call(state, method, &args),
         "files.read" => {
             let path = data_path(state, &args)?;
             let bytes =
@@ -991,6 +976,22 @@ fn storage_change(state: &HostState, method: &str, args: &Value) -> Answer {
 }
 
 /// Where `args.path` is in the plugin's own folder: never out of it.
+/// `method` on a folder granted to the plugin (a `folder` control on its card, by its key): through
+/// the shared host, and the app's way into folders.
+fn folder_call(state: &HostState, method: &str, args: &Value) -> Answer {
+    let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+    let store = state.shared.store.as_deref().ok_or_else(|| ApiError::unsupported("no plugin folder"))?;
+    let grants = plugins.folder_grants(&state.shared.id);
+    let access = plugins.folder_access().map(crate::folders::HostAccess);
+    let scratch = store.join(&state.shared.id).join("passing");
+    let at = craft_plugin_host::folders::FolderCall {
+        grants: &grants,
+        access: access.as_ref().map(|a| a as &dyn craft_plugin_host::folders::FolderAccess),
+        scratch: &scratch,
+    };
+    craft_plugin_host::folders::call(method, args, &at).map_err(|e| ApiError::new(e.code, e.message))
+}
+
 fn data_path(state: &HostState, args: &Value) -> Result<PathBuf, ApiError> {
     let path = text(args, "path")?;
     if !safe_path(path) {

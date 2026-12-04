@@ -82,6 +82,12 @@ fn card_of(text: &[u8], files: &[Listed]) -> Result<Option<Manifest>, Refusal> {
     }
     let field = |name: &str| given.get(name).cloned().unwrap_or(serde_json::Value::Null);
     let has = |path: &str| files.iter().any(|f| f.path == path);
+    let studio = given
+        .get("brush_engines")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|engines| engines.iter().any(|e| e.get("studio").is_some()));
+    // (full trust: a brush engine's studio is a panel of its own, which version 1 asks a permission for)
+    let permissions: Vec<&str> = if studio { vec!["panel"] } else { Vec::new() };
     let mut holds = vec!["hooks"];
     if given.contains_key("filters") || has(plugin_file::FILTER_CODE) {
         holds.push("filter");
@@ -101,7 +107,7 @@ fn card_of(text: &[u8], files: &[Listed]) -> Result<Option<Manifest>, Refusal> {
         "description": field("description"),
         "experimental": false,
         "compat": { "procraft": { "interface": plugin_file::INTERFACE } },
-        "permissions": [],
+        "permissions": permissions,
         "hooks": [],
         "files": listed,
     }) else {

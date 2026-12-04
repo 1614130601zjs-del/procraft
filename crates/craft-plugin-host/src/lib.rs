@@ -9,11 +9,18 @@
 
 pub mod abi;
 pub mod app;
+pub mod brushes;
 pub mod digest;
+pub mod doors;
+pub mod events;
+pub mod folders;
 pub mod format;
 pub mod manifest;
 pub mod package;
+pub mod records;
 pub mod runtime;
+pub mod stop;
 pub mod text;
 pub mod trust;
+pub mod utilities;
 pub mod zip;
