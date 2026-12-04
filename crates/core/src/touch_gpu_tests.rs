@@ -1374,3 +1374,78 @@ fn pen_events_cost_and_paint_delay() {
         drop(running);
     }
 }
+
+/// Counted for the write-up, nothing bounded: the stamps the calligraphy brush testers found
+/// lagging (Highpoint: its spacing 4%, its StreamLine 79%) lays for good each frame, and the
+/// stamps of what runs ahead of those (from what is settled on to the pen), which are laid again
+/// every frame, for a pen at 240 samples a second and a frame every 4 samples, drawn round a
+/// circle at 1000 and 3000 window pixels a second at three sizes; the default brush beside it.
+/// Printed for each: both counts a frame, at the middle of the frames and at the most, and the
+/// stamps laid from the lift until the stroke is done.
+#[test]
+#[ignore = "a count for the write-up: run alone with --ignored --nocapture"]
+fn highpoints_stamps_a_frame() {
+    const RATE: f64 = 240.0;
+    const FRAMES: u32 = 60;
+    let middle_and_most = |counts: &[u64]| {
+        let mut sorted = counts.to_vec();
+        sorted.sort_unstable();
+        (sorted.get(sorted.len() / 2).copied().unwrap_or(0), sorted.last().copied().unwrap_or(0))
+    };
+    for (brush, size, speed) in [
+        ("Highpoint", 0.05, 1000.0),
+        ("Highpoint", 0.15, 1000.0),
+        ("Highpoint", 0.15, 3000.0),
+        ("Highpoint", 0.5, 1000.0),
+        ("Highpoint", 0.5, 3000.0),
+        ("", 0.3, 1000.0),
+        ("", 0.3, 3000.0),
+    ] {
+        let Some(s) = tablet() else { return };
+        if !brush.is_empty() && !use_brush(&s, brush, size) {
+            println!("no {brush}: left out");
+            continue;
+        }
+        s.set_color(0.1, 0.1, 0.6);
+        s.shared.set_frames_take_pen(true);
+        let Some(w) = Window::of(&s) else { return };
+        w.frame(&s);
+        let (centre, radius) = (f64::from(SIDE) / 2.0, f64::from(SIDE) * 0.3);
+        let at = |k: u32| {
+            let turned = speed * f64::from(k) / RATE / radius;
+            ((centre + radius * turned.cos()) as f32, (centre + radius * turned.sin()) as f32)
+        };
+        let samples = |k: u32| pen(at(k).0, at(k).1, 1000.0 + f64::from(k) * 1000.0 / RATE);
+        let queued = |st: &crate::State| st.canvas.as_ref().map_or(0, |c| c.stamps_queued());
+        s.touch_down(1, PointerKind::Stylus, samples(0));
+        let (mut kept, mut ahead) = (Vec::new(), Vec::new());
+        for f in 0..FRAMES {
+            for e in 1..=4 {
+                let k = f * 4 + e;
+                s.touch_moves(vec![TouchMove { id: 1, samples: samples(k) }]);
+                s.stroke_predict([1, 2].iter().flat_map(|&j| samples(k + j)).collect());
+            }
+            let mut st = s.shared.lock();
+            let before = queued(&st);
+            s.shared.take_queued_input(&mut st);
+            let taken = queued(&st);
+            st.draw_ahead();
+            // (the first frames, the stroke's start still held back, left out)
+            if f >= 10 {
+                kept.push(taken - before);
+                ahead.push(queued(&st) - taken);
+            }
+            w.frame_held(&s, &mut st);
+        }
+        let before = queued(&s.shared.lock());
+        s.touch_up(1, samples(FRAMES * 4 + 1));
+        w.settle(&s);
+        let lift = queued(&s.shared.lock()) - before;
+        let ((kept_middle, kept_most), (ahead_middle, ahead_most)) = (middle_and_most(&kept), middle_and_most(&ahead));
+        println!(
+            "{:>9} at size {size}, {speed} px/s: {kept_middle} stamps a frame laid for good (most {kept_most}), \
+             {ahead_middle} laid again ahead of them (most {ahead_most}); {lift} from the lift on",
+            if brush.is_empty() { "default" } else { brush }
+        );
+    }
+}

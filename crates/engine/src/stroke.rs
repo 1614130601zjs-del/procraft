@@ -8,6 +8,7 @@ use crate::brush::{
 use crate::curve::Curve;
 use crate::geom::{IRect, Vec2};
 use crate::input::{Pointer, Sample};
+use crate::shared_list::SharedList;
 use crate::studio::{SPACING_FLOOR, SPACING_SPAN};
 use std::collections::VecDeque;
 use std::f64::consts::{PI, TAU};
@@ -1083,8 +1084,9 @@ pub struct StrokeBuilder {
     grain_start: Vec2,
     grain_last: Option<(Vec2, Vec2)>,
     /// When each sample came (milliseconds, always later than the one before) and how far the
-    /// input had gone by then (canvas pixels, as it came), for the tapers that last a time.
-    history: Vec<(f64, f32)>,
+    /// input had gone by then (canvas pixels, as it came), for the tapers that last a time. (It
+    /// and `knots` grow with every sample: kept so that a copy of the stroke doesn't copy them.)
+    history: SharedList<(f64, f32)>,
     input_length: f32,
     /// The two input points before the last, for running a classic taper's end on past it.
     before_last: [Option<Vec2>; 2],
@@ -1100,7 +1102,7 @@ pub struct StrokeBuilder {
     start_settled: Option<f32>,
     /// How far along the path each point it has walked through lies (canvas pixels, rising): the
     /// tapers are worked out at them and eased between them (see [`StrokeBuilder::eased`]).
-    knots: Vec<f32>,
+    knots: SharedList<f32>,
     /// The engine laying its stamps in place of the brush's settings, if one does.
     outside: OutsideSlot,
     /// The pieces of path walked that a taper may yet reach, to walk again once it is known (see
@@ -1660,14 +1662,14 @@ impl StrokeBuilder {
             weights: None,
             grain_start: Vec2::ZERO,
             grain_last: None,
-            history: Vec::new(),
+            history: SharedList::new(),
             input_length: 0.0,
             before_last: [None; 2],
             ran_on: None,
             kept: 0,
             left_out: 0,
             start_settled: None,
-            knots: Vec::new(),
+            knots: SharedList::new(),
             outside: OutsideSlot(None),
             walked: Vec::new(),
             walked_kept: 0,
@@ -2354,8 +2356,10 @@ impl StrokeBuilder {
         }
         self.last_sample = Some(s);
         // the samples at the tuned rate it stands for, as motion filtering and stabilisation count
-        let times = self.history.iter().rev().map(|h| h.0);
-        let gap = times.clone().next().zip(times.clone().nth(1)).map_or(0.0, |(now, before)| now - before);
+        let gap = {
+            let mut times = self.history.iter().rev().map(|h| h.0);
+            times.next().zip(times.next()).map_or(0.0, |(now, before)| now - before)
+        };
         let samples = if batched { 1.0 } else { (gap / interval).min(MOST_STEPS) };
         let half = self.averaged();
         if half > 0 {
@@ -2990,9 +2994,13 @@ impl StrokeBuilder {
             return run_on.min(taper.end * CLASSIC_TAPER_SPAN);
         }
         let Some(&(_, total)) = self.history.last() else { return 0.0 };
-        let moved = self.history.iter().find(|(_, l)| *l >= total).map_or(0.0, |&(t, _)| t);
+        // (the times always rise and the lengths never fall: each found by halving, not by
+        // looking through the stroke from its start, every time its tip is looked at)
+        let at_total = self.history.partition_point(|&(_, l)| l < total);
+        let moved = self.history.get(at_total).map_or(0.0, |&(t, _)| t);
         let time = f64::from(taper.end) * TAPER_TIME_MS;
-        let first = self.history.iter().position(|(t, _)| *t >= moved - time).unwrap_or(0);
+        let first = self.history.partition_point(|&(t, _)| t < moved - time);
+        let first = if first < self.history.len() { first } else { 0 };
         let before = first.checked_sub(1).and_then(|i| self.history.get(i)).map_or(0.0, |&(_, l)| l);
         self.on_path(total - before)
     }
@@ -7682,5 +7690,97 @@ mod tests {
         );
         // pressed four times past full, only the last quarter of the fall shows
         assert!(plain_faded > 8 && reaching_faded > 0 && reaching_faded * 2 < plain_faded);
+    }
+
+    /// What a frame's look ahead costs after `n` samples, for
+    /// [`a_frames_look_ahead_costs_the_same_after_100_000_samples_as_after_1_000`]: `b` drawn on
+    /// round a circle (so the path near the pen is the same however long the stroke) from
+    /// sample `from` up to `n`, added as the app adds them (a stroke shown with its tip keeps
+    /// the stamps that no longer change, any other lays them as they come), then 300 frames of
+    /// 4 samples each, what runs ahead worked out after each as the app does, on to two
+    /// predicted samples: the tip (`preview_tip`), or for a stroke without one what it holds
+    /// back and the stretch on to the input (`preview_to_input`). Its median (µs).
+    fn look_ahead_cost(b: &mut StrokeBuilder, from: usize, n: usize) -> f64 {
+        let at = |i: usize| {
+            let t = i as f32 * 0.004;
+            let pos = Vec2::new(600.0 + 400.0 * t.cos(), 600.0 + 400.0 * t.sin());
+            Sample { tilt: 0.4, azimuth: 1.0, ..Sample::at(pos, 0.6, i as f64 * 2.0) }
+        };
+        let add = |b: &mut StrokeBuilder, samples: &[Sample]| {
+            if b.shows_tip() {
+                std::hint::black_box(b.add_kept(samples));
+            } else {
+                std::hint::black_box(b.add(samples));
+            }
+        };
+        let all: Vec<Sample> = (from..n).map(at).collect();
+        for frame in all.chunks(4) {
+            add(b, frame);
+        }
+        let mut costs = Vec::new();
+        for f in 0..300 {
+            let i = n + f * 4;
+            add(b, &[at(i), at(i + 1), at(i + 2), at(i + 3)]);
+            let predicted = [at(i + 4), at(i + 5)];
+            let t = std::time::Instant::now();
+            if b.shows_tip() {
+                std::hint::black_box(b.preview_tip(&predicted));
+            } else {
+                std::hint::black_box(b.held_back());
+                std::hint::black_box(b.preview_to_input(&predicted));
+            }
+            costs.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        costs.sort_by(f64::total_cmp);
+        costs.get(costs.len() / 2).copied().unwrap_or(0.0)
+    }
+
+    /// What runs ahead of a stroke each frame costs no more late in a long stroke than early in
+    /// it: after 100,000 samples (a pen's three and a half minutes without lifting) within 1.5
+    /// times what it costs after 1,000, and 10 µs for noise. Each look copied the builder with
+    /// every sample's time and every path point's place, and found the end taper's reach from
+    /// the stroke's start: its cost grew with the stroke (measured before: 70 to 2172 µs for the
+    /// plain brush, 89 to 3137 µs for the tapered one's tip, 5 to 35 times). For a plain
+    /// brush, one with StreamLine at 79% and a classic taper (the calligraphy brush testers
+    /// found lagging), one tapered by time that shows its tip, and that one with stabilisation
+    /// at 100% (whose look ahead walks its whole window). Printed: each cost at both lengths.
+    #[test]
+    fn a_frames_look_ahead_costs_the_same_after_100_000_samples_as_after_1_000() {
+        let taper = |start: f32, end: f32| Taper { start, end, size: 1.0, opacity: 0.0 };
+        let brush = |streamline: f32, pen_taper: Taper, classic: bool| {
+            let mut brush = Brush { streamline, spacing: 0.1, pen_taper, ..Brush::round_pen() };
+            brush.set_setting("classic_taper", if classic { 1.0 } else { 0.0 });
+            brush.set_setting("pen_tip_animation", 1.0);
+            brush
+        };
+        let steady = InputSettings { stabilization: 1.0, ..InputSettings::default() };
+        let mut grew = Vec::new();
+        for (name, brush, input) in [
+            ("plain", brush(0.0, taper(0.0, 0.0), false), InputSettings::default()),
+            ("StreamLine 79%, a classic taper", brush(0.79, taper(0.0, 1.0), true), InputSettings::default()),
+            ("tapered by time", brush(0.0, taper(0.3, 0.4), false), InputSettings::default()),
+            ("tapered, stabilisation 100%", brush(0.3, taper(0.3, 0.4), false), steady),
+        ] {
+            // (the best of three runs: a busy machine slows one or the other)
+            let mut best: Option<(f64, f64, bool)> = None;
+            for _ in 0..3 {
+                let mut b = StrokeBuilder::new(brush.clone(), 12.0, Pointer::Stylus).with_input(input.clone());
+                let early = look_ahead_cost(&mut b, 0, 1_000);
+                let late = look_ahead_cost(&mut b, 1_000 + 1_200, 100_000);
+                if best.is_none_or(|(e, l, _)| late / early.max(1e-3) < l / e.max(1e-3)) {
+                    best = Some((early, late, b.shows_tip()));
+                }
+            }
+            let (early, late, tip) = best.unwrap();
+            println!(
+                "{name:>31} ({}): {early:.1} µs after 1,000 samples, {late:.1} µs after 100,000 ({:.2}×)",
+                if tip { "its tip" } else { "ahead" },
+                late / early.max(1e-3)
+            );
+            if late > 1.5 * early + 10.0 {
+                grew.push(format!("{name}: {early:.1} → {late:.1} µs"));
+            }
+        }
+        assert!(grew.is_empty(), "a frame's look ahead grew with the stroke: {grew:?}");
     }
 }
