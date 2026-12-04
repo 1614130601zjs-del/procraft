@@ -95,7 +95,8 @@ pub(crate) fn every_switch_on(plugins: &Plugins, id: &str) {
 /// packing it again for version 2 changes: a newer version, and neither the flag nor permissions,
 /// which version 2 has none of); all it answers and every other field of its card, its settings and
 /// their values included, are compared as they are.
-pub(crate) const MOVED: &[(&str, &str)] = &[("radial-segments", "1.2.0"), ("view-tools", "1.2.0")];
+pub(crate) const MOVED: &[(&str, &str)] =
+    &[("krita-brushes", "1.2.0"), ("radial-segments", "1.2.0"), ("view-tools", "1.2.0")];
 
 /// The version 1 file of the plugin of the app's in folder `name` that moved, as it was.
 pub(crate) fn moved_file(name: &str, version: &str) -> Vec<u8> {

@@ -41,6 +41,8 @@ TARGET_DIR = os.path.join(ROOT, 'target', 'plugins')
 BUNDLED = os.path.join(ROOT, 'crates', 'core', 'bundled-plugins')
 SOURCES = 'sources.txt'
 EXTENSION = '.procraft-plugin'
+# a plugin made for more than one app (its manifest's `apps`): the neutral format
+NEUTRAL = '.craft-plugin'
 
 
 def std_source(folder):
@@ -121,13 +123,22 @@ def is_v2(name):
     return os.path.isfile(os.path.join(folder, MANIFEST_V2)) and not os.path.isfile(os.path.join(folder, MANIFEST))
 
 
+def extension(name):
+    """What `name`'s file is called: .craft-plugin for a version 2 plugin naming more than one app."""
+    if is_v2(name):
+        with open(os.path.join(PLUGINS, name, MANIFEST_V2), encoding='utf-8') as f:
+            if len(json.load(f).get('apps', {})) > 1:
+                return NEUTRAL
+    return EXTENSION
+
+
 def pack(name, out):
     """The file `name`, of what its folder's manifest says it holds."""
     folder = os.path.join(PLUGINS, name)
     if is_v2(name):
         import pack_plugin_v2  # (it reads this file's helpers)
         place = os.path.abspath(out) if out else TARGET_DIR
-        pack_plugin_v2.pack(folder, os.path.join(place, f'{name}{EXTENSION}'))
+        pack_plugin_v2.pack(folder, os.path.join(place, f'{name}{extension(name)}'))
         return
     with open(os.path.join(folder, MANIFEST), encoding='utf-8') as f:
         manifest = json.load(f)
@@ -165,7 +176,7 @@ def bundle(names):
     """Every plugin packed into the core's folder, what was there before gone, and their digests."""
     os.makedirs(BUNDLED, exist_ok=True)
     for old in os.listdir(BUNDLED):
-        if old.endswith(EXTENSION) or old == SOURCES:
+        if old.endswith(EXTENSION) or old.endswith(NEUTRAL) or old == SOURCES:
             os.remove(os.path.join(BUNDLED, old))
     for name in names:
         pack(name, BUNDLED)

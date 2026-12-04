@@ -146,3 +146,53 @@ fn a_version_2_plugin_s_card_is_shown_and_set_while_it_is_off() {
     drop(plugins);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn krita_brushes_on_version_2_makes_and_draws_brushes_as_its_version_1_file_did() {
+    use procraft_engine::brush::{Brush, OutsideBrush};
+    let id = bundled_id("krita-brushes");
+    let (a, b) = (store("krita-v1"), store("krita-v2"));
+    let old = Plugins::with_store(a.clone());
+    assert_eq!(old.install(version_1("krita-brushes", "1.2.0")), None);
+    let new = Plugins::with_bundled(b.clone());
+    assert!(new.set_restricted(false));
+    assert_eq!(card(&new, &id).api, 1, "the app comes with it on version 2");
+    let preset = crate::plugin_brushes::tests::square_preset();
+    let mut answers = Vec::new();
+    for plugins in [&old, &new] {
+        assert!(plugins.set_on(id.clone(), true));
+        let hooks = plugins.hooks();
+        until("its engine", || !hooks.engines_reading(Some("kpp")).is_empty());
+        let engines: Vec<(String, usize, String)> =
+            hooks.engines_reading(None).into_iter().map(|(p, _, at, key)| (p, at, key)).collect();
+        let studio = engines.first().and_then(|(_, _, key)| hooks.engine_studio(key));
+        let made = crate::plugin_brushes::make_brushes(&hooks, "Square.kpp", &preset);
+        let looks: Vec<String> = made
+            .iter()
+            .map(|m| {
+                let brush = Brush {
+                    engine: Some(OutsideBrush { engine: m.engine.clone(), data: m.data.clone().into() }),
+                    ..Brush::round_pen()
+                };
+                format!("{:?}", crate::plugin_brushes::look_of(&hooks, &brush, true))
+            })
+            .collect();
+        answers.push(format!(
+            "engines {engines:?}
+studio {studio:?}
+made {made:?}
+looks {looks:?}"
+        ));
+        assert!(plugins.set_on(id.clone(), false));
+    }
+    assert_eq!(
+        answers[0], answers[1],
+        "version 1 answered:
+{}",
+        answers[0]
+    );
+    assert!(answers[1].contains("made [MadeBrush"), "{}", answers[1]);
+    drop((old, new));
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}

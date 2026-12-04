@@ -1,0 +1,32 @@
+{
+  "id": "io.github.artcraftandroid.krita-brushes",
+  "name": "Krita brushes",
+  "version": "2.0.0",
+  "minAppVersion": "0.0.8",
+  "api": 1,
+  "apps": {
+    "procraft": "0.0.8",
+    "tooncraft": "0.0.1"
+  },
+  "author": "ProCraft",
+  "repo": "artcraft-android/procraft",
+  "description": "Krita brush presets and bundles drawn as Krita draws them: their tips, spacing, pen dynamics, textures and masking brushes, edited in a Krita brush studio of their own.",
+  "actions": [
+    {
+      "key": "studio",
+      "label": "Krita brush studio"
+    }
+  ],
+  "brush_engines": [
+    {
+      "key": "krita",
+      "label": "Krita brushes",
+      "accepts": [
+        "kpp",
+        "bundle",
+        "myb"
+      ],
+      "studio": "studio"
+    }
+  ]
+}

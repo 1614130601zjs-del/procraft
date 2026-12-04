@@ -1,4 +1,6 @@
-//! Krita brushes, a plugin for ProCraft: a brush engine (the app's `brush_engines`) that reads
+//! Krita brushes, a plugin for the Craft apps (ProCraft and ToonCraft, one file: its manifest's
+//! `apps`): a version 2 plugin whose brush engine (its card's `brush_engines`, behind the
+//! `brush_engine` door) reads
 //! Krita's presets (`.kpp`) and bundles (`.bundle`) and draws their brushes as Krita's pixel
 //! brush and colour smudge brush do, and its quick, tangent normal, sketch, spray, bristle, hatching,
 //! curve, particle and grid brushes as far as dabs draw them. The app hands it each stroke's input
@@ -67,7 +69,7 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
 
 /// Where `len` bytes go for the next call.
 #[unsafe(no_mangle)]
-pub extern "C" fn procraft_brush_in(len: i32) -> i32 {
+pub extern "C" fn craft_brush_in(len: i32) -> i32 {
     with(|s| {
         s.input.clear();
         s.input.resize(usize::try_from(len).unwrap_or(0), 0);
@@ -77,14 +79,14 @@ pub extern "C" fn procraft_brush_in(len: i32) -> i32 {
 
 /// Where the last answer is.
 #[unsafe(no_mangle)]
-pub extern "C" fn procraft_brush_out() -> i32 {
+pub extern "C" fn craft_brush_out() -> i32 {
     with(|s| s.output.as_ptr() as i32)
 }
 
 /// A brush file (a record of its name and bytes): the brushes made of it, as a record; its
 /// length.
 #[unsafe(no_mangle)]
-pub extern "C" fn procraft_brush_import(_engine: i32, len: i32) -> i32 {
+pub extern "C" fn craft_brush_import(_engine: i32, len: i32) -> i32 {
     with(|s| {
         let input = s.input.get(..usize::try_from(len).unwrap_or(0)).unwrap_or_default();
         let (mut name, mut bytes) = (String::new(), &[][..]);
@@ -106,7 +108,7 @@ pub extern "C" fn procraft_brush_import(_engine: i32, len: i32) -> i32 {
 /// kept, and how it looks (nothing if the app holds that); its length, or -1 if it isn't one this
 /// engine draws.
 #[unsafe(no_mangle)]
-pub extern "C" fn procraft_brush_load(_engine: i32, len: i32) -> i32 {
+pub extern "C" fn craft_brush_load(_engine: i32, len: i32) -> i32 {
     with(|s| {
         let input = s.input.get(..usize::try_from(len).unwrap_or(0)).unwrap_or_default();
         let (mut id, mut data, mut look_held) = (None, &[][..], false);
@@ -134,7 +136,7 @@ pub extern "C" fn procraft_brush_load(_engine: i32, len: i32) -> i32 {
 /// A stroke starts (a record of the brush's id, colours, size and seed): its number, or -1 if its
 /// brush isn't read yet.
 #[unsafe(no_mangle)]
-pub extern "C" fn procraft_brush_begin(len: i32) -> i32 {
+pub extern "C" fn craft_brush_begin(len: i32) -> i32 {
     with(|s| {
         let input = s.input.get(..usize::try_from(len).unwrap_or(0)).unwrap_or_default();
         let mut id = None;
@@ -182,7 +184,7 @@ pub extern "C" fn procraft_brush_begin(len: i32) -> i32 {
 
 /// Samples of stroke `stroke` (32 bytes each): the dabs they lay, at out; how many.
 #[unsafe(no_mangle)]
-pub extern "C" fn procraft_brush_add(stroke: i32, len: i32) -> i32 {
+pub extern "C" fn craft_brush_add(stroke: i32, len: i32) -> i32 {
     with(|s| {
         let input = s.input.get(..usize::try_from(len).unwrap_or(0)).unwrap_or_default();
         let samples: Vec<Sample> = input
@@ -210,7 +212,7 @@ pub extern "C" fn procraft_brush_add(stroke: i32, len: i32) -> i32 {
 /// The colours under the dabs stroke `stroke` asked about (four f32 each, premultiplied, in
 /// order), told before its next samples.
 #[unsafe(no_mangle)]
-pub extern "C" fn procraft_brush_under(stroke: i32, len: i32) -> i32 {
+pub extern "C" fn craft_brush_under(stroke: i32, len: i32) -> i32 {
     with(|s| {
         let input = s.input.get(..usize::try_from(len).unwrap_or(0)).unwrap_or_default();
         let told: Vec<[f32; 4]> = input
@@ -231,7 +233,7 @@ pub extern "C" fn procraft_brush_under(stroke: i32, len: i32) -> i32 {
 
 /// Stroke `stroke` ends: its last dabs (most are laid as their samples come).
 #[unsafe(no_mangle)]
-pub extern "C" fn procraft_brush_end(stroke: i32) -> i32 {
+pub extern "C" fn craft_brush_end(stroke: i32) -> i32 {
     with(|s| {
         let State { strokes, output, .. } = s;
         output.clear();
@@ -249,16 +251,26 @@ pub extern "C" fn procraft_brush_end(stroke: i32) -> i32 {
     })
 }
 
-/// Its action: the Krita brush studio, on the brush the app hands over.
-#[unsafe(no_mangle)]
-pub extern "C" fn procraft_action(_index: i32) -> i32 {
-    with(|s| s.studio.open());
-    0
+/// The plugin as it runs (version 2): its brush engine behind the `brush_engine` door, answered by
+/// the exports above in the copy of its code there; the studio here, opened by its card's action
+/// (`studio`) on the brush the app hands over (`brush.data`), touched through its panel.
+#[derive(Default)]
+struct Krita;
+
+impl procraft_plugin::Plugin for Krita {
+    fn start(&mut self) -> procraft_plugin::Result<()> {
+        procraft_plugin::doors::open("brush_engine")
+    }
+
+    fn message(&mut self, message: procraft_plugin::Message) {
+        match message {
+            procraft_plugin::Message::Command { command, .. } if command == "studio" => with(|s| s.studio.open()),
+            procraft_plugin::Message::Panel { row, value, .. } => {
+                with(|s| s.studio.touched(usize::try_from(row).unwrap_or(usize::MAX), value as f32));
+            }
+            _ => {}
+        }
+    }
 }
 
-/// A touch on the studio's panel.
-#[unsafe(no_mangle)]
-pub extern "C" fn procraft_panel_event(row: i32, value: f32) -> i32 {
-    with(|s| s.studio.touched(usize::try_from(row).unwrap_or(usize::MAX), value));
-    0
-}
+procraft_plugin::export!(Krita);

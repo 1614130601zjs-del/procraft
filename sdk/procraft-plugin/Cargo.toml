@@ -10,6 +10,12 @@ readme = "README.md"
 [lib]
 name = "procraft_plugin"
 
+[features]
+default = []
+# The neutral interface: imports from `craft@1` and exports `craft_*`, for a plugin made for every
+# app (its manifest's `apps`); without it, `procraft@1` and `procraft_*` as before.
+craft = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

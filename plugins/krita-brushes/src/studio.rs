@@ -6,66 +6,42 @@
 //! brush's own; a bristle brush's bristles and ink; a hatching brush's hatching; a curve brush's
 //! curves; a particle brush's particles; a grid brush's grid and colours. Each option comes with the
 //! sensor it follows and the curve it takes. The app opens
-//! it in place of its own brush studio for a brush this plugin's engine made; each change is
-//! written back to the brush (the app's `brush.data` permission) and draws from the next stroke on.
+//! it in place of its own brush studio for a brush this plugin's engine made (its card's action
+//! `studio`, sent as a command); each change is written back to the brush (`brush.set_data`) and
+//! draws from the next stroke on.
 
 use crate::curve::Curve;
 use crate::preset::{Preset, Resource};
 use crate::rec::{Record, fields};
 
-#[cfg(target_arch = "wasm32")]
-mod app {
-    #[link(wasm_import_module = "procraft")]
-    unsafe extern "C" {
-        pub fn show_panel(at: i32, len: i32) -> i32;
-        pub fn close_panel();
-        pub fn brush_data_len() -> i32;
-        pub fn read_brush_data(to: i32) -> i32;
-        pub fn write_brush_data(from: i32, len: i32) -> i32;
-    }
-}
+use procraft_plugin::serde_json::{Value, json};
 
-/// The brush's data, as the app keeps it for this plugin's engine; none without one to edit.
+/// The brush's data, as the app keeps it for this plugin's engine (`brush.data`); none without one
+/// to edit.
 fn read_data() -> Option<Vec<u8>> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let len = usize::try_from(unsafe { app::brush_data_len() }).ok()?;
-        let mut data = vec![0_u8; len];
-        if unsafe { app::read_brush_data(data.as_mut_ptr() as i32) } != 1 {
-            return None;
-        }
-        Some(data)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    None
+    let answer = procraft_plugin::call("brush.data", &Value::Null).ok()?;
+    procraft_plugin::base64::decode(answer.get("data")?.as_str()?)
 }
 
+/// The brush keeps `data` from now on (`brush.set_data`); whether it did.
 fn write_data(data: &[u8]) -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        unsafe { app::write_brush_data(data.as_ptr() as i32, data.len() as i32) == 1 }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = data;
-        false
-    }
+    procraft_plugin::call("brush.set_data", &json!({ "data": procraft_plugin::base64::encode(data) })).is_ok()
+}
+
+/// The studio's panel, `json` its title and rows, shown (`ui.show_panel`).
+fn show_panel(json: &str) {
+    let Ok(described) = procraft_plugin::serde_json::from_str::<Value>(json) else { return };
+    let (title, rows) = (described.get("title").cloned(), described.get("rows").cloned());
+    let shown = json!({ "id": "studio", "title": title.unwrap_or(Value::Null), "rows": rows.unwrap_or(Value::Null) });
+    let _ = procraft_plugin::call("ui.show_panel", &shown);
 }
 
 fn show(json: &str) {
-    #[cfg(target_arch = "wasm32")]
-    unsafe {
-        app::show_panel(json.as_ptr() as i32, json.len() as i32);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = json;
+    show_panel(json);
 }
 
 fn close() {
-    #[cfg(target_arch = "wasm32")]
-    unsafe {
-        app::close_panel();
-    }
+    let _ = procraft_plugin::call("ui.close_panel", &Value::Null);
 }
 
 /// What a page shows.

@@ -4,7 +4,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod app {
-    #[link(wasm_import_module = "procraft")]
+    #[link(wasm_import_module = "craft@1")]
     unsafe extern "C" {
         pub fn inflate(from: i32, len: i32, kind: i32) -> i32;
         pub fn decode_image(from: i32, len: i32) -> i64;

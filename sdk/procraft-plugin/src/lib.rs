@@ -65,10 +65,11 @@ impl Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The functions the app gives, from `procraft@1`.
+/// The functions the app gives, from `procraft@1` (`craft@1` with the `craft` feature).
 #[cfg(target_arch = "wasm32")]
 mod sys {
-    #[link(wasm_import_module = "procraft@1")]
+    #[cfg_attr(feature = "craft", link(wasm_import_module = "craft@1"))]
+    #[cfg_attr(not(feature = "craft"), link(wasm_import_module = "procraft@1"))]
     unsafe extern "C" {
         pub fn call(method: *const u8, method_len: i32, args: *const u8, args_len: i32) -> i32;
         pub fn reply(to: *mut u8) -> i32;
@@ -1057,14 +1058,74 @@ pub mod exported {
 }
 
 /// Exports what the app calls, for a plugin type that is [`Plugin`] and [`Default`]:
-/// `procraft_plugin::export!(MyPlugin);`
+/// `procraft_plugin::export!(MyPlugin);`. Their names carry the interface's prefix: `procraft_`, or
+/// `craft_` with the `craft` feature.
 #[macro_export]
 macro_rules! export {
     ($plugin:ty) => {
         std::thread_local! {
             static PROCRAFT_PLUGIN: std::cell::RefCell<Option<$plugin>> = const { std::cell::RefCell::new(None) };
         }
+        $crate::__exports!(PROCRAFT_PLUGIN, $plugin);
+    };
+}
 
+/// [`export!`]'s functions under the neutral names.
+#[cfg(feature = "craft")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __exports {
+    ($state:ident, $plugin:ty) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn craft_alloc(len: i32) -> i32 {
+            $crate::exported::alloc(len)
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn craft_start() -> i32 {
+            $state.with(|p| {
+                let mut plugin = <$plugin as ::core::default::Default>::default();
+                let started = $crate::Plugin::start(&mut plugin);
+                *p.borrow_mut() = Some(plugin);
+                match started {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        $crate::log($crate::LogLevel::Error, &e.to_string());
+                        1
+                    }
+                }
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn craft_message(at: i32, len: i32) -> i32 {
+            let Some(text) = $crate::exported::take(at, len) else { return 1 };
+            let message = $crate::Message::parse(&text);
+            $state.with(|p| {
+                if let Some(plugin) = p.borrow_mut().as_mut() {
+                    $crate::Plugin::message(plugin, message);
+                }
+            });
+            0
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn craft_stop() {
+            $state.with(|p| {
+                if let Some(plugin) = p.borrow_mut().as_mut() {
+                    $crate::Plugin::stop(plugin);
+                }
+            });
+        }
+    };
+}
+
+/// [`export!`]'s functions under ProCraft's names.
+#[cfg(not(feature = "craft"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __exports {
+    ($state:ident, $plugin:ty) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn procraft_alloc(len: i32) -> i32 {
             $crate::exported::alloc(len)
@@ -1072,7 +1133,7 @@ macro_rules! export {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn procraft_start() -> i32 {
-            PROCRAFT_PLUGIN.with(|p| {
+            $state.with(|p| {
                 let mut plugin = <$plugin as ::core::default::Default>::default();
                 let started = $crate::Plugin::start(&mut plugin);
                 *p.borrow_mut() = Some(plugin);
@@ -1090,7 +1151,7 @@ macro_rules! export {
         pub extern "C" fn procraft_message(at: i32, len: i32) -> i32 {
             let Some(text) = $crate::exported::take(at, len) else { return 1 };
             let message = $crate::Message::parse(&text);
-            PROCRAFT_PLUGIN.with(|p| {
+            $state.with(|p| {
                 if let Some(plugin) = p.borrow_mut().as_mut() {
                     $crate::Plugin::message(plugin, message);
                 }
@@ -1100,7 +1161,7 @@ macro_rules! export {
 
         #[unsafe(no_mangle)]
         pub extern "C" fn procraft_stop() {
-            PROCRAFT_PLUGIN.with(|p| {
+            $state.with(|p| {
                 if let Some(plugin) = p.borrow_mut().as_mut() {
                     $crate::Plugin::stop(plugin);
                 }

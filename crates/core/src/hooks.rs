@@ -4191,10 +4191,16 @@ pub(crate) mod tests {
     fn a_long_call_holds_up_no_other_hook() {
         // a plugin on the fill hook at work, and another on the position hook goes on answering
         let hooks = Arc::new(Hooks::default());
-        let body = "(local $i i32) (local.set $i (i32.const 30000000))
+        // long enough to be at work 20 ms on, on either engine (compiled, the loop runs many times
+        // quicker than interpreted)
+        let compiled = craft_plugin_host::runtime::preferred() == craft_plugin_host::runtime::EngineKind::Compiler;
+        let turns = if compiled { 900_000_000 } else { 30_000_000 };
+        let body = format!(
+            "(local $i i32) (local.set $i (i32.const {turns}))
             (loop (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if 0 (local.get $i)))
-            (i32.const 0)";
-        let slow = fill_module(FILL_AT, body, "");
+            (i32.const 0)"
+        );
+        let slow = fill_module(FILL_AT, &body, "");
         hooks.put_on("fill".to_owned(), Running::start(&slow, &[]).unwrap(), &[Hook::FillMask]);
         let mut moves = Running::start(&offset(), &[]).unwrap();
         moves.control(0, 1.0).unwrap();

@@ -1,6 +1,8 @@
 # Krita brushes
 
-A ProCraft plugin that is a brush engine (see the guide's "Brush engines of its own"): it reads
+A plugin for ProCraft and ToonCraft (one file, a version 2 plugin naming both in its manifest's
+`apps`) that is a brush engine behind the `brush_engine` door (see the guide's "Brush engines of
+its own" and "Doors"): it reads
 Krita's brush presets (`.kpp`) and bundles (`.bundle`) as they are imported, and draws their
 brushes as Krita's pixel brush and colour smudge brush draw them, its MyPaint brushes (`.myb`) as
 MyPaint's engine draws them in Krita, and its quick, tangent normal, sketch, spray, bristle,

@@ -1710,7 +1710,7 @@ impl CanvasSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
 
@@ -1842,6 +1842,8 @@ mod tests {
         assert_eq!(plugins.install(packed), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         // read off the interface's thread, the engine making its brushes there too, then added
         let read = crate::read_brushes(square_preset(), Some("Squares.kpp".to_owned())).unwrap();
@@ -1922,6 +1924,8 @@ mod tests {
         // its studio, the plugin's own: the tip made 40 across on its first page
         let studio = s.brush_studio_action().expect("its plugin's studio");
         assert!(plugins.run_action(studio, Arc::clone(&s)));
+        // (a version 2 plugin takes its action in turn, on its own thread)
+        crate::plugin_migrate_tests::settled(&plugins);
         let panel = plugins.panel().expect("the studio's panel");
         assert_eq!(panel.title, "Squares");
         let row = panel
@@ -1930,6 +1934,7 @@ mod tests {
             .position(|r| matches!(r, crate::PanelRow::Slider { label, .. } if label == "Diameter"))
             .unwrap();
         assert!(plugins.panel_touched(row as u32, 40.0, Arc::clone(&s)));
+        crate::plugin_migrate_tests::settled(&plugins);
         assert!(s.take_brushes_changed(), "the brush changed");
         assert!(!s.take_brushes_changed());
         s.wait_for_look();
@@ -2225,6 +2230,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         let xml = r#"<Preset name="Smear" paintopid="colorsmudge"><param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1" BrushVersion="2"><MaskGenerator type="circle" id="default" diameter="20" ratio="1" hfade="1" vfade="1"/></Brush>]]></param><param name="PressureSize"><![CDATA[false]]></param><param name="PressureSmudgeRate"><![CDATA[false]]></param><param name="SmudgeRateValue"><![CDATA[1]]></param><param name="SmudgeRateMode"><![CDATA[0]]></param></Preset>"#;
         let chunk = |kind: &[u8], data: &[u8]| {
@@ -2306,6 +2313,8 @@ mod tests {
         assert_eq!(plugins.install(packed), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         let brush = |smudge: f32| {
             format!(
@@ -2477,6 +2486,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         // a tip 32 pixels a side, a disc (a picture, as it is see-through), its grey in bands 8 rows
         // each, light and dark
@@ -2561,6 +2572,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         let xml = r#"<Preset name="Soak" paintopid="hairybrush"><param name="brush_definition"><![CDATA[<Brush type="auto_brush" spacing="0.1" BrushVersion="2"><MaskGenerator type="circle" id="default" diameter="6" ratio="1" hfade="1" vfade="1"/></Brush>]]></param><param name="HairyBristle/scale"><![CDATA[1]]></param><param name="HairyBristle/random"><![CDATA[0]]></param><param name="HairyBristle/isConnected"><![CDATA[true]]></param><param name="HairyInk/enabled"><![CDATA[true]]></param><param name="HairyInk/soak"><![CDATA[true]]></param><param name="HairyInk/useOpacity"><![CDATA[false]]></param></Preset>"#;
         let chunk = |kind: &[u8], data: &[u8]| {
@@ -2625,6 +2638,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         s.use_plugins(Arc::clone(&plugins));
         // a dab every 50 ms
         let airbrush = r#"<param name="PaintOpSettings/isAirbrushing" type="string"><![CDATA[true]]></param><param name="PaintOpSettings/rate" type="string"><![CDATA[20]]></param>"#;
@@ -2664,6 +2679,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         let hooks = plugins.hooks();
         let mut brushes = Vec::new();
         join_made(&mut brushes, make_brushes(&hooks, "Squares.kpp", &square_preset()));
@@ -2677,6 +2694,8 @@ mod tests {
         // the next start: what is kept there (a look of a 3 x 5 tip put in its place) is taken
         let next = store();
         assert!(next.set_on(id.clone(), true), "on again, as the app turns it on at a start");
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&next);
         let hooks = next.hooks();
         let mut other = Record::default();
         other.field(field::TIP, &tip(3, 5));
@@ -2723,6 +2742,8 @@ mod tests {
         assert_eq!(plugins.install(packed.to_vec()), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id.clone(), true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         let hooks = plugins.hooks();
         let bytes = std::fs::read(&path).unwrap();
         let t = Instant::now();
@@ -2768,6 +2789,8 @@ mod tests {
         // the next start: each look from the disk, the engine reading each brush only to draw it
         let next = crate::Plugins::with_store(dir.to_string_lossy().into_owned());
         assert!(next.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&next);
         let hooks = next.hooks();
         let t = Instant::now();
         let (mut begun, mut looking) = (0, std::time::Duration::ZERO);
@@ -2935,6 +2958,8 @@ mod tests {
         let alpha = |rgba: &[u8], x: f32, y: f32| rgba[(y.round() as usize * 200 + x.round() as usize) * 4 + 3];
         for engine in [true, false] {
             assert!(plugins.set_on(id.clone(), engine));
+            // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+            crate::plugin_migrate_tests::settled(&plugins);
             for degrees in [0.0_f32, 30.0, 90.0, 270.0] {
                 let rgba = dab_at(degrees, engine);
                 // the dab's size against the tip's: its farthest corner (19, -15) from its middle
@@ -3378,7 +3403,15 @@ mod tests {
         assert_eq!(plugins.install(packed), None);
         let id = plugins.plugins().into_iter().find(|p| p.name == "Krita brushes").unwrap().id;
         assert!(plugins.set_on(id, true));
+        // (a version 2 plugin starts on a thread of its own: its doors are open once it settled)
+        crate::plugin_migrate_tests::settled(&plugins);
         let hooks = plugins.hooks();
+        // (a version 2 plugin: its engine is there once its start opened the door)
+        let started = std::time::Instant::now();
+        while hooks.engines_reading(Some("bundle")).is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(60), "its brush engine door never opened");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let (plugin, _, index, key) = hooks.engines_reading(Some("bundle")).into_iter().next().unwrap();
         (plugins, hooks, plugin, index, key)
     }
