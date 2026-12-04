@@ -4,8 +4,9 @@
 //! `layers::set_resident_budget`) is a guess: what else the app holds (strokes, caches, the
 //! history, the brushes' pictures) and what the system leaves it differ from device to device. A
 //! tablet that runs short anyway has the system end the app in front of the person (a Galaxy Tab
-//! S9 FE held 3.5 GB as it was ended), or its GPU refuse a texture. Either lowers the ceiling for
-//! the starts after by a quarter of what it was, to an eighth of the budget at the least; past it,
+//! S9 FE held 3.5 GB as it was ended), or its GPU refuse a texture, or lose its device (a Mali short
+//! of memory loses it rather than refusing what is asked, #500). Each lowers the ceiling for the
+//! starts after by a quarter of what it was, to an eighth of the budget at the least; past it,
 //! the layers not worked on are kept compressed off the GPU, cut to what they hold (the canvas's
 //! parking). Runs that end well raise it again, an eighth of the budget each
 //! [`CLEAN_TO_RAISE`] of them, back to the whole budget.
@@ -231,6 +232,34 @@ pub(crate) fn gpu_refused() {
     gpu_refused_in(crate::device::record_folder().as_deref());
 }
 
+/// The app's GPU device was lost (its driver reset it, as a Mali's does when it can't find memory
+/// for what it was given, #500): the ceiling is lowered by a quarter now, for the canvas the
+/// artwork is reopened on and those after, and in the record in `dir` for the starts after. Each
+/// loss lowers it again: reopened as it was, an artwork that had run the GPU short only met the
+/// same shortage, device after device. The new share.
+pub(crate) fn device_lost_in(dir: Option<&Path>) -> u32 {
+    let path = dir.map(|dir| dir.join(RECORD));
+    let kept = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| Ceiling::parse(&t));
+    let mut ceiling = kept.unwrap_or_default();
+    ceiling.share = ceiling.share.min(share());
+    let before = ceiling.share;
+    ceiling.lower();
+    log::warn!(
+        "the GPU device was lost: the layers' textures may take {}% of the device's budget from now on (was {}%)",
+        percent(ceiling.share),
+        percent(before)
+    );
+    if let Some(path) = path {
+        write(&path, &ceiling);
+    }
+    // (a test's own share, as its thread reads it)
+    #[cfg(test)]
+    TEST_SHARE.with(|s| s.set(Some(ceiling.share)));
+    #[cfg(not(test))]
+    SHARE.store(ceiling.share, Ordering::Relaxed);
+    ceiling.share
+}
+
 fn write(path: &Path, ceiling: &Ceiling) {
     let text = ceiling.line();
     let written = crate::project::write_atomically(path, |tmp| {
@@ -342,6 +371,24 @@ mod tests {
         TEST_SHARE.with(|s| s.set(Some(768)));
         assert_eq!(capped(1536 << 20), 1152 << 20);
         assert_eq!(capped(0), 0);
+        TEST_SHARE.with(|s| s.set(None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Each device lost lowers the ceiling by a quarter, to an eighth of the budget at the least,
+    /// for this run and in the record for the starts after.
+    #[test]
+    fn each_device_lost_lowers_the_ceiling_down_to_an_eighth() {
+        let dir = std::env::temp_dir().join(format!("procraft-memory-ceiling-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shares: Vec<u32> = (0..9).map(|_| device_lost_in(Some(&dir))).collect();
+        assert_eq!(shares, [768, 576, 432, 324, 243, 182, 136, 128, 128]);
+        assert_eq!(TEST_SHARE.with(std::cell::Cell::get), Some(128));
+        assert_eq!(std::fs::read_to_string(dir.join(RECORD)).unwrap(), "share 128 of 1024, clean 0, lowered 9, seen 0");
+        // without a record, from this run's share
+        TEST_SHARE.with(|s| s.set(Some(512)));
+        assert_eq!(device_lost_in(None), 384);
         TEST_SHARE.with(|s| s.set(None));
         std::fs::remove_dir_all(&dir).unwrap();
     }

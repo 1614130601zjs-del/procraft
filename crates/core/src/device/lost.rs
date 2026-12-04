@@ -183,6 +183,9 @@ fn lost_in(
     if !gpu.take_loss() {
         return (losses.lock().unwrap_or_else(PoisonError::into_inner).all, None);
     }
+    // perhaps for want of memory (a Mali loses its device so): the artwork is reopened, and later
+    // ones opened, keeping fewer layers on the GPU (#500)
+    crate::memory_ceiling::device_lost_in(record.as_ref().map(|(dir, _)| dir.as_path()));
     // made from what an earlier run kept of its pipelines: refused for the rest of the build (each
     // start would load it again, see `procraft_gpu`'s `kept.rs`)
     if gpu.refuse_kept_pipelines() {
@@ -860,6 +863,87 @@ driver crashes: vulkan 0, gl 1, settled on none, left vulkan no, seen 5, by fram
             on_vulkan.as_millis(),
             on_opengl.as_millis()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&record);
+    }
+
+    /// #500: an artwork on a device of little memory, its device lost (as a Mali short of memory
+    /// loses it), is reopened on the next holding fewer layers on the GPU at most (its layers'
+    /// budget a quarter less, its history's no more), with the same pixels; lost again, fewer
+    /// still. Reopened as it was, it
+    /// only ran the next device short as well.
+    #[test]
+    fn an_artwork_reopened_after_its_device_was_lost_keeps_fewer_layers_on_the_gpu() {
+        use procraft_engine::document::LayerId;
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let (w, h, count) = (256u32, 256u32, 20usize);
+        let per = u64::from(w) * u64::from(h) * 4;
+        let (dir, record) = (folder("lost-memory"), folder("lost-memory-record"));
+        let path = dir.to_string_lossy().into_owned();
+        // the device's budget: twelve layers and what the canvas holds besides
+        crate::layers::TEST_RESIDENT_BUDGET.with(|b| b.set(Some((12 + crate::layers::CANVAS_LAYERS) * per)));
+        let s = crate::CanvasSession::new(w, h);
+        s.use_gpu(gpu.clone());
+        s.show_in(600, 600);
+        let mut ids = vec![s.layers()[0].id];
+        while ids.len() < count {
+            ids.push(s.add_layer());
+        }
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            for (k, id) in ids.iter().enumerate() {
+                let band: Vec<u8> = (0..per as usize)
+                    .map(|i| if (i / 4) / w as usize % count == k { [k as u8 * 9, 200, 90, 255][i % 4] } else { 0 })
+                    .collect();
+                canvas.upload_layer(gpu, LayerId(*id), &band).unwrap();
+            }
+            canvas.render(gpu, &mut st.doc, None);
+        }
+        s.save(path.clone()).unwrap();
+        let held = |s: &crate::CanvasSession| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+            canvas.render(gpu, &mut st.doc, None);
+            let layers: Vec<Vec<u8>> = ids.iter().map(|id| canvas.read_layer(gpu, LayerId(*id)).unwrap()).collect();
+            (canvas.most_resident(), canvas.resident_budget(), canvas.history_most(), layers)
+        };
+        let opened = crate::CanvasSession::open(path).unwrap();
+        opened.use_gpu(gpu.clone());
+        opened.show_in(600, 600);
+        let (fit, budget, history, pixels) = held(&opened);
+        assert!(fit < count, "a device of little memory holds {fit} of its {count} layers on the GPU");
+        let losses = Mutex::new(Losses::default());
+        let recorded = || Some((record.clone(), BUILD.to_owned()));
+        let mut last = (fit, budget, history);
+        for loss in 1..=2 {
+            let lost = lose(&opened);
+            assert_eq!(lost_in(&losses, recorded(), None, &lost).0, loss);
+            drop(lost);
+            assert!(let_go(&opened.shared, loss));
+            let Ok(next) = Gpu::headless() else { return };
+            opened.shared.reopen_after_loss(next).unwrap();
+            let (fit, budget, history, now) = held(&opened);
+            eprintln!(
+                "lost {loss}: {fit} layers held on the GPU at most (was {}), the layers' budget {} KB (was {}), the \
+                 history's {} KB (was {})",
+                last.0,
+                budget >> 10,
+                last.1 >> 10,
+                history >> 10,
+                last.2 >> 10
+            );
+            assert!(fit < last.0, "lost {loss}: {fit} layers held on the GPU, {} before", last.0);
+            assert!(budget < last.1 && history <= last.2);
+            assert!(now == pixels, "lost {loss}: reopened with other pixels");
+            last = (fit, budget, history);
+        }
+        let ceiling = std::fs::read_to_string(record.join(crate::memory_ceiling::RECORD)).unwrap();
+        assert!(ceiling.starts_with("share 576 of 1024"), "{ceiling}");
+        crate::layers::TEST_RESIDENT_BUDGET.with(|b| b.set(None));
+        crate::memory_ceiling::TEST_SHARE.with(|s| s.set(None));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&record);
     }
