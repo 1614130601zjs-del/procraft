@@ -43,7 +43,8 @@ impl State {
     }
 
     /// Whether the shape's stroke is shown from a smaller canvas now: while it is moved about, of a
-    /// brush whose stroke is heavy to lay again (painting in place, or with a second), not a brush
+    /// brush whose stroke is heavy to lay again and is laid in place (wet paint, paint laid in place
+    /// with or without a second), not a brush
     /// engine's (it draws its own), nor a plugin layer's, nor one laid into a layer's store.
     fn provisional_wanted(&self) -> bool {
         let Some(edit) = self.shape.as_ref() else { return false };
@@ -54,7 +55,10 @@ impl State {
             && !engine
             && self.recording.is_none()
             && stroke.style.store == 0
-            && (stroke.style.in_place() || stroke.second.is_some())
+            // (laid in place: shown from the small canvas's layer, which holds no other stroke
+            // until it is kept; a dual brush's dry stroke, in its stroke texture there, showed
+            // nothing all through the drag)
+            && stroke.style.in_place()
     }
 
     /// This frame's part in showing the shape's stroke from a smaller canvas: begun as it starts

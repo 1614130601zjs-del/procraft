@@ -2195,3 +2195,123 @@ fn a_shapes_stamps_stay_evenly_spaced_with_its_ends_at_its_ends_as_it_is_edited(
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A dry dual brush's line and ellipse, snapped and resized with the pen still down, show in every
+/// frame of the resize and once let go (Discord, 12-03: a dual brush's shape vanished while it was
+/// resized, coming back only once the pen lifted).
+#[test]
+fn a_dual_brush_shape_resized_with_the_pen_down_shows_in_every_frame() {
+    use procraft_engine::brush::{Brush, Taper};
+    use procraft_engine::document::BlendMode;
+    use procraft_engine::profile::Profile;
+    use procraft_gpu::wgpu;
+    use std::time::Instant;
+    const SIDE: u32 = 512;
+    for (closed, blend) in [(false, BlendMode::Normal), (false, BlendMode::Multiply), (true, BlendMode::Multiply)] {
+        let Some(s) = session(1024, SIDE) else { return };
+        let Some(gpu) = s.shared.lock().gpu.clone() else { return };
+        {
+            let mut st = s.shared.lock();
+            let tool = st.tool;
+            let Some(chosen) = st.brush_mut(tool) else { return };
+            *chosen = Brush { spacing: 0.03, pen_taper: Taper::NONE, ..Brush::round_pen() };
+            chosen.secondary = Some(Box::new(Brush { spacing: 0.05, ..Brush::round_pen() }));
+            chosen.set_setting("dual_blend", blend.id() as f32);
+        }
+        s.set_color(0.1, 0.2, 0.6);
+        s.set_brush_size(0.2);
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dual shape resized"),
+            size: wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let started = Instant::now();
+        // a frame drawn and its GPU work waited for: the ink the picture shows, and whether more
+        // frames are wanted
+        let frame = |s: &CanvasSession| -> Option<(usize, bool)> {
+            let mut st = s.shared.lock();
+            st.draw_frame(&view, wgpu::TextureFormat::Rgba8Unorm, (SIDE, SIDE), Profile::Srgb, started);
+            let more = st.needs_frame
+                || st.shape.as_ref().is_some_and(|e| e.moves_behind() > 0)
+                || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames() || c.catching_up() || c.relaying());
+            let shown = st.canvas.as_ref()?.read_composite(&gpu).ok()?;
+            drop(st);
+            gpu.wait().ok()?;
+            let ink = shown.chunks(4).filter(|p| p.first().is_some_and(|&r| r < 200)).count();
+            Some((ink, more))
+        };
+        let settle = |s: &CanvasSession, least: &mut usize| -> Option<usize> {
+            let mut last = 0;
+            for _ in 0..500 {
+                let (ink, more) = frame(s)?;
+                *least = (*least).min(ink);
+                last = ink;
+                if !more {
+                    break;
+                }
+            }
+            Some(last)
+        };
+        let pen = |x: f32, y: f32, t: f64| PenSample {
+            x,
+            y,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            time_ms: t,
+            roll: 0.0,
+        };
+        // drawn and held until it snaps
+        let (cx, cy, r0) = (256.0f32, 256.0f32, 60.0f32);
+        let drawn: Vec<PenSample> = (0..=100)
+            .map(|i| {
+                let t = i as f32 / 100.0;
+                let (x, y) = if closed {
+                    (cx + r0 * (t * TAU).cos(), cy + r0 * (t * TAU).sin())
+                } else {
+                    (150.0 + 150.0 * t, 150.0 + 150.0 * t)
+                };
+                pen(x, y, f64::from(i) * 8.0)
+            })
+            .collect();
+        s.stroke_begin(PointerKind::Stylus, drawn[..1].to_vec());
+        s.stroke_add(drawn[1..].to_vec());
+        assert!(s.quickshape_hold().is_some(), "closed {closed}: it snapped");
+        let mut ignored = usize::MAX;
+        let Some(before) = settle(&s, &mut ignored) else { return };
+        assert!(before > 300, "closed {closed}, {blend:?}: the shape shows before the resize ({before} pixels of ink)");
+        // resized, the pen still down: a frame or more a move
+        let mut least = usize::MAX;
+        let end = drawn.last().map_or((300.0, 300.0), |p| (p.x, p.y));
+        for k in 1..=12 {
+            let grow = 4.0 * k as f32;
+            let (x, y) = if closed { (end.0 + grow, end.1) } else { (end.0 + grow, end.1 + grow) };
+            s.stroke_add(vec![pen(x, y, 1000.0 + f64::from(k) * 16.0)]);
+            let (ink, _) = frame(&s).unwrap_or_default();
+            least = least.min(ink);
+        }
+        let Some(_) = settle(&s, &mut least) else { return };
+        let during = least;
+        // let go
+        s.stroke_end(vec![]);
+        let mut after_least = usize::MAX;
+        let Some(after) = settle(&s, &mut after_least) else { return };
+        println!(
+            "closed {closed}, {blend:?}: {before} pixels of ink before, the least {during} while resized, {after_least} once let go, {after} at the end"
+        );
+        assert!(
+            during * 2 >= before,
+            "closed {closed}, {blend:?}: a frame of the resize showed {during} pixels of ink, against {before} before"
+        );
+        assert!(
+            after_least * 2 >= before,
+            "closed {closed}, {blend:?}: a frame once let go showed {after_least} pixels of ink, against {before}"
+        );
+    }
+}
