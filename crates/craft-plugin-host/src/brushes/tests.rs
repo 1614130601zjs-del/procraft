@@ -216,6 +216,42 @@ fn a_look_reads_back_as_its_engine_gave_it() {
 }
 
 #[test]
+fn a_look_s_build_modes_fixed_texture_and_opacity_range_read_back() {
+    // builds 2 and 3, and one an older engine doesn't know as over
+    for (byte, build) in
+        [(0, Build::Over), (1, Build::Towards), (2, Build::Strongest), (3, Build::Gradual), (9, Build::Over)]
+    {
+        let mut r = Record::default();
+        r.field(field::TIP, &tip(1, 1, 1)).field(field::BUILD, &[byte]);
+        assert_eq!(read_look(&r.bytes()).map(|l| l.build), Some(build));
+    }
+    // a texture fixed to the canvas at its strength (held to 0..1), turned
+    let mut texture = Record::default();
+    texture
+        .field(field::TIP_WIDTH, &1_u32.to_le_bytes())
+        .field(field::TIP_HEIGHT, &1_u32.to_le_bytes())
+        .field(field::TIP_PIXELS, &[1])
+        .floats(field::TEXTURE_FIXED, &[1.5])
+        .floats(field::TEXTURE_TURN, &[0.5]);
+    let mut r = Record::default();
+    r.field(field::TIP, &tip(1, 1, 1))
+        .field(field::TEXTURE, &texture.bytes())
+        .floats(field::OPACITY_RANGE, &[0.25, 0.75]);
+    let look = read_look(&r.bytes()).unwrap();
+    let t = look.texture.unwrap();
+    assert_eq!((t.fixed, t.turn, look.opacity), (Some(1.0), 0.5, [0.25, 0.75]));
+    // read by each dab, unturned, the opacity from 0 to 1, unless it says; a range that doesn't
+    // hold up is left out
+    let look = read_look(&look_record()).unwrap();
+    assert_eq!((look.texture.unwrap().fixed, look.opacity), (None, [0.0, 1.0]));
+    for range in [[0.8, 0.2], [-0.1, 1.0], [0.0, 1.5]] {
+        let mut r = Record::default();
+        r.field(field::TIP, &tip(1, 1, 1)).floats(field::OPACITY_RANGE, &range);
+        assert_eq!(read_look(&r.bytes()).map(|l| l.opacity), Some([0.0, 1.0]), "{range:?}");
+    }
+}
+
+#[test]
 fn engines_are_checked_as_declared_and_files_go_to_those_that_read_them() {
     let engine = |key: &str, accepts: &[&str]| Engine {
         key: key.into(),
@@ -265,4 +301,12 @@ fn a_stroke_s_start_and_samples_are_handed_as_records() {
     let bytes = samples_record(&[sample]);
     assert_eq!(&bytes[24..], &2.5_f64.to_le_bytes());
     assert_eq!(read_dabs(&[0; DAB_BYTES * 2 + 5]).len(), 2);
+}
+
+#[test]
+fn the_look_s_numbers_have_names_of_their_own() {
+    // the softly taken rules start where the rules end
+    assert_eq!(texture::MULTIPLY + texture::SOFT, 48);
+    assert_eq!((texture::WEIGHED_LINEAR_HEIGHT, texture::LIGHTNESS, texture::GRADIENT), (45, 46, 47));
+    assert_eq!((blend::HEIGHT, blend::LINEAR_HEIGHT, blend::BEHIND), (27, 28, 29));
 }

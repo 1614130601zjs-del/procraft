@@ -1995,7 +1995,9 @@ procraft_brush_under(stroke: i32, len: i32) -> i32   // optional: the colours un
     lays dabs by time: until the pen lifts, the app hands it the pen as it last was, at the time
     then, every half of that.
   - field 2, how its dabs build up (u8): 0 each laid over the last, 1 each towards its opacity by its
-    flow, never past it and never back.
+    flow, never past it and never back, 2 none over another (each pixel keeps the strongest dab laid
+    on it), 3 each adding its opacity of what is left, squared (an app that knows only 0 and 1 lays
+    the others as 0).
   - field 3, the blend mode it lays its stroke with (u32, the layers' modes in the order the Layers
     panel lists them from Normal 0, Multiply 1, Darken 2 ...; 29 behind).
   - field 4, 1 if it erases whatever the tool.
@@ -2006,10 +2008,19 @@ procraft_brush_under(stroke: i32, len: i32) -> i32   // optional: the colours un
     the heights weighed as image editors weigh them, each at the dab's strength; 48 on the same,
     softly (the strength taking the texture away, not the paint); 46 its grey the dab's colour's
     lightness (as a lightness tip's), 47 its grey a colour between the colour and the secondary
-    colour, mixed in at the dab's strength.
+    colour, mixed in at the dab's strength; below 32, a blend mode's number, combining as a brush's
+    grain combines with its shape: the coverage mixed towards the texture blended over it by that
+    mode (0 Normal: the texture's grey plus the coverage over what it leaves) as far as the
+    strength, or (27, 28) the coverage raised twelvefold by the strength as a height the texture
+    cuts into, plainly or also thinned over the texture's light. With field 6 (f32, 0..1) it is fixed
+    to the canvas over the whole stroke as its dabs build it, at that strength (the dabs' own
+    strengths aside), rather than read by each dab; field 7 (f32 radians) turns it.
   - field 6, a second stroke along the same path whose coverage combines with the first's, as a
     dual brush's does: its tips (field 1 each), how they build up (field 2) and how it combines
     (field 3, u32, a blend mode's number, or 27 and 28 for heights).
+  - field 13, how the opacity slider sets its strokes' opacity: from the least to the most (two f32,
+    0..1); from 0 to 1 if it doesn't say. A brush whose engine takes the slider into its dabs itself
+    says 1 and 1.
 - `procraft_brush_begin` is handed the brush's id (field 1), the colour and the secondary colour
   (fields 2 and 3, three f32, sRGB 0..1), the size the slider asks for (field 4, canvas pixels) and
   where it starts for the brush (field 10), the opacity slider (field 5), the tool (field 6, u8: 0

@@ -90,6 +90,10 @@ pub mod field {
     pub const TEXTURE: u16 = 5;
     pub const TEXTURE_SCALE: u16 = 4;
     pub const TEXTURE_MODE: u16 = 5;
+    /// The texture fixed to the canvas, over the whole stroke as its dabs build it, at this strength
+    /// (f32, 0..1; the dabs' own strengths aside), and turned this far (f32 radians).
+    pub const TEXTURE_FIXED: u16 = 6;
+    pub const TEXTURE_TURN: u16 = 7;
     pub const SECOND: u16 = 6;
     pub const SECOND_COMBINE: u16 = 3;
     /// What its tips are (u8: 0 masks, 1 pictures, 2 lightness, 3 gradient).
@@ -106,6 +110,9 @@ pub mod field {
     /// What its strokes keep with their layer between strokes (u8, a layer store's kind), with
     /// field 9.
     pub const STORE: u16 = 12;
+    /// How the opacity slider sets its strokes' opacity: from the least to the most (two f32,
+    /// 0..1); from 0 to 1 if it doesn't say.
+    pub const OPACITY_RANGE: u16 = 13;
     /// A load: the brush's id and data, and whether the app holds its look already.
     pub const LOAD_ID: u16 = 1;
     pub const LOAD_DATA: u16 = 2;
@@ -158,6 +165,75 @@ pub mod flag {
     pub const SEE_THROUGH: u32 = 32768;
     /// Into its layer's store: its tip's grey goes over the height there, as opaque as word 20.
     pub const LAYS_HEIGHT: u32 = 65536;
+}
+
+/// The blend modes a look names by number (its blend, its texture's mode below 32, its second
+/// stroke's combine), the same in every app: the layers' modes, two heights and behind.
+pub mod blend {
+    pub const NORMAL: u32 = 0;
+    pub const MULTIPLY: u32 = 1;
+    pub const DARKEN: u32 = 2;
+    pub const COLOR_BURN: u32 = 3;
+    pub const LINEAR_BURN: u32 = 4;
+    pub const DARKER_COLOR: u32 = 5;
+    pub const LIGHTEN: u32 = 6;
+    pub const SCREEN: u32 = 7;
+    pub const COLOR_DODGE: u32 = 8;
+    /// Linear dodge.
+    pub const ADD: u32 = 9;
+    pub const LIGHTER_COLOR: u32 = 10;
+    pub const OVERLAY: u32 = 11;
+    pub const SOFT_LIGHT: u32 = 12;
+    pub const HARD_LIGHT: u32 = 13;
+    pub const VIVID_LIGHT: u32 = 14;
+    pub const LINEAR_LIGHT: u32 = 15;
+    pub const PIN_LIGHT: u32 = 16;
+    pub const HARD_MIX: u32 = 17;
+    pub const DIFFERENCE: u32 = 18;
+    pub const EXCLUSION: u32 = 19;
+    pub const SUBTRACT: u32 = 20;
+    pub const DIVIDE: u32 = 21;
+    pub const HUE: u32 = 22;
+    pub const SATURATION: u32 = 23;
+    pub const COLOR: u32 = 24;
+    pub const LUMINOSITY: u32 = 25;
+    /// The darker of what is below and the paint laid over it normally, alpha included (nothing
+    /// shows where nothing is below).
+    pub const SHADE: u32 = 26;
+    /// A texture's or second stroke's only: the coverage raised twelvefold by the strength as a
+    /// height the texture (or the second's coverage) cuts into, plainly, or also thinned over its
+    /// light.
+    pub const HEIGHT: u32 = 27;
+    pub const LINEAR_HEIGHT: u32 = 28;
+    /// A look's blend only: the stroke laid under what the layer has.
+    pub const BEHIND: u32 = 29;
+}
+
+/// How a look's texture combines with a dab's coverage at the dab's strength, from 32 (below 32 its
+/// mode is a [`blend`] mode, combining as a brush's grain combines with its shape): fourteen rules,
+/// then the texture's grey as the colour's lightness or along the gradient from the colour to the
+/// secondary colour. A rule from [`texture::MULTIPLY`] to [`texture::WEIGHED_LINEAR_HEIGHT`] with
+/// [`texture::SOFT`] added is the same rule taken softly (the strength taking the texture away, not
+/// the paint).
+pub mod texture {
+    pub const MULTIPLY: u32 = 32;
+    pub const SUBTRACT: u32 = 33;
+    pub const DARKEN: u32 = 34;
+    pub const OVERLAY: u32 = 35;
+    pub const COLOR_DODGE: u32 = 36;
+    pub const COLOR_BURN: u32 = 37;
+    pub const LINEAR_DODGE: u32 = 38;
+    pub const LINEAR_BURN: u32 = 39;
+    pub const HARD_MIX: u32 = 40;
+    pub const SOFTER_HARD_MIX: u32 = 41;
+    pub const HEIGHT: u32 = 42;
+    pub const LINEAR_HEIGHT: u32 = 43;
+    /// The heights weighed as image editors weigh them.
+    pub const WEIGHED_HEIGHT: u32 = 44;
+    pub const WEIGHED_LINEAR_HEIGHT: u32 = 45;
+    pub const LIGHTNESS: u32 = 46;
+    pub const GRADIENT: u32 = 47;
+    pub const SOFT: u32 = 16;
 }
 
 /// A brush engine a plugin declares: its key (`<plugin id>.<key>` once the app takes it), what it
@@ -259,17 +335,26 @@ pub fn load_record(id: u64, data: &[u8], look_held: bool) -> Vec<u8> {
     r.bytes()
 }
 
-/// How a stroke's dabs build up.
+/// How a stroke's dabs build up (the look's u8: 0 to 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Build {
     /// Each laid over those before.
     Over,
     /// Each towards its opacity by its flow, never past it nor back.
     Towards,
+    /// None over another: each pixel keeps the strongest dab laid on it.
+    Strongest,
+    /// Each adds less the more is there: by its opacity of what is left, squared.
+    Gradual,
 }
 
 fn read_build(value: &[u8]) -> Build {
-    if value.first().is_some_and(|&b| b == 1) { Build::Towards } else { Build::Over }
+    match value.first() {
+        Some(1) => Build::Towards,
+        Some(2) => Build::Strongest,
+        Some(3) => Build::Gradual,
+        _ => Build::Over,
+    }
 }
 
 /// A tip as a look gives it: its width, height and pixels (a byte each for masks, else four).
@@ -322,12 +407,15 @@ impl TipKind {
 }
 
 /// A texture each dab reads where it lands: its picture (a tip's fields), how many canvas pixels
-/// each of its pixels takes, and how it combines with a dab.
+/// each of its pixels takes, and how it combines with a dab; whether it is fixed to the canvas over
+/// the whole stroke (at what strength) rather than read by each dab, and how far it is turned.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LookTexture {
     pub tip: Tip,
     pub scale: f32,
     pub mode: u32,
+    pub fixed: Option<f32>,
+    pub turn: f32,
 }
 
 /// A look's second stroke along the same path: its tips (masks), how they build up and how its
@@ -362,6 +450,8 @@ pub struct Look {
     /// What its strokes keep with their layer between strokes (a layer store's kind, 0 none; only
     /// with `smudges`).
     pub store: u8,
+    /// The stroke's opacity at the opacity slider's least and most (0 and 1 if it doesn't say).
+    pub opacity: [f32; 2],
 }
 
 /// The look a load answered (`bytes`); none if it doesn't hold up (a tip that doesn't, none, or
@@ -386,9 +476,11 @@ pub fn read_look(bytes: &[u8]) -> Option<Look> {
         from_image: false,
         under_start: 0,
         store: 0,
+        opacity: [0.0, 1.0],
     };
     for (f, value) in fields(bytes) {
         match f {
+            field::OPACITY_RANGE => look.opacity = read_range(value).unwrap_or(look.opacity),
             field::STORE => look.store = value.first().copied().unwrap_or(0),
             field::SMUDGES => look.smudges = value.first() == Some(&1),
             field::FROM_IMAGE => look.from_image = value.first() == Some(&1),
@@ -411,6 +503,13 @@ pub fn read_look(bytes: &[u8]) -> Option<Look> {
     (!look.tips.is_empty() && look.tips.len() <= MOST_TIPS).then_some(look)
 }
 
+/// An opacity range: two f32 within 0..1, the least not past the most.
+fn read_range(value: &[u8]) -> Option<[f32; 2]> {
+    let least = f32_of(value)?;
+    let most = f32_of(value.get(4..)?)?;
+    ((0.0..=1.0).contains(&least) && (least..=1.0).contains(&most)).then_some([least, most])
+}
+
 fn read_second(bytes: &[u8]) -> Option<SecondLook> {
     let mut second = SecondLook { tips: Vec::new(), build: Build::Towards, combine: 1 };
     for (f, value) in fields(bytes) {
@@ -425,7 +524,7 @@ fn read_second(bytes: &[u8]) -> Option<SecondLook> {
 }
 
 fn read_texture(bytes: &[u8]) -> Option<LookTexture> {
-    let (mut scale, mut mode) = (1.0, 1);
+    let (mut scale, mut mode, mut fixed, mut turn) = (1.0, 1, None, 0.0);
     // its picture's fields are a tip's
     let mut picture = Record::default();
     for (f, value) in fields(bytes) {
@@ -435,11 +534,13 @@ fn read_texture(bytes: &[u8]) -> Option<LookTexture> {
             }
             field::TEXTURE_SCALE => scale = f32_of(value)?,
             field::TEXTURE_MODE => mode = u32_of(value)?,
+            field::TEXTURE_FIXED => fixed = f32_of(value).map(|s| s.clamp(0.0, 1.0)),
+            field::TEXTURE_TURN => turn = f32_of(value).unwrap_or(0.0).rem_euclid(std::f32::consts::TAU),
             _ => {}
         }
     }
     let tip = read_tip(&picture.bytes(), 1)?;
-    (0.01..=1000.0).contains(&scale).then_some(LookTexture { tip, scale, mode })
+    (0.01..=1000.0).contains(&scale).then_some(LookTexture { tip, scale, mode, fixed, turn })
 }
 
 /// A stroke starting, as its engine is handed it.

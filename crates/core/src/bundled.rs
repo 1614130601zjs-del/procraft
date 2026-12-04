@@ -36,6 +36,10 @@ mod tests {
     /// What to do when one of these fails.
     const REPACK: &str = "re-pack them: python tools/pack_plugin.py --bundle";
 
+    /// The folders under `plugins/` the app doesn't come with: plugins for the other apps (the
+    /// brush engine reads files ProCraft reads itself).
+    const NOT_BUNDLED: &[&str] = &["brush-engine"];
+
     fn plugins_folder() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")
     }
@@ -140,11 +144,13 @@ mod tests {
         distinct.sort();
         distinct.dedup();
         assert_eq!(distinct.len(), ids.len(), "{ids:?}");
-        // every folder under plugins/ comes with the app, and nothing else does
+        // every folder under plugins/ comes with the app but those it says it doesn't, and nothing
+        // else does
         let mut folders: Vec<String> = std::fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .filter(|name| root.join(name).join("craft-extension.json").is_file() || is_v2(&root.join(name)))
+            .filter(|name| !NOT_BUNDLED.contains(&name.as_str()))
             .collect();
         folders.sort();
         let names: Vec<&str> = BUNDLED.iter().map(|(name, _)| *name).collect();

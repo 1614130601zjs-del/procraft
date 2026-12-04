@@ -10,9 +10,10 @@ filter its `filters` list names; for `brushes`, its brushes.brushset. A file is 
 asks, and them (plugin.wasm, filter.wgsl or both). They land in target/plugins unless --out says
 where. A file packed again from the same folder comes out the same, byte for byte.
 
---bundle packs them all into crates/core/bundled-plugins, the plugins that come inside the app, and
-writes sources.txt there: a digest of each folder as it was packed, which the core's tests check
-against plugins/. Run it whenever anything under plugins/ changes, and commit what it writes.
+--bundle packs them all (but those NOT_BUNDLED names) into crates/core/bundled-plugins, the plugins
+that come inside the app, and writes sources.txt there: a digest of each folder as it was packed,
+which the core's tests check against plugins/. Run it whenever anything under plugins/ changes, and
+commit what it writes.
 
 A folder with a manifest.json is a version 2 plugin (docs/plugins/v2.md): it is packed as
 tools/pack_plugin_v2.py packs one, and its digest takes in the SDK it is built with.
@@ -43,6 +44,9 @@ SOURCES = 'sources.txt'
 EXTENSION = '.procraft-plugin'
 # a plugin made for more than one app (its manifest's `apps`): the neutral format
 NEUTRAL = '.craft-plugin'
+# The folders under plugins/ the app doesn't come with: plugins for the other apps (the brush
+# engine reads files ProCraft reads itself). The core's bundled test keeps the same list.
+NOT_BUNDLED = ('brush-engine',)
 
 
 def std_source(folder):
@@ -196,7 +200,7 @@ def main():
     if args.bundle:
         if args.name or args.out:
             parser.error('--bundle packs them all, into crates/core/bundled-plugins')
-        bundle(names)
+        bundle([n for n in names if n not in NOT_BUNDLED])
         return
     if args.name and args.name not in names:
         parser.error(f'no plugins/{args.name}')

@@ -77,6 +77,10 @@ mod field {
     pub const TEXTURE: u16 = 5;
     pub const TEXTURE_SCALE: u16 = 4;
     pub const TEXTURE_MODE: u16 = 5;
+    /// The texture fixed to the canvas over the whole stroke, at this strength (f32), and turned
+    /// this far (f32 radians).
+    pub const TEXTURE_FIXED: u16 = 6;
+    pub const TEXTURE_TURN: u16 = 7;
     pub const SECOND: u16 = 6;
     pub const SECOND_COMBINE: u16 = 3;
     /// What its tips are (u8, the GPU's tip kinds; masks if it doesn't say).
@@ -93,6 +97,8 @@ mod field {
     /// What its strokes keep with their layer between strokes (u8, a layer store's kind: 1 the paint
     /// they lay and a height lighting it), with field 9.
     pub const STORE: u16 = 12;
+    /// How the opacity slider sets its strokes' opacity: the least and the most (two f32).
+    pub const OPACITY_RANGE: u16 = 13;
     /// A load: the brush's id and data, and whether the app holds its look already.
     pub const LOAD_ID: u16 = 1;
     pub const LOAD_DATA: u16 = 2;
@@ -178,6 +184,10 @@ pub(crate) enum Build {
     Over,
     /// Each towards its opacity by its flow, never past it nor back.
     Towards,
+    /// Each pixel keeping the strongest stamp laid on it.
+    Strongest,
+    /// Each adding its opacity of what is left, squared.
+    Gradual,
 }
 
 /// A texture the dabs read where they land, as a grain: a square, one tile of it `scale` canvas
@@ -189,6 +199,10 @@ pub(crate) struct LookTexture {
     pub pixels: Vec<u8>,
     pub tile: f32,
     pub mode: u32,
+    /// Fixed to the canvas over the whole stroke, at this strength (not read by each dab).
+    pub fixed: Option<f32>,
+    /// How far it is turned (radians).
+    pub turn: f32,
 }
 
 /// How a brush an engine draws looks (see the module's notes).
@@ -210,6 +224,8 @@ pub(crate) struct BrushLook {
     pub erases: bool,
     pub texture: Option<LookTexture>,
     pub second: Option<SecondLook>,
+    /// The stroke's opacity at the opacity slider's least and most.
+    pub opacity: [f32; 2],
 }
 
 /// A brush look's second stroke: its tips, how they build up, and how its coverage combines with
@@ -241,8 +257,10 @@ pub(crate) fn read_look(bytes: &[u8], id: u64) -> Option<BrushLook> {
     let mut tips = Vec::new();
     let (mut build, mut blend, mut erases, mut texture, mut second) = (Build::Over, None, false, None, None);
     let (mut airbrush, mut smudges, mut from_image, mut under_start, mut store) = (None, false, false, 0, 0);
+    let mut opacity = [0.0, 1.0];
     for (f, value) in fields(bytes) {
         match f {
+            field::OPACITY_RANGE => opacity = read_range(value).unwrap_or(opacity),
             field::STORE => store = store_kind(value),
             field::SMUDGES => smudges = value.first() == Some(&1),
             field::FROM_IMAGE => from_image = value.first() == Some(&1),
@@ -270,7 +288,15 @@ pub(crate) fn read_look(bytes: &[u8], id: u64) -> Option<BrushLook> {
         erases,
         texture,
         second,
+        opacity,
     })
+}
+
+/// An opacity range: two f32 within 0..1, the least not past the most.
+fn read_range(value: &[u8]) -> Option<[f32; 2]> {
+    let least = f32_of(value)?;
+    let most = f32_of(value.get(4..)?)?;
+    ((0.0..=1.0).contains(&least) && (least..=1.0).contains(&most)).then_some([least, most])
 }
 
 /// A look's store's kind, as its field says: 0 for none, or for one there isn't.
@@ -290,7 +316,12 @@ fn layers(set: &TipSet) -> Vec<&[u8]> {
 }
 
 fn read_build(value: &[u8]) -> Build {
-    if value.first().is_some_and(|&b| b == 1) { Build::Towards } else { Build::Over }
+    match value.first() {
+        Some(1) => Build::Towards,
+        Some(2) => Build::Strongest,
+        Some(3) => Build::Gradual,
+        _ => Build::Over,
+    }
 }
 
 /// A tip: its width, height and pixels, `channels` bytes each (a grey, 255 painting; or RGBA).
@@ -324,7 +355,7 @@ fn read_second(bytes: &[u8], id: u64) -> Option<SecondLook> {
 }
 
 fn read_texture(bytes: &[u8], id: u64) -> Option<LookTexture> {
-    let (mut scale, mut mode) = (1.0, 1);
+    let (mut scale, mut mode, mut fixed, mut turn) = (1.0, 1, None, 0.0);
     // its picture's fields are a tip's
     let mut parts = Record::default();
     for (f, value) in fields(bytes) {
@@ -334,6 +365,8 @@ fn read_texture(bytes: &[u8], id: u64) -> Option<LookTexture> {
             }
             field::TEXTURE_SCALE => scale = f32_of(value)?,
             field::TEXTURE_MODE => mode = u32_of(value)?,
+            field::TEXTURE_FIXED => fixed = f32_of(value).map(|s| s.clamp(0.0, 1.0)),
+            field::TEXTURE_TURN => turn = f32_of(value).unwrap_or(0.0).rem_euclid(std::f32::consts::TAU),
             _ => {}
         }
     }
@@ -344,7 +377,7 @@ fn read_texture(bytes: &[u8], id: u64) -> Option<LookTexture> {
     // a square a power of two a side, as a grain is read from: one tile its longer side
     let side = w.max(h).next_power_of_two().clamp(16, MOST_TEXTURE_SIDE);
     let pixels = stretched(w, h, &pixels, side);
-    Some(LookTexture { id, side, pixels, tile: w.max(h) as f32 * scale, mode })
+    Some(LookTexture { id, side, pixels, tile: w.max(h) as f32 * scale, mode, fixed, turn })
 }
 
 /// The tips as a set for the GPU: each fitted into a square, all one side (a power of two, as small
@@ -441,9 +474,9 @@ fn stretched(w: u32, h: u32, pixels: &[u8], side: u32) -> Vec<u8> {
 /// A look as it is kept on the disk: as the GPU takes it (its tips fitted, its texture a square),
 /// so that a start only reads it. Fields: 1 its version, 2 its tips (a side, then each layer), 3
 /// how they build up, 4 its blend, 5 whether it erases, 6 its texture (a side, its pixels, its
-/// tile, its mode) and 7 its second (its tips, how they build up, how it combines); 8 to 12 as a
-/// look's own.
-const KEPT_LOOK_VERSION: u32 = 7;
+/// tile, its mode, its strength fixed to the canvas, its turn) and 7 its second (its tips, how they
+/// build up, how it combines); 8 to 13 as a look's own.
+const KEPT_LOOK_VERSION: u32 = 8;
 
 /// The largest square of colours under a stroke's start an engine may ask for.
 const MOST_UNDER_START: u32 = 512;
@@ -458,7 +491,12 @@ fn kept_tips(set: &TipSet) -> Vec<u8> {
 }
 
 fn kept_build(build: Build) -> u8 {
-    u8::from(build == Build::Towards)
+    match build {
+        Build::Over => 0,
+        Build::Towards => 1,
+        Build::Strongest => 2,
+        Build::Gradual => 3,
+    }
 }
 
 /// `look` as it is kept on the disk.
@@ -481,8 +519,15 @@ pub(crate) fn kept_look(look: &BrushLook) -> Vec<u8> {
         tex.field(1, &t.side.to_le_bytes())
             .field(2, &t.pixels)
             .field(3, &t.tile.to_le_bytes())
-            .field(4, &t.mode.to_le_bytes());
+            .field(4, &t.mode.to_le_bytes())
+            .field(6, &t.turn.to_le_bytes());
+        if let Some(strength) = t.fixed {
+            tex.field(5, &strength.to_le_bytes());
+        }
         r.field(6, &tex.bytes());
+    }
+    if look.opacity != [0.0, 1.0] {
+        r.field(13, &[look.opacity[0].to_le_bytes(), look.opacity[1].to_le_bytes()].concat());
     }
     if let Some(s) = &look.second {
         let mut second = Record::default();
@@ -524,9 +569,11 @@ pub(crate) fn look_kept_as(bytes: &[u8], id: u64) -> Option<BrushLook> {
     let (mut version, mut tips, mut build, mut blend, mut erases, mut texture, mut second) =
         (None, None, Build::Over, None, false, None, None);
     let (mut airbrush, mut smudges, mut from_image, mut under_start, mut store) = (None, false, false, 0, 0);
+    let mut opacity = [0.0, 1.0];
     for (f, value) in fields(bytes) {
         match f {
             1 => version = u32_of(value),
+            13 => opacity = read_range(value).unwrap_or(opacity),
             12 => store = store_kind(value),
             9 => smudges = value.first() == Some(&1),
             10 => from_image = value.first() == Some(&1),
@@ -537,13 +584,16 @@ pub(crate) fn look_kept_as(bytes: &[u8], id: u64) -> Option<BrushLook> {
             4 => blend = u32_of(value),
             5 => erases = value.first().is_some_and(|&b| b != 0),
             6 => {
-                let (mut side, mut pixels, mut tile, mut mode) = (None, None, None, None);
+                let (mut side, mut pixels, mut tile, mut mode, mut fixed, mut turn) =
+                    (None, None, None, None, None, 0.0);
                 for (f, value) in fields(value) {
                     match f {
                         1 => side = u32_of(value),
                         2 => pixels = Some(value.to_vec()),
                         3 => tile = f32_of(value),
                         4 => mode = u32_of(value),
+                        5 => fixed = f32_of(value),
+                        6 => turn = f32_of(value).unwrap_or(0.0),
                         _ => {}
                     }
                 }
@@ -553,7 +603,8 @@ pub(crate) fn look_kept_as(bytes: &[u8], id: u64) -> Option<BrushLook> {
                 if !square {
                     return None;
                 }
-                texture = Some(LookTexture { id: id ^ 0x7e47_0001, side, pixels, tile: tile?, mode: mode? });
+                texture =
+                    Some(LookTexture { id: id ^ 0x7e47_0001, side, pixels, tile: tile?, mode: mode?, fixed, turn });
             }
             7 => {
                 let (mut tips, mut build, mut combine) = (None, Build::Towards, None);
@@ -584,6 +635,7 @@ pub(crate) fn look_kept_as(bytes: &[u8], id: u64) -> Option<BrushLook> {
         erases,
         texture,
         second,
+        opacity,
     })
 }
 
@@ -1293,7 +1345,7 @@ fn stamp_of(dab: &[u8; DAB_BYTES], colour: [f32; 3], tips: usize, build: Build, 
     let center = Vec2::new(x, y);
     let mut s = Stamp::round(center, (diameter * 0.5).min(16_384.0), 1.0);
     (s.alpha, s.transfer) = match build {
-        Build::Over => (opacity * flow, 1.0),
+        Build::Over | Build::Strongest | Build::Gradual => (opacity * flow, 1.0),
         Build::Towards => (flow, opacity),
     };
     s.angle = if angle.is_finite() { angle } else { 0.0 };
@@ -1469,10 +1521,14 @@ fn look_styles(
         style.rendering = match build {
             Build::Over => Rendering::BuildUp,
             Build::Towards => Rendering::Capped,
+            Build::Strongest => Rendering::Strongest,
+            Build::Gradual => Rendering::Gradual,
         };
         style
     };
-    let mut style = paint(look.build, starting.opacity);
+    // the opacity slider within the look's range
+    let [least, most] = look.opacity;
+    let mut style = paint(look.build, least + (most - least) * starting.opacity);
     if tool == StrokeTool::Smudge && look.smudges {
         // what each stamp picks up behind it, laid as it says: nothing kept, nothing blurred; from
         // the image as shown if it says
@@ -1495,10 +1551,16 @@ fn look_styles(
     style.full_shape?;
     if let Some(t) = &look.texture {
         canvas.use_full_grain(gpu, &mut style, t.id, t.side, &t.pixels);
-        style.grain_mode = procraft_engine::brush::GrainMode::Moving;
+        // read by each dab where it lands, as deep as each says; or fixed to the canvas over the
+        // whole stroke, as deep as the look says
+        style.grain_mode = match t.fixed {
+            Some(_) => procraft_engine::brush::GrainMode::Texturized,
+            None => procraft_engine::brush::GrainMode::Moving,
+        };
         style.grain_scale = t.tile.max(1.0);
-        style.grain_depth = 1.0;
+        style.grain_depth = t.fixed.unwrap_or(1.0);
         style.grain_blend = t.mode;
+        style.grain_rotation = t.turn;
     }
     if let (Some(s), Some(look)) = (second.as_mut(), look.second.as_ref()) {
         canvas.use_tip_set(gpu, &mut s.style, look.tips.id, look.tips.side, &layers(&look.tips), TipKind::Mask);
@@ -3548,3 +3610,7 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "plugins/brush_engine_tests.rs"]
+mod brush_engine_tests;

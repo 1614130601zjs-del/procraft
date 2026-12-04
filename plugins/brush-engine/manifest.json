@@ -1,0 +1,24 @@
+{
+  "id": "io.github.artcraftandroid.brush-engine",
+  "name": "Brush files",
+  "version": "1.0.0",
+  "minAppVersion": "0.0.8",
+  "api": 1,
+  "apps": {
+    "procraft": "0.0.8",
+    "tooncraft": "0.0.1"
+  },
+  "author": "ProCraft",
+  "repo": "artcraft-android/procraft",
+  "description": "Brushes from .brush and .brushset files, drawn by ProCraft's own brush engine: their shapes, grains, spacing, jitter, tapers, pen dynamics, colour dynamics and dual brushes.",
+  "brush_engines": [
+    {
+      "key": "brush",
+      "label": "Brush files",
+      "accepts": [
+        "brush",
+        "brushset"
+      ]
+    }
+  ]
+}
