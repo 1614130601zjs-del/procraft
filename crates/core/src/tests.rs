@@ -27383,7 +27383,7 @@ pub(crate) fn run_loop(s: &CanvasSession, mode: u8) -> LoopRunning {
 
 /// `s`'s render loop started, the window giving images as `mode` says, its refreshes told as
 /// `refreshes` has them.
-fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crate::pacing::Timeline>) -> LoopRunning {
+pub(crate) fn run_loop_timed(s: &CanvasSession, mode: u8, refreshes: Option<crate::pacing::Timeline>) -> LoopRunning {
     let size = s.shared.lock().window_size;
     let gpu = s.shared.lock().gpu.clone().unwrap();
     let texture = gpu.device.create_texture(&procraft_gpu::wgpu::TextureDescriptor {

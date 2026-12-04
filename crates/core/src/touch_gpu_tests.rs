@@ -872,3 +872,505 @@ fn a_color_fill_made_as_the_frames_still_lay_a_heavy_stroke_is_undone_whole() {
     assert!(!filled.is_empty() && filled.len() == alone.len(), "no picture");
     assert!(apart.0 <= 1 && apart.1 <= filled.len() / 1000, "the fills left something undone: {apart:?}");
 }
+
+/// A window of `s`'s to draw its frames into, as the render thread draws them, and read back.
+struct Window {
+    gpu: procraft_gpu::Gpu,
+    target: procraft_gpu::wgpu::Texture,
+    view: procraft_gpu::wgpu::TextureView,
+    started: Instant,
+}
+
+/// The fast-pen tests' window side (pixels).
+const SIDE: u32 = 1024;
+
+impl Window {
+    fn of(s: &CanvasSession) -> Option<Window> {
+        use procraft_gpu::wgpu;
+        let gpu = s.shared.lock().gpu.clone()?;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("window"),
+            size: wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        Some(Window { gpu, target, view, started: Instant::now() })
+    }
+
+    /// A frame as the render thread draws it, the canvas held as `st`: the pen input waiting taken,
+    /// then drawn. How long taking the input took, and how many times what runs ahead of the
+    /// stroke was worked out.
+    fn frame_held(&self, s: &CanvasSession, st: &mut crate::State) -> (Duration, usize) {
+        let reaches = crate::REACHES_HERE.with(|n| n.get());
+        let t = Instant::now();
+        s.shared.take_queued_input(st);
+        let took = t.elapsed();
+        st.draw_frame(
+            &self.view,
+            procraft_gpu::wgpu::TextureFormat::Rgba8Unorm,
+            (SIDE, SIDE),
+            procraft_engine::profile::Profile::Srgb,
+            self.started,
+        );
+        (took, crate::REACHES_HERE.with(|n| n.get()) - reaches)
+    }
+
+    fn frame(&self, s: &CanvasSession) -> (Duration, usize) {
+        let mut st = s.shared.lock();
+        self.frame_held(s, &mut st)
+    }
+
+    /// What the window shows.
+    fn read(&self) -> Vec<u8> {
+        procraft_gpu::read_texture(&self.gpu, &self.target, SIDE, SIDE).unwrap()
+    }
+
+    /// Frames until none is owed (the stroke's paint all laid); what the window then shows.
+    fn settle(&self, s: &CanvasSession) -> Vec<u8> {
+        for _ in 0..400 {
+            self.frame(s);
+            let st = s.shared.lock();
+            if !(st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.busy())) {
+                break;
+            }
+        }
+        self.read()
+    }
+}
+
+/// Whether `shown` has paint near window point (`x`, `y`) (within two pixels): unlike `before`.
+fn painted_at(shown: &[u8], before: &[u8], (x, y): (f32, f32)) -> bool {
+    let (cx, cy) = (x.round() as i64, y.round() as i64);
+    (cy - 2..=cy + 2).any(|py| {
+        (cx - 2..=cx + 2).any(|px| {
+            let i = ((py * i64::from(SIDE) + px) * 4) as usize;
+            (0..3).any(|c| shown[i + c].abs_diff(before[i + c]) >= 30)
+        })
+    })
+}
+
+/// What the app's thread has done so far, for the fast-pen tests: the pen samples it took into
+/// strokes, the work it sent the GPU, and the times it took the canvas.
+fn app_did() -> (usize, u64, usize) {
+    (crate::SAMPLES_TAKEN_HERE.with(|n| n.get()), work_sent_here(), crate::held::TAKEN_HERE.with(|n| n.get()))
+}
+
+const FAST_RATE: f64 = 470.0;
+const FAST_PER_FRAME: u32 = 8;
+const FAST_FRAMES: u32 = 17;
+
+/// A stroke by a pen sending 470 events a second (an S Pen's rate, a sample each, and after each
+/// the platform's prediction and the app's ask for the touches' deadline, as the Android app sends
+/// them), a frame drawn every 17 ms (8 events) as the render thread draws one, then lifted and
+/// drawn out: with `brush` at `size` (the default with none), its input waiting for the frames
+/// (`waits`) or taken on the app's thread as it comes, as before. The picture once done, and what
+/// went wrong (with `waits`: an event or the lift that took the stroke's samples, sent the GPU
+/// anything, took the canvas or was kept for later; a frame that didn't work out what runs ahead
+/// exactly once, or left input waiting; either way: a frame that hadn't drawn the newest sample;
+/// and for the default brush, whose paint lies under the pen, a frame without paint under the
+/// newest sample, or samples without paint once lifted: a brush with StreamLine draws its line
+/// away from where the samples fell). And what each frame showed (hashed), for the two ways to
+/// be compared frame by frame. None without a GPU or the brush.
+fn fast_stroke(brush: &str, size: f32, waits: bool) -> Option<(Vec<u8>, Vec<String>, Vec<u64>)> {
+    use std::hash::{Hash, Hasher};
+    let s = tablet()?;
+    if !brush.is_empty() && !use_brush(&s, brush, size) {
+        println!("no {brush}: left out");
+        return None;
+    }
+    s.set_color(0.1, 0.1, 0.6);
+    // as the render thread does once it draws
+    s.shared.set_frames_take_pen(waits);
+    let w = Window::of(&s)?;
+    w.frame(&s);
+    let before = w.read();
+    // 1000 window pixels a second, across and gently down
+    let at = |k: u32| {
+        let t = f64::from(k) / FAST_RATE;
+        (200.0 + 1000.0 * t as f32, 400.0 + 120.0 * (t as f32 * 6.0).sin())
+    };
+    let ms = |k: u32| 1000.0 + f64::from(k) * 1000.0 / FAST_RATE;
+    let samples = |k: u32| pen(at(k).0, at(k).1, ms(k));
+    let mut wrong = Vec::new();
+    s.touch_down(1, PointerKind::Stylus, samples(0));
+    let (mut on_app, mut short, mut reached, mut frames) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for f in 0..FAST_FRAMES {
+        for e in 1..=FAST_PER_FRAME {
+            let k = f * FAST_PER_FRAME + e;
+            let did = app_did();
+            let out = s.touch_moves(vec![TouchMove { id: 1, samples: samples(k) }]);
+            s.stroke_predict([1, 2].iter().flat_map(|&j| samples(k + j)).collect());
+            let _ = s.touch_deadline();
+            assert!(out.contains(&TouchCommand::Cursor { x: at(k).0, y: at(k).1 }), "{brush}: event {k}: {out:?}");
+            if waits && (app_did() != did || s.shared.touch_input_kept()) {
+                on_app.push(k);
+            }
+        }
+        assert!(!waits || s.shared.input_waiting(), "{brush}: frame {f}: nothing waiting for it");
+        let (_, reaches) = w.frame(&s);
+        assert!(!s.shared.input_waiting(), "{brush}: frame {f} left input waiting");
+        if waits && reaches != 1 {
+            reached.push((f, reaches));
+        }
+        let newest = (f + 1) * FAST_PER_FRAME;
+        let frame = w.read();
+        if s.shared.lock().drawn_at != ms(newest) || (brush.is_empty() && !painted_at(&frame, &before, at(newest))) {
+            short.push(f);
+        }
+        let mut hashed = std::hash::DefaultHasher::new();
+        frame.hash(&mut hashed);
+        frames.push(hashed.finish());
+    }
+    let last = FAST_FRAMES * FAST_PER_FRAME;
+    let did = app_did();
+    let lifted = s.touch_up(1, samples(last + 1));
+    assert!(lifted.contains(&TouchCommand::CursorGone), "{brush}: {lifted:?}");
+    if waits {
+        // the stroke's end waits for the next frame: the app's thread did none of it, and is told
+        // only once a frame has; asked after meanwhile, a tick takes nothing
+        if app_did() != did || s.shared.touch_input_kept() {
+            wrong.push("the lift did the stroke's work on the app's thread".to_owned());
+        }
+        assert!(!lifted.contains(&TouchCommand::StrokeEnded), "{brush}: told before a frame took it: {lifted:?}");
+        assert!(!s.shared.pen_waits_for_frames() && s.shared.lift_waits(), "{brush}");
+        let due = s.touch_deadline().expect("a tick asked for");
+        assert!((ms(last + 1)..=ms(last + 1) + 4.0).contains(&due), "{brush}: asked after at {due}");
+        assert_eq!(s.touch_tick(due), Vec::new(), "{brush}: a tick before the frame");
+        if app_did() != did || s.shared.touch_input_kept() {
+            wrong.push("a tick asking after the lift took the canvas".to_owned());
+        }
+        w.frame(&s);
+        let due = s.touch_deadline().expect("a tick asked for");
+        assert_eq!(s.touch_tick(due), vec![TouchCommand::StrokeEnded], "{brush}: told once a frame took it");
+        assert!(!s.shared.lift_untold(), "{brush}");
+    } else {
+        assert!(lifted.contains(&TouchCommand::StrokeEnded), "{brush}: {lifted:?}");
+    }
+    assert_eq!(s.shared.lock().info.strokes, 1, "{brush}: the stroke");
+    assert!(s.shared.lock().stroke.is_none(), "{brush}: the stroke ended");
+    let shown = w.settle(&s);
+    let gaps: Vec<u32> = (0..=last).filter(|&k| brush.is_empty() && !painted_at(&shown, &before, at(k))).collect();
+    w.gpu.flush();
+    assert_eq!(w.gpu.errors(), 0, "{brush}: GPU errors");
+    if !on_app.is_empty() {
+        wrong.push(format!("events {on_app:?} did the stroke's work on the app's thread"));
+    }
+    if !reached.is_empty() {
+        wrong.push(format!("frames worked out what runs ahead other than once: {reached:?}"));
+    }
+    if !short.is_empty() {
+        wrong.push(format!("frames {short:?} hadn't drawn the newest sample"));
+    }
+    if !gaps.is_empty() {
+        wrong.push(format!("no paint under samples {gaps:?} once lifted"));
+    }
+    Some((shown, wrong, frames))
+}
+
+/// The brushes the fast-pen tests draw with: the default, Highpoint small (a calligraphy brush
+/// testers found lagging at any size, its StreamLine high) and the wet sets' heaviest (an Oils, a
+/// Gouache and a Paints brush).
+const FAST_BRUSHES: [(&str, f32); 5] =
+    [("", 0.3), ("Highpoint", 0.15), ("Lestrade", 0.4), ("Elfin Saddle", 0.4), ("Goodwill", 0.4)];
+
+/// #499 (a wet brush's line trailed the pen and caught up in chunks, its end coming slowly): where
+/// the session's render thread draws the frames (the tablets'), a pen's 470 events a second cost
+/// the app's thread only putting their samples by. No move, prediction, ask for the deadline or
+/// lift takes the stroke's samples, lays a stamp, sends the GPU anything or takes the canvas at
+/// all (bound: none of 136 events and the lift); each frame (every 17 ms, 8 events) takes all that
+/// came, works out what runs ahead exactly once (bound: 1 a frame; it was once an event) and has
+/// drawn the newest sample: it shows what the stroke taken on the app's thread as it came shows
+/// by then (bound: no frame differs; the default brush's paint is under the newest sample, the
+/// others' trails the pen as their StreamLine draws it); the lift's end is taken by the next
+/// frame, and the app told with the tick after; and the picture once done is the one that stroke
+/// made, as before (bound: no pixel differs). For each of [`FAST_BRUSHES`].
+#[test]
+fn a_fast_pens_events_and_lift_wait_for_the_frames_and_the_picture_is_the_same() {
+    let mut failures = Vec::new();
+    for (brush, size) in FAST_BRUSHES {
+        let name = if brush.is_empty() { "the default brush" } else { brush };
+        let Some((after, wrong, frames)) = fast_stroke(brush, size, true) else { continue };
+        failures.extend(wrong.into_iter().map(|w| format!("{name}: {w}")));
+        let Some((today, wrong, frames_today)) = fast_stroke(brush, size, false) else { continue };
+        failures.extend(wrong.into_iter().map(|w| format!("{name} (taken as it came): {w}")));
+        let differ = after.iter().zip(&today).filter(|(a, b)| a != b).count();
+        let most = after.iter().zip(&today).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        let unlike: Vec<usize> =
+            (0..frames.len().max(frames_today.len())).filter(|&f| frames.get(f) != frames_today.get(f)).collect();
+        println!(
+            "{name:>17}: {differ} of {} bytes differ from the stroke taken as it came (by {most} at most); {} of {} \
+             frames showed other than it had by then",
+            after.len(),
+            unlike.len(),
+            frames.len()
+        );
+        if !unlike.is_empty() {
+            failures
+                .push(format!("{name}: frames {unlike:?} showed other than the stroke taken as it came had by then"));
+        }
+        if differ > 0 {
+            failures.push(format!("{name}: {differ} bytes differ from the stroke taken as it came, by {most} at most"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// #499: with frames that hold the canvas 100 ms each (a heavy brush's on a tablet), every call
+/// the app's thread makes for a pen's stroke comes back within a millisecond and never takes the
+/// canvas: each move, prediction and ask for the deadline of a pen sending 470 events a second in
+/// real time for a second, its lift, and the ticks that ask after the lift's end until a frame has
+/// taken it (bound: `CALL_MOST`, 1 ms, each; 0 takes of the canvas). Before, each move waited up
+/// to 20 ms for the canvas and was then kept for a tick, which laid its stamps on the app's thread;
+/// the lift waited likewise and laid the stroke's end there. The stroke is whole once done: the
+/// frames took every move's sample, once (bound: as many as were sent), and the default brush,
+/// whose paint lies under the pen, left paint under each. A busy
+/// machine can hold the app's thread up for longer than the bound on its own: the run is made
+/// again (five at most) and the best counts. Printed: the slowest call of each kind.
+#[test]
+fn a_pens_calls_come_back_within_a_millisecond_while_frames_hold_the_canvas_100_ms() {
+    const CALL_MOST: Duration = Duration::from_millis(1);
+    const HOLD: Duration = Duration::from_millis(100);
+    let mut failures = Vec::new();
+    for (brush, size) in [("", 0.3), ("Highpoint", 0.15), ("Lestrade", 0.4)] {
+        let name = if brush.is_empty() { "the default brush" } else { brush };
+        let mut best: Option<(Duration, String)> = None;
+        for _ in 0..5 {
+            let Some(s) = tablet() else { return };
+            if !brush.is_empty() && !use_brush(&s, brush, size) {
+                println!("no {brush}: left out");
+                break;
+            }
+            s.set_color(0.1, 0.1, 0.6);
+            s.shared.set_frames_take_pen(true);
+            let Some(w) = Window::of(&s) else { return };
+            w.frame(&s);
+            let before = w.read();
+            let began = Instant::now();
+            let now_ms = || 1000.0 + began.elapsed().as_secs_f64() * 1000.0;
+            let at = |ms: f64| {
+                let t = ((ms - 1000.0) / 1000.0) as f32;
+                (150.0 + 700.0 * t, 400.0 + 120.0 * (t * 6.0).sin())
+            };
+            let sample = |ms: f64| pen(at(ms).0, at(ms).1, ms);
+            s.touch_down(1, PointerKind::Stylus, sample(now_ms()));
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let mut slowest = [Duration::ZERO; 5];
+            let mut took_canvas = 0usize;
+            let mut sent = Vec::new();
+            let mut told_after = None;
+            let mut taken = 0;
+            std::thread::scope(|scope| {
+                // the render thread's part: each frame takes the canvas, the input waiting, draws,
+                // and holds the canvas `HOLD` in all
+                let frames = scope.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                        let mut st = s.shared.lock();
+                        let held = Instant::now();
+                        w.frame_held(&s, &mut st);
+                        std::thread::sleep(HOLD.saturating_sub(held.elapsed()));
+                        drop(st);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    // (the moves' samples this thread took into the stroke)
+                    crate::SAMPLES_TAKEN_HERE.with(|n| n.get())
+                });
+                // (the first frame holds the canvas from here on)
+                while !s.shared.state_locked() {
+                    std::thread::yield_now();
+                }
+                let mut timed = |kind: usize, call: &mut dyn FnMut() -> Vec<TouchCommand>| {
+                    let taken = crate::held::TAKEN_HERE.with(|n| n.get());
+                    let t = Instant::now();
+                    let out = call();
+                    slowest[kind] = slowest[kind].max(t.elapsed());
+                    took_canvas += crate::held::TAKEN_HERE.with(|n| n.get()) - taken;
+                    out
+                };
+                let gap = Duration::from_secs_f64(1.0 / FAST_RATE);
+                for k in 1..=FAST_RATE as u32 {
+                    // (on time, as the pen's events come: spun for, as a sleep is coarse)
+                    let due = began + gap * k;
+                    while Instant::now() < due {
+                        std::hint::spin_loop();
+                    }
+                    let ms = now_ms();
+                    sent.push(ms);
+                    let out = timed(0, &mut || s.touch_moves(vec![TouchMove { id: 1, samples: sample(ms) }]));
+                    assert!(out.contains(&TouchCommand::Cursor { x: at(ms).0, y: at(ms).1 }), "{name}: {out:?}");
+                    timed(1, &mut || {
+                        s.stroke_predict(sample(ms + 2.0));
+                        Vec::new()
+                    });
+                    timed(2, &mut || {
+                        let _ = s.touch_deadline();
+                        Vec::new()
+                    });
+                }
+                let lifted_at = Instant::now();
+                let ms = now_ms();
+                sent.push(ms);
+                let lifted = timed(3, &mut || s.touch_up(1, sample(ms)));
+                assert!(lifted.contains(&TouchCommand::CursorGone), "{name}: {lifted:?}");
+                // the ticks asked for, until one tells of the end a frame took
+                while lifted_at.elapsed() < Duration::from_secs(5) {
+                    let Some(due) = s.touch_deadline() else { break };
+                    while now_ms() < due {
+                        std::hint::spin_loop();
+                    }
+                    if timed(4, &mut || s.touch_tick(now_ms())).contains(&TouchCommand::StrokeEnded) {
+                        told_after = Some(lifted_at.elapsed());
+                        break;
+                    }
+                }
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                taken = frames.join().unwrap();
+            });
+            assert!(!s.shared.touch_input_kept(), "{name}: input kept for later");
+            assert_eq!(s.shared.lock().info.strokes, 1, "{name}: the stroke");
+            let shown = w.settle(&s);
+            let gaps = sent.iter().filter(|ms| brush.is_empty() && !painted_at(&shown, &before, at(**ms))).count();
+            w.gpu.flush();
+            assert_eq!(w.gpu.errors(), 0, "{name}: GPU errors");
+            assert_eq!(gaps, 0, "{name}: samples without paint once lifted");
+            // (all sent but the lift's, which ends the stroke)
+            assert_eq!(taken, sent.len() - 1, "{name}: the moves' samples the frames took, of those sent");
+            assert_eq!(took_canvas, 0, "{name}: the app's thread took the canvas");
+            let told_after = told_after.unwrap_or_else(|| panic!("{name}: never told the stroke ended"));
+            let most = slowest.iter().copied().max().unwrap_or_default();
+            let said = format!(
+                "{name:>17}: slowest move {:?}, prediction {:?}, deadline {:?}, lift {:?}, tick {:?}; told of the end \
+                 {told_after:?} after the lift",
+                slowest[0], slowest[1], slowest[2], slowest[3], slowest[4]
+            );
+            if best.as_ref().is_none_or(|(b, _)| most < *b) {
+                best = Some((most, said));
+            }
+            if most < CALL_MOST {
+                break;
+            }
+        }
+        if let Some((most, said)) = best {
+            println!("{said}");
+            if most >= CALL_MOST {
+                failures.push(format!("{name}: a call took {most:?} with the canvas held"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// What a pen costs the app's thread, and how soon its paint shows, before and after the stroke's
+/// input waits for the frames (#499): for each brush of `PEN_BRUSHES` (the default, Highpoint
+/// small, and the wet sets' heaviest), at each rate of `PEN_RATES` (240 and 470 samples a second,
+/// one an event, each followed by the platform's prediction and the app's ask for the touches'
+/// deadline, as the Android app sends them), a stroke of `PEN_SECONDS` (1) drawn in real time
+/// through the touches while the render loop draws on its own thread, timed to a 60 Hz screen:
+/// once taken on the app's thread as it comes ("before"), once waiting for the frames ("after").
+/// Printed for each: an event's time on the app's thread (median, 95th percentile, slowest) and
+/// the share of the pen's time it spent; and the delay from a sample's event to the frame that
+/// first draws it (median, 95th, slowest). Run with `--ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore]
+fn pen_events_cost_and_paint_delay() {
+    let env = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.to_owned());
+    let rates: Vec<f64> = env("PEN_RATES", "240,470").split(',').filter_map(|r| r.parse().ok()).collect();
+    let seconds: f64 = env("PEN_SECONDS", "1").parse().unwrap_or(1.0);
+    let brushes = env("PEN_BRUSHES", "default:0.3,Highpoint:0.15,Lestrade:0.4,Elfin Saddle:0.4,Goodwill:0.4");
+    let at_q = |v: &[f64], q: f64| {
+        let mut v = v.to_vec();
+        v.sort_by(f64::total_cmp);
+        v.get(((v.len().max(1) - 1) as f64 * q).round() as usize).copied().unwrap_or(0.0)
+    };
+    for entry in brushes.split(',') {
+        let (name, size) = entry.split_once(':').map_or((entry, 0.3), |(n, s)| (n, s.parse().unwrap_or(0.3)));
+        let Some(s) = tablet() else { return };
+        if name != "default" && !use_brush(&s, name, size) {
+            println!("no {name}: left out");
+            continue;
+        }
+        s.set_color(0.1, 0.1, 0.6);
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let timeline = crate::pacing::Timeline { latch: Instant::now(), period, told: Instant::now() };
+        let running = crate::tests::run_loop_timed(&s, READY, Some(timeline));
+        settled(&s);
+        for &rate in &rates {
+            for (mode, waits) in [("before", false), ("after", true)] {
+                s.shared.set_frames_take_pen(waits);
+                let count = (rate * seconds) as u32;
+                let gap = Duration::from_secs_f64(1.0 / rate);
+                let at = |k: u32| {
+                    let t = f64::from(k) / rate;
+                    (150.0 + 700.0 * (t / seconds) as f32, 300.0 + 250.0 * (t as f32 * 5.0).sin())
+                };
+                let ms = |k: u32| 1000.0 + f64::from(k) * 1000.0 / rate;
+                let samples = |k: u32| pen(at(k).0, at(k).1, ms(k));
+                let _ = crate::frame_loop::holds::take_shown();
+                let began = Instant::now();
+                let mut sent = Vec::with_capacity(count as usize + 1);
+                sent.push(Instant::now());
+                s.touch_down(1, PointerKind::Stylus, samples(0));
+                let mut events = Vec::with_capacity(count as usize);
+                for k in 1..=count {
+                    // (on time, as the pen's events come: spun for, as a sleep is coarse)
+                    let due = began + gap * k;
+                    while Instant::now() < due {
+                        std::hint::spin_loop();
+                    }
+                    let t = Instant::now();
+                    sent.push(t);
+                    let _ = s.touch_moves(vec![TouchMove { id: 1, samples: samples(k) }]);
+                    s.stroke_predict([1, 2].iter().flat_map(|&j| samples(k + j)).collect());
+                    let _ = s.touch_deadline();
+                    events.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                let pen_time = began.elapsed().as_secs_f64() * 1000.0;
+                // the frames go on drawing what came until they have it all, then the pen lifts
+                let wait = Instant::now();
+                while s.shared.input_waiting() && wait.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                let shown = crate::frame_loop::holds::take_shown();
+                let t = Instant::now();
+                let _ = s.touch_up(1, samples(count + 1));
+                let lift = t.elapsed().as_secs_f64() * 1000.0;
+                settled(&s);
+                // each sample's delay to the first frame drawing it
+                let mut delays = Vec::new();
+                let mut next = 1u32;
+                for (when, newest) in &shown {
+                    let reach = ((newest - 1000.0) * rate / 1000.0).round().max(0.0) as u32;
+                    while next <= reach.min(count) {
+                        if let Some(sent_at) = sent.get(next as usize) {
+                            delays.push(when.saturating_duration_since(*sent_at).as_secs_f64() * 1000.0);
+                        }
+                        next += 1;
+                    }
+                }
+                let busy: f64 = events.iter().sum();
+                println!(
+                    "{name:>12} {rate:>3} Hz {mode:>6}: event {:.3} ms (95th {:.3}, slowest {:.2}), the app's thread busy {:.0}%, lift {lift:.2} ms \
+                     | paint {:.1} ms after its event (95th {:.1}, slowest {:.1}; {} of {count} samples shown) | {} frames",
+                    at_q(&events, 0.5),
+                    at_q(&events, 0.95),
+                    events.iter().copied().fold(0.0, f64::max),
+                    100.0 * busy / pen_time.max(1.0),
+                    at_q(&delays, 0.5),
+                    at_q(&delays, 0.95),
+                    delays.iter().copied().fold(0.0, f64::max),
+                    delays.len(),
+                    shown.len(),
+                );
+                s.undo();
+                settled(&s);
+            }
+        }
+        s.shared.set_frames_take_pen(false);
+        drop(running);
+    }
+}

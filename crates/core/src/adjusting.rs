@@ -1085,16 +1085,7 @@ impl CanvasSession {
     /// Cloning, a stroke reached window point `at` (`start`: it begins there): the source follows
     /// the brush, as far from it as the first stroke after it moved put it.
     pub(crate) fn clone_stroke_at(&self, at: (f32, f32), start: bool) {
-        let mut st = self.shared.lock();
-        let Some(puck) = st.adjust.puck else { return };
-        let Some(at) = st.window_to_canvas(at.0, at.1) else { return };
-        let a = &mut st.adjust;
-        if start {
-            a.puck_before.push(puck);
-            a.puck_after.clear();
-        }
-        let offset = *a.puck_offset.get_or_insert(puck - at);
-        a.puck = Some(at + offset);
+        self.shared.lock().clone_stroke_held(at, start);
     }
 
     /// Cloning, where the source is in the window.
@@ -1142,6 +1133,19 @@ impl CanvasSession {
 }
 
 impl crate::State {
+    /// [`CanvasSession::clone_stroke_at`], the canvas held.
+    pub(crate) fn clone_stroke_held(&mut self, at: (f32, f32), start: bool) {
+        let Some(puck) = self.adjust.puck else { return };
+        let Some(at) = self.window_to_canvas(at.0, at.1) else { return };
+        let a = &mut self.adjust;
+        if start {
+            a.puck_before.push(puck);
+            a.puck_after.clear();
+        }
+        let offset = *a.puck_offset.get_or_insert(puck - at);
+        a.puck = Some(at + offset);
+    }
+
     /// The canvas angle (radians) of the way that points at `angle` in the window.
     fn canvas_angle(&self, angle: f32) -> f32 {
         let way = Vec2::new(angle.cos(), angle.sin());

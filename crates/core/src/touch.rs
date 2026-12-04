@@ -48,6 +48,14 @@ const TAP_REACH: f32 = 6.0;
 const FINGERS_TAP_SLOP: f32 = 15.0;
 /// A touch on the canvas with a panel open moved this far (points) is a drag, not a tap.
 const PANEL_SLOP: f32 = 10.0;
+
+/// How soon the host is asked to tick again while a stroke's end left to the frames is still to be
+/// told to the app (see [`CanvasSession::lift_told`]; ms): a frame takes it within a refresh.
+const LIFT_TICK_MS: f64 = 4.0;
+
+/// How long a tick leaves a stroke's end to the frames before taking it itself (ms): past any
+/// frame's wait, should none come (the window gone as the pen lifted).
+const LIFT_WAIT_MS: f64 = 250.0;
 /// Fingers together on the canvas leave the view as it is until they have gone this far between
 /// them (points) from where they landed, so a tap doesn't nudge it: measured over 8, under 12.
 const VIEW_SLOP: f32 = 10.0;
@@ -604,6 +612,10 @@ struct Held {
 /// The touches' state: kept by the session, apart from the canvas's (they call into it).
 pub(crate) struct Touches {
     settings: TouchSettings,
+    /// A stroke's end left to the frames, the app still to be told of it (see
+    /// [`CanvasSession::stroke_lift`]): when its pen lifted, and when the host last asked after it
+    /// (its clock, ms).
+    lift_wait: Option<(f64, f64)>,
     /// When the airbrush's stroke held still next dabs, as last seen (the host's clock, ms): told
     /// while something holds the canvas.
     airbrush_next: Option<f64>,
@@ -838,6 +850,7 @@ impl Default for Touches {
             hold_due: None,
             quickshape_due: None,
             rapid_due: None,
+            lift_wait: None,
             pick_next: false,
             pick_pen: false,
             modify_held: false,
@@ -960,6 +973,28 @@ impl Travel {
 }
 
 impl Touches {
+    /// When the touches' own waits next run out (a hold, draw and hold, a repeat, liquify held, a
+    /// pen waited on for its pressure, a pen button's press let go: at once), if any is on.
+    fn due(&self) -> Option<f64> {
+        let press = self.pen_press_due.map(|_| 0.0);
+        [self.hold_due, self.quickshape_due, self.rapid_due, self.liquify_due, self.pen_wait_due, press]
+            .into_iter()
+            .flatten()
+            .reduce(f64::min)
+    }
+
+    /// Whether pointer `id` lays the stroke under way: the pen or finger painting it, or the touch
+    /// made while the modify button is held to smudge, erase or draw assisted.
+    fn strokes(&self, id: u64) -> bool {
+        match self.modify_pointer {
+            Some((pointer, purpose)) => {
+                pointer == id
+                    && matches!(purpose, GestureAction::Smudge | GestureAction::Erase | GestureAction::Assisted)
+            }
+            None => matches!(self.mode, Mode::Pen | Mode::Finger) && self.stroke_pointer == id,
+        }
+    }
+
     /// The selection's touch adds to the freehand path (`tapped`: a point tapped): its step begins,
     /// once a touch, and the steps taken back are let go.
     fn freehand_step(&mut self, tapped: bool) {
@@ -1217,7 +1252,95 @@ impl CanvasSession {
 
     /// The tool a stroke borrows (or the one it gives back): not counted as one chosen.
     fn put_tool(&self, tool: ToolKind) {
-        self.shared.lock().tool = tool;
+        self.shared.set_in_turn(crate::Set::Tool(tool));
+    }
+
+    /// The stroke's pen lifted after `samples` (the host's clock at `now_ms`): it ends, and the
+    /// app is told (`out`); or its end is left to the next frame (see
+    /// [`CanvasSession::stroke_lift`]), and the app is told with the first input or tick after
+    /// one took it ([`CanvasSession::lift_told`]).
+    fn lift_stroke(&self, samples: Vec<PenSample>, now_ms: f64, out: &mut Vec<TouchCommand>) {
+        if self.stroke_lift(samples) {
+            out.push(TouchCommand::StrokeEnded);
+        } else {
+            self.touches().lift_wait = Some((now_ms, now_ms));
+        }
+    }
+
+    /// Whether the pointers moving (`ids`) are only the open stroke's, its input waiting for the
+    /// frames (see [`crate::Shared::pen_waits_for_frames`]): the move is put by for the next
+    /// frame, the canvas never asked for.
+    pub(crate) fn moves_for_frames(&self, ids: impl Iterator<Item = u64>) -> bool {
+        if !self.shared.pen_waits_for_frames() {
+            return false;
+        }
+        let t = self.touches();
+        let mut ids = ids.filter(|id| t.down.iter().any(|d| d.id == *id)).peekable();
+        t.pen_unpressed.is_none() && ids.peek().is_some() && ids.all(|id| t.strokes(id))
+    }
+
+    /// Whether pointer `id` lifting now only leaves its stroke's end to the frames (see
+    /// [`CanvasSession::stroke_lift`]), the canvas never asked for: the stroke's own pointer, the
+    /// only one down, its input waiting for the frames.
+    pub(crate) fn lift_for_frames(&self, id: u64) -> bool {
+        if !self.shared.pen_waits_for_frames() {
+            return false;
+        }
+        let t = self.touches();
+        t.pen_unpressed.is_none() && t.down.len() == 1 && t.down.iter().all(|d| d.id == id) && t.strokes(id)
+    }
+
+    /// What the app is told of a stroke's end left to the frames, as an input is taken (`tick`:
+    /// the host's clock, for a tick; `moves`: it is a move): [`TouchCommand::StrokeEnded`] once a
+    /// frame has taken the end, and plugins told the stroke was kept, before anything else is
+    /// taken. Moves wait for the frame, as ticks do for [`LIFT_WAIT_MS`] (asked for every
+    /// [`LIFT_TICK_MS`] by [`CanvasSession::touch_deadline`]); any other input, or a tick past
+    /// that wait (no frame came: the window gone), takes the canvas, which ends the stroke first.
+    pub(crate) fn lift_told(&self, tick: Option<f64>, moves: bool) -> Vec<TouchCommand> {
+        if !self.shared.lift_untold() {
+            return Vec::new();
+        }
+        if self.shared.lift_waits() {
+            let waits = match (tick, self.touches().lift_wait.as_mut()) {
+                (Some(ms), Some((since, seen))) => {
+                    *seen = seen.max(ms);
+                    ms - *since < LIFT_WAIT_MS
+                }
+                _ => moves,
+            };
+            if waits {
+                return Vec::new();
+            }
+            drop(self.shared.lock());
+        }
+        self.lift_ended_told()
+    }
+
+    /// [`CanvasSession::lift_told`], of an end a frame has taken; nothing while it waits for one.
+    /// The canvas is never asked for.
+    pub(crate) fn lift_ended_told(&self) -> Vec<TouchCommand> {
+        let Some(kept) = self.shared.take_lift_ended() else { return Vec::new() };
+        self.touches().lift_wait = None;
+        if kept {
+            self.tell_plugins(crate::plugin_run::Hook::StrokeKept);
+        }
+        vec![TouchCommand::StrokeEnded]
+    }
+
+    /// Whether a tick at `ms` only asked after a stroke's end left to the frames (`told`: the app
+    /// was told of it just now), nothing else of the touches' being due: it is done, the canvas
+    /// never waited for (the frame taking the end holds it meanwhile). The asking is noted, for
+    /// when to ask next.
+    pub(crate) fn lift_tick_only(&self, ms: f64, told: bool) -> bool {
+        let mut t = self.touches();
+        let nothing_else = t.due().is_none_or(|due| due > ms) && t.airbrush_next.is_none_or(|due| due > ms);
+        match t.lift_wait.as_mut() {
+            Some((since, seen)) => {
+                *seen = seen.max(ms);
+                nothing_else && ms - *since < LIFT_WAIT_MS
+            }
+            None => nothing_else && told,
+        }
     }
 
     /// Where a pen's `samples` (as [`Self::pen_input`] left them) press: the first with a pressure
@@ -1635,20 +1758,22 @@ impl CanvasSession {
     ///
     /// Asked after every input, it never waits on the canvas: while something holds it, the
     /// airbrush's next dab is as last seen, and input kept meanwhile (see [`mail`]) asks for a tick
-    /// a frame on, which takes it once the canvas is free.
+    /// a frame on, which takes it once the canvas is free. The canvas is looked at only for an
+    /// airbrush's stroke, and not once its end is left to the frames (no dab comes after the lift).
     pub fn touch_deadline(&self) -> Option<f64> {
-        let seen = self.shared.try_lock().map(|st| st.airbrush.map(|(_, _, next)| next));
+        let seen = if self.shared.lift_waits() || !self.shared.airbrush_on() {
+            Some(None)
+        } else {
+            self.shared.try_lock().map(|st| st.airbrush.map(|(_, _, next)| next))
+        };
         let (due, airbrush) = {
             let mut t = self.touches();
             if let Some(seen) = seen {
                 t.airbrush_next = seen;
             }
-            // (a pen button's press let go: at once)
-            let press = t.pen_press_due.map(|_| 0.0);
-            let due = [t.hold_due, t.quickshape_due, t.rapid_due, t.liquify_due, t.pen_wait_due, press]
-                .into_iter()
-                .flatten()
-                .reduce(f64::min);
+            // (a stroke's end left to the frames: asked after again shortly, to tell the app)
+            let lift = t.lift_wait.map(|(_, seen)| seen + LIFT_TICK_MS);
+            let due = [t.due(), lift].into_iter().flatten().reduce(f64::min);
             (due, t.airbrush_next)
         };
         [due, airbrush, self.kept_input_due()].into_iter().flatten().reduce(f64::min)
@@ -1659,6 +1784,14 @@ impl CanvasSession {
         let again = {
             let mut st = self.shared.lock();
             match st.airbrush.as_mut() {
+                // (the pen's samples still waiting for the frame: it is moving, and the frame takes
+                // them; it is handed again only holding still, as the frames leave it)
+                Some((every, _, next))
+                    if *next <= now_ms && self.shared.pen_waits_for_frames() && self.shared.input_waiting() =>
+                {
+                    *next = now_ms + *every;
+                    None
+                }
                 Some((every, last, next)) if *next <= now_ms => {
                     *next = now_ms + *every;
                     Some(PenSample { time_ms: now_ms, ..*last })
@@ -2024,16 +2157,24 @@ impl CanvasSession {
         let slop = TAP_SLOP * t.scale;
         match t.mode {
             Mode::Pen | Mode::Finger if id == t.stroke_pointer => {
+                // the stroke's input waiting for the frames, the move is put by for the next, the
+                // canvas never asked for (see `Shared::pen_waits_for_frames`)
+                let for_frames = self.shared.pen_waits_for_frames();
                 // moving on restarts the waits for a hold and for draw and hold (none while a shape
-                // it snapped to is being held)
+                // it snapped to is being held; with the input waiting for the frames, draw and
+                // hold's wait runs out to find the shape held, and does nothing)
                 let shapes = t.settings.draw_and_hold;
-                if t.travelled(&samples, shapes) && self.shared.lock().shape.is_some() {
+                if t.travelled(&samples, shapes) && !for_frames && self.shared.lock().shape.is_some() {
                     t.quickshape_due = None;
                 }
                 t.outline_shows = last.time_ms >= t.cursor_from;
                 drop(t);
-                self.clone_stroke_at(at, false);
-                self.stroke_add(samples);
+                if for_frames {
+                    self.stroke_move_for_frames(at, samples);
+                } else {
+                    self.clone_stroke_at(at, false);
+                    self.stroke_add(samples);
+                }
                 out.push(TouchCommand::Cursor { x: at.0, y: at.1 });
             }
             Mode::Held if id == t.stroke_pointer => {
@@ -3019,14 +3160,14 @@ impl CanvasSession {
                 GestureAction::Smudge | GestureAction::Erase | GestureAction::Assisted => {
                     if cancelled {
                         self.stroke_cancel();
+                        out.push(TouchCommand::StrokeEnded);
                     } else {
-                        self.stroke_end(samples);
+                        self.lift_stroke(samples, now, &mut out);
                     }
                     self.set_stroke_assist(false);
                     if let Some(before) = self.touches().tool_before.take() {
                         self.put_tool(before);
                     }
-                    out.push(TouchCommand::StrokeEnded);
                 }
                 _ => {}
             }
@@ -3121,8 +3262,7 @@ impl CanvasSession {
                 if cancelled {
                     self.stroke_cancel();
                 } else {
-                    self.stroke_end(samples);
-                    out.push(TouchCommand::StrokeEnded);
+                    self.lift_stroke(samples, now, &mut out);
                 }
                 if let Some(before) = before {
                     self.put_tool(before);
@@ -3160,9 +3300,9 @@ impl CanvasSession {
                 if cancelled {
                     self.stroke_cancel();
                 } else {
-                    self.stroke_end(samples);
-                    // a snapped shape the pen moved: its handles where it now is
-                    out.push(TouchCommand::StrokeEnded);
+                    // (told as it ends: a snapped shape the pen moved has its handles where it
+                    // now is)
+                    self.lift_stroke(samples, now, &mut out);
                 }
                 if let Some(before) = before {
                     self.put_tool(before);

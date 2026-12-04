@@ -9,6 +9,13 @@ use std::time::{Duration, Instant};
 /// A wait on a lock longer than this goes in the log, with what held it.
 pub(crate) const LONG_WAIT: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many times this thread has taken a lock told to a [`Holder`] (the canvas's): for the
+    /// tests' look at what the app's thread takes.
+    pub(crate) static TAKEN_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a lock was last taken, on which thread, and when.
 #[derive(Default)]
 pub(crate) struct Holder {
@@ -25,6 +32,8 @@ struct Taken {
 impl Holder {
     /// The lock was just taken at `at`, on this thread.
     pub(crate) fn took(&self, at: &'static Location<'static>) {
+        #[cfg(test)]
+        TAKEN_HERE.with(|n| n.set(n.get() + 1));
         let thread = THREAD.with(Arc::clone);
         *self.last.lock() = Some(Taken { at, thread, since: Instant::now() });
     }

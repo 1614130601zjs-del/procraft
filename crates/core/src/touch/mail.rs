@@ -91,12 +91,40 @@ impl CanvasSession {
         if !self.shared.touch_mail_on() {
             return self.run_input(input);
         }
+        // a stroke's end left to the frames (see `CanvasSession::stroke_lift`): the app is told
+        // once one has taken it, and a tick that only asked after it is done, waiting for nothing
+        if self.shared.lift_untold() && !self.shared.touch_input_kept() {
+            let mut told = self.lift_ended_told();
+            if let Input::Tick(ms) = &input
+                && self.lift_tick_only(*ms, !told.is_empty())
+            {
+                return told;
+            }
+            told.extend(self.take_gated(input));
+            return told;
+        }
+        self.take_gated(input)
+    }
+
+    /// [`CanvasSession::take_input`], where the touches' input is kept while the canvas is held.
+    fn take_gated(&self, input: Input) -> Vec<TouchCommand> {
         let mut kept = {
             let mut mail = self.shared.touch_mail.lock();
             if let Some(ms) = input.time_ms().filter(|ms| ms.is_finite()) {
                 mail.last_ms = mail.last_ms.max(ms);
             }
-            if !self.shared.free_soon(WAIT_MOST) {
+            // the open stroke's moves while its input waits for the frames ask nothing of the
+            // canvas (they are put by for the next frame): taken now, never waiting out a frame's
+            // hold, unless input kept before them comes first
+            let for_frames = mail.kept.is_empty()
+                && match &input {
+                    Input::Moves(moves) => self.moves_for_frames(moves.iter().map(|m| m.id)),
+                    Input::Move(id, _) => self.moves_for_frames(std::iter::once(*id)),
+                    // (as its lift, which leaves the stroke's end to the next frame too)
+                    Input::Up(id, _) => self.lift_for_frames(*id),
+                    _ => false,
+                };
+            if !for_frames && !self.shared.free_soon(WAIT_MOST) {
                 // (a stroke's input kept: the frame that shows it is late from now, as the log's
                 // pace of the drawing counts it)
                 if matches!(input, Input::Down(..) | Input::Moves(_) | Input::Move(..) | Input::Up(..)) {
@@ -173,7 +201,10 @@ impl CanvasSession {
     fn run_input(&self, input: Input) -> Vec<TouchCommand> {
         // strokes that come out oddly, and the gestures recognised, for the log
         crate::odd_strokes::see(&input);
-        let out = self.run_input_now(input);
+        // (a stroke's end left to the frames and taken by one since is told first)
+        let tick = if let Input::Tick(ms) = &input { Some(*ms) } else { None };
+        let mut out = self.lift_told(tick, matches!(input, Input::Move(..) | Input::Moves(_)));
+        out.extend(self.run_input_now(input));
         crate::trail::note_gestures(&out);
         out
     }

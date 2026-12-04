@@ -360,7 +360,7 @@ impl CanvasSession {
     /// Strokes from now on follow the drawing guide (if it is on) even where drawing assist is
     /// off, until this is turned off again: □ + Touch or □ + Pen set to assisted drawing.
     pub fn set_stroke_assist(&self, on: bool) {
-        self.shared.lock().force_assist = on;
+        self.shared.set_in_turn(crate::Set::Assist(on));
     }
 
     /// Drawing assist on the current layer (a mask's layer, for a mask): strokes on it follow the
