@@ -203,6 +203,62 @@ fn restricted_mode_keeps_plugins_from_outside_the_app_from_running_and_lets_the_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A plugin the app comes with, kept from an earlier build's file of the same version (Brush extras
+/// 1.0.1 came with two builds, its code changed between them), is the app's own after an update:
+/// the app's file takes its place, what was set on it is kept, Restricted mode doesn't hold it, and
+/// Restricted mode turns off and on again.
+#[test]
+fn a_plugin_the_app_comes_with_kept_from_an_earlier_build_s_file_of_its_version_is_the_app_s_own() {
+    let dir = store("same-version");
+    let name = "brush-extras";
+    let (_, bytes) = crate::bundled::BUNDLED.iter().find(|(n, _)| *n == name).unwrap();
+    let package = crate::plugin_file::read_package(bytes).unwrap();
+    let id = package.manifest.id.clone();
+    // the earlier build's file: its version, other contents
+    let mut manifest: Value = serde_json::from_slice(package.manifest_text()).unwrap();
+    let said = manifest["description"].as_str().unwrap().to_owned();
+    manifest["description"] = json!(format!("{said} An earlier build."));
+    let code = package.file(crate::plugin_run::MODULE).unwrap();
+    let earlier = crate::plugin_file::tests::pack(&manifest, &[(crate::plugin_run::MODULE, code)]);
+    assert_eq!(crate::plugin_file::read_package(&earlier).unwrap().manifest.version, package.manifest.version);
+    let shipped_then: Vec<(&str, &[u8])> =
+        crate::bundled::BUNDLED.iter().map(|(n, b)| (*n, if *n == name { earlier.as_slice() } else { *b })).collect();
+    // the earlier build: Restricted mode on (decided with nothing from outside), Brush extras on,
+    // one of its features on
+    let before = Plugins::shipping(Some(PathBuf::from(&dir)), &shipped_then);
+    assert!(before.restricted());
+    assert!(before.set_on(id.clone(), true));
+    let feature = card(&before, &id).features.first().map(|f| f.control.key.clone()).expect("a feature");
+    assert!(before.set_switch(feature.clone(), true));
+    let shown = card(&before, &id);
+    assert!(shown.on && shown.problem.is_none(), "{:?}", shown.problem);
+    let lines = before.kept_lines();
+    drop(before);
+    // this build: the app's own file, under the same version
+    let after = Plugins::shipping(Some(PathBuf::from(&dir)), crate::bundled::BUNDLED);
+    for line in &lines {
+        let (key, value) = line.split_once(' ').unwrap();
+        after.read_kept(key.into(), value.into());
+    }
+    let shown = card(&after, &id);
+    assert!(shown.on && shown.problem.is_none(), "held as from outside the app: {:?}", shown.problem);
+    assert_eq!(shown.description, said, "the app's file in its place");
+    assert!(shown.features.iter().any(|f| f.control.key == feature && f.control.on), "what was set is kept");
+    assert!(!v2::community(&after.listed(), &id));
+    // (started as the app starts them, once what was kept is read back)
+    assert!(after.hooks().is_on(&id), "it runs");
+    // and Restricted mode turns off, and on again, Brush extras running throughout
+    assert!(after.restricted());
+    assert!(after.set_restricted(false));
+    assert!(!after.restricted());
+    assert!(!Plugins::with_bundled(dir.clone()).restricted(), "off is kept for the next start");
+    assert!(after.set_restricted(true));
+    assert!(after.restricted() && after.hooks().is_on(&id));
+    assert!(card(&after, &id).problem.is_none());
+    drop(after);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_install_that_already_had_imported_plugins_finds_restricted_mode_off() {
     let dir = store("migrate");

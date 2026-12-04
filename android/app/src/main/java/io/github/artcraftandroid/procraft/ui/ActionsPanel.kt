@@ -142,6 +142,8 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
     val scope = rememberCoroutineScope()
     var dialog by remember { mutableStateOf<Pair<String, String>?>(null) }
     var exportingVideo by remember { mutableStateOf(false) }
+    // the plugin whose Remove was tapped on the Plugins page, while it is asked about
+    var removingPlugin by remember { mutableStateOf<PluginInfo?>(null) }
     fun shareVideo(seconds: Int?) {
         exportingVideo = false
         if (vm.timeLapseFrames() == 0) {
@@ -369,7 +371,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                     return@Column
                 }
                 if (shown == ActionsPage.PLUGINS) {
-                    PluginsPage(vm) { page = ActionsPage.TABS }
+                    PluginsPage(vm, onRemove = { removingPlugin = it }) { page = ActionsPage.TABS }
                     return@Column
                 }
                 if (shown == ActionsPage.PEN_BUTTONS) {
@@ -467,6 +469,22 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         onAction = { vm.answerPurge(true) },
         icon = PcIcons.AlertQuestion,
         cancel = "Don't Purge",
+    )
+    // asked from the Plugins page, over the whole screen as the panel's other alerts are (one placed
+    // in the page's scrolled cards was centred on its card, partly off the screen: on some devices
+    // it never showed, and the next tap cancelled it unseen)
+    RestrictedOffAlert(vm)
+    Alert(
+        removingPlugin,
+        title = { "Remove this plugin?" },
+        message = { "“${it.name}” goes, and its settings with it." },
+        action = "Remove",
+        icon = PcIcons.Trash,
+        onCancel = { removingPlugin = null },
+        onAction = {
+            removingPlugin = null
+            vm.removePlugin(it)
+        },
     )
     PdfQualityAlert(pdfAsking != null, onCancel = { pdfAsking = null }) { quality ->
         pdfAsking?.let { share(it, quality.jpeg) }
@@ -656,7 +674,7 @@ private fun PenButtonsPage(vm: CanvasViewModel, onBack: () -> Unit) {
  * it was; let go over another card, it takes that one's place. Remove asks first.
  */
 @Composable
-private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
+private fun PluginsPage(vm: CanvasViewModel, onRemove: (PluginInfo) -> Unit, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     androidx.compose.runtime.LaunchedEffect(Unit) { vm.readPlugins() }
     val importer = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
@@ -672,8 +690,6 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
         }
     }
     val shown = vm.pluginList
-    // the plugin whose Remove was tapped, while it is asked about
-    var removing by remember { mutableStateOf<PluginInfo?>(null) }
     // a card held and dragged: whose, where the finger is and where on the card it took hold
     var dragged by remember { mutableStateOf<String?>(null) }
     var dragAt by remember { mutableStateOf(Offset.Zero) }
@@ -741,7 +757,7 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
                             }
                         }
                     },
-                    onRemove = { removing = plugin },
+                    onRemove = { onRemove(plugin) },
                 )
             }
         }
@@ -760,18 +776,6 @@ private fun PluginsPage(vm: CanvasViewModel, onBack: () -> Unit) {
             }
         }
     }
-    Alert(
-        removing,
-        title = { "Remove this plugin?" },
-        message = { "“${it.name}” goes, and its settings with it." },
-        action = "Remove",
-        icon = PcIcons.Trash,
-        onCancel = { removing = null },
-        onAction = {
-            removing = null
-            vm.removePlugin(it)
-        },
-    )
 }
 
 /** Restricted mode at the top of the Plugins page: while it's on, plugins from outside the app don't run. Turning it off asks first. */
@@ -792,6 +796,11 @@ private fun RestrictedModeCard(vm: CanvasViewModel) {
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
         )
     }
+}
+
+/** Restricted mode being turned off ([CanvasViewModel.askingRestrictedOff]): what plugins from outside may do, asked first. */
+@Composable
+private fun RestrictedOffAlert(vm: CanvasViewModel) {
     Alert(
         if (vm.askingRestrictedOff) Unit else null,
         title = { "Turn off Restricted mode?" },

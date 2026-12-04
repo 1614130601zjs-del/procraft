@@ -1252,8 +1252,9 @@ impl Plugins {
 
     /// Adds each of `files`, which the app comes with, the first time it comes with it: as if
     /// imported, but off, and from then on like any other plugin. One the store holds older takes
-    /// the newer file, as an import of it would, keeping what was set. It is written down that each
-    /// was added, before it is, so one removed since stays removed.
+    /// the newer file, as an import of it would, keeping what was set, and so does one of the same
+    /// version kept from another file (an earlier build's). It is written down that each was added,
+    /// before it is, so one removed since stays removed.
     pub(crate) fn add_bundled(&self, files: &[(&str, &[u8])]) {
         let Some(store) = &self.store else { return };
         // each to take in, and whether it is new
@@ -1278,8 +1279,14 @@ impl Plugins {
                 let take = match kept {
                     // removed since it was added
                     None => !noted,
-                    // taken again only if this one is newer
-                    Some(kept) => plugin_file::version_is_older(kept, &manifest.version),
+                    // taken again if this one is newer; or, of the same version, if what is kept is
+                    // another file than this (an earlier build of the app came with another file
+                    // under that version): otherwise it would count as from outside the app, held
+                    // by Restricted mode
+                    Some(kept) => {
+                        plugin_file::version_is_older(kept, &manifest.version)
+                            || (kept == manifest.version && v2::community(&list, &manifest.id))
+                    }
                 };
                 if take {
                     taking.push((*name, *bytes, manifest.id, kept.is_none()));

@@ -132,7 +132,13 @@ fn the_app_s_own_plugin_is_known_by_what_its_file_holds_and_nothing_else() {
     assert_eq!((shown.on, shown.problem.as_deref()), (false, Some(v2::RESTRICTED_NOTE)));
     assert!(!plugins.set_on(id.clone(), true));
     assert_eq!(segments(&plugins), None);
-    // and after a restart too
+    // after a restart the app's own file takes the changed copy's place. On each start the app
+    // takes a kept file of its plugin's version that isn't its own file (`Plugins::add_bundled`): an
+    // earlier build may have come with another file under that version (Brush extras 1.0.1 did),
+    // and kept, that file would count as from outside the app, so Restricted mode couldn't be turned
+    // off. The app can't tell that file from a changed copy, so a changed copy is replaced the same
+    // way: it never runs with Restricted mode on, and what was set on the plugin is kept.
+    let said = plugin_file::read_package(shipped("radial-segments")).unwrap().manifest.description;
     let lines = plugins.kept_lines();
     drop(plugins);
     let next = Plugins::with_bundled(dir.clone());
@@ -140,12 +146,20 @@ fn the_app_s_own_plugin_is_known_by_what_its_file_holds_and_nothing_else() {
         let (key, value) = line.split_once(' ').unwrap();
         next.read_kept(key.into(), value.into());
     }
-    assert_eq!(segments(&next), None, "a changed copy ran after a restart with Restricted mode on");
-    // the app's own file back: its own again, running
+    let shown = card(&next, &id).unwrap();
+    assert_eq!(
+        (shown.problem.as_deref(), shown.description.as_str()),
+        (None, said.as_str()),
+        "the app's file in its place"
+    );
+    assert!(!v2::community(&next.listed(), &id));
+    assert_eq!(segments(&next), Some(8), "on, as it was set, and the app's own");
+    // the app's own file imported again: still its own, running
     assert_eq!(next.install(shipped("radial-segments").to_vec()), None);
     assert!(next.set_on(id.clone(), true));
     assert_eq!(segments(&next), Some(8));
-    // the kept manifest changed in the folder (its files as listed): from elsewhere on the next start
+    // the kept manifest changed in the folder (its files as listed): on the next start the app's own
+    // file takes its place in the same way, so the change never runs with Restricted mode on
     let version = card(&next, &id).unwrap().version;
     drop(next);
     let manifest = PathBuf::from(&dir).join(&id).join(&version).join(crate::plugin_v2::MANIFEST);
@@ -155,9 +169,14 @@ fn the_app_s_own_plugin_is_known_by_what_its_file_holds_and_nothing_else() {
     let after = Plugins::with_bundled(dir.clone());
     after.read_kept(format!("{id}.on"), "true".into());
     let shown = card(&after, &id).expect("still kept");
-    assert_eq!(shown.problem.as_deref(), Some(v2::RESTRICTED_NOTE));
-    assert_eq!(segments(&after), None);
-    // with Restricted mode off it runs, as any plugin from elsewhere then does
+    assert_eq!(
+        (shown.problem.as_deref(), shown.description.as_str()),
+        (None, said.as_str()),
+        "the app's file in its place"
+    );
+    assert!(!v2::community(&after.listed(), &id));
+    assert_eq!(segments(&after), Some(8));
+    // and with Restricted mode off it runs too
     assert!(after.set_restricted(false));
     assert!(after.set_on(id.clone(), true));
     assert_eq!(segments(&after), Some(8));
