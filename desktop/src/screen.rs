@@ -48,6 +48,9 @@ pub struct Screen {
     after_frame: crate::interface_pass::AfterFrame,
     /// The frames the window's surface gave no picture for, in a row (see `window_watch`).
     surface_misses: crate::window_watch::SurfaceMisses,
+    /// The surface's picture asked for ahead of the frame drawn into it (see
+    /// [`Screen::ask_picture`]), or why it gave none.
+    held: Option<wgpu::CurrentSurfaceTexture>,
     /// The surface found at another size than the window's, told in the log at most so often.
     size_told: crate::window_watch::LogBudget,
 }
@@ -105,6 +108,12 @@ const SURFACE_RETRY: Duration = Duration::from_millis(100);
 /// How soon a frame whose interface couldn't go up to the GPU is drawn again, once the app has let
 /// go of what it keeps.
 const MISSED_RETRY: Duration = Duration::from_millis(50);
+
+/// Whether a surface shown this way keeps the frames handed to it in a queue, showing one each
+/// refresh.
+fn queues(mode: wgpu::PresentMode) -> bool {
+    matches!(mode, wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed)
+}
 
 /// A window of no size is minimised: nothing shows until it has one.
 fn is_minimised(size: winit::dpi::PhysicalSize<u32>) -> bool {
@@ -229,6 +238,7 @@ impl Screen {
             misses: crate::interface_pass::Misses::default(),
             after_frame: crate::interface_pass::AfterFrame::Fine,
             surface_misses: crate::window_watch::SurfaceMisses::default(),
+            held: None,
             size_told: crate::window_watch::LogBudget::new(10, Duration::from_secs(60)),
         })
     }
@@ -285,6 +295,8 @@ impl Screen {
 
     /// The window is `width` × `height` pixels now.
     pub fn resize(&mut self, width: u32, height: u32) {
+        // (a picture held is the surface's as it was, and it is set up only with none out)
+        self.held = None;
         if width == 0 || height == 0 || self.gl_busy() {
             // minimised: nothing is shown until it comes back (on OpenGL while the pipelines are
             // made, the next frame after them sets it up)
@@ -371,6 +383,33 @@ impl Screen {
         }
     }
 
+    /// Whether the screen shows every frame handed to it in turn, one each refresh, those not yet
+    /// shown waiting in a queue (see [`crate::frame_pace`]); where it can, it shows the newest and
+    /// drops the others.
+    pub fn queues_frames(&self) -> bool {
+        self.config.as_ref().is_some_and(|c| queues(c.present_mode))
+    }
+
+    /// Whether the next frame's picture is held, asked for ahead of it.
+    pub fn holds_picture(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Asks for the picture the next frame is drawn into ahead of the frame, where the screen
+    /// queues frames: it is handed out once the screen is far enough through those before, so the
+    /// wait comes before the frame takes its input, not between the input and its drawing. False
+    /// if none was asked for (the surface to be set up first: the frame sees to it and asks).
+    pub fn ask_picture(&mut self) -> bool {
+        let window = self.window.inner_size();
+        if self.held.is_some() || needs_set_up(self.config.as_ref().map(|c| (c.width, c.height)), window) {
+            return false;
+        }
+        let asked = Instant::now();
+        self.held = Some(self.surface.get_current_texture());
+        crate::frame_parts::part("waiting for the GPU", asked);
+        true
+    }
+
     /// Draws the canvas (if an artwork is open) and the interface over it, and shows them. Returns
     /// how soon another frame is wanted, if one is (the interface can ask for one later, as a hold
     /// waits).
@@ -424,9 +463,16 @@ impl Screen {
         let size = (config.width, config.height);
         let (format, screen) = (config.format, screen_profile(config));
         // handed out once the GPU is far enough through the frames before: a wait here is the GPU's
-        let asked = Instant::now();
-        let picture = self.surface.get_current_texture();
-        crate::frame_parts::part("waiting for the GPU", asked);
+        // (asked for ahead of the frame where the screen queues them)
+        let picture = match self.held.take() {
+            Some(held) => held,
+            None => {
+                let asked = Instant::now();
+                let picture = self.surface.get_current_texture();
+                crate::frame_parts::part("waiting for the GPU", asked);
+                picture
+            }
+        };
         let frame = match crate::window_watch::picture(picture) {
             Ok(frame) => frame,
             // drawn again whatever the surface said, soon, then less often while it says it: on a
