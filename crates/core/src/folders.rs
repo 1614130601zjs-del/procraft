@@ -31,6 +31,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use craft_plugin_host::documents::Naming;
+
 use crate::CanvasSession;
 use crate::gallery::ArtworkStore;
 use crate::hooks::Hooks;
@@ -41,7 +43,7 @@ use crate::plugins::Plugins;
 pub(crate) const PACKAGE_EXTENSION: &str = "procraft";
 /// The extensions of the packages brought in from there: the app's own, and the layered package
 /// the app also reads.
-const BROUGHT_EXTENSIONS: [&str; 2] = [PACKAGE_EXTENSION, procraft_engine::native::EXTENSION];
+pub(crate) const BROUGHT_EXTENSIONS: [&str; 2] = [PACKAGE_EXTENSION, procraft_engine::native::EXTENSION];
 /// What the apps say, once, when a plugin's folder can't be reached, until it can be again.
 pub const FOLDER_UNREACHABLE: &str =
     "A plugin's folder can't be reached. Pick the folder again on the plugin's card to keep using it.";
@@ -165,6 +167,22 @@ impl ArtworkKey {
             None => Stamp::of_artwork(dir).map(ArtworkKey::Saved),
         }
     }
+
+    /// As text, a version 2 plugin's revision of the artwork: the count, or the file's size and
+    /// time (`size:ns`), as version 1's notes have them (`artwork_changes`, or `artwork_size` and
+    /// `artwork_modified_ns`).
+    fn text(self) -> String {
+        match self {
+            ArtworkKey::Changes(n) => n.to_string(),
+            ArtworkKey::Saved(s) => format!("{}:{}", s.size, s.modified),
+        }
+    }
+}
+
+/// What the artwork in `dir` holds, as text (see `ArtworkKey::text`): another whenever a save
+/// changed what it holds. None while it has no file.
+pub(crate) fn revision_of(dir: &Path) -> Option<String> {
+    ArtworkKey::of(dir).map(ArtworkKey::text)
 }
 
 /// What the app last knew of one of a folder's files.
@@ -314,7 +332,7 @@ fn named_after(file: &str, base: &str, sep: &str, ext: &str) -> bool {
 }
 
 /// The artwork in `dir`'s name, as its file says.
-fn artwork_name(dir: &Path) -> String {
+pub(crate) fn artwork_name(dir: &Path) -> String {
     let json: Option<serde_json::Value> =
         std::fs::read(dir.join("artwork.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     json.as_ref()
@@ -324,7 +342,7 @@ fn artwork_name(dir: &Path) -> String {
         .to_owned()
 }
 
-fn folder_name(dir: &Path) -> String {
+pub(crate) fn folder_name(dir: &Path) -> String {
     dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
@@ -457,6 +475,11 @@ pub(crate) struct Folders {
     /// Held through each piece of work on a folder, one at a time.
     working: Mutex<()>,
     told: Mutex<Told>,
+    /// The gallery's folder, as it was last shown (or, before that, as an artwork saved there
+    /// says), for version 2 plugins reaching the artworks.
+    gallery: Mutex<Option<PathBuf>>,
+    /// What version 2 plugins brought into the gallery since it was last read again.
+    brought: Mutex<FolderBroughtIn>,
 }
 
 impl std::fmt::Debug for Folders {
@@ -482,7 +505,43 @@ impl Folders {
             ready: Condvar::new(),
             working: Mutex::new(()),
             told: Mutex::new(Told::default()),
+            gallery: Mutex::new(None),
+            brought: Mutex::new(FolderBroughtIn::default()),
         })
+    }
+
+    /// What makes packages of artworks (Share's, or a test's).
+    pub(crate) fn maker(&self) -> Arc<dyn MakesPackages> {
+        locked(&self.maker).clone()
+    }
+
+    /// The gallery shown is kept in `root`.
+    pub(crate) fn note_gallery(&self, root: PathBuf) {
+        *locked(&self.gallery) = Some(root);
+    }
+
+    /// An artwork was saved in `dir`: its gallery's folder, if none is known yet.
+    pub(crate) fn note_saved(&self, dir: &Path) {
+        let mut gallery = locked(&self.gallery);
+        if gallery.is_none() {
+            *gallery = crate::gallery::root_of(dir);
+        }
+    }
+
+    /// The gallery's folder, if it is known.
+    pub(crate) fn gallery(&self) -> Option<PathBuf> {
+        locked(&self.gallery).clone()
+    }
+
+    /// A version 2 plugin brought an artwork into the gallery: new (`added`), in another's place
+    /// (`updated`) or beside one (`copies`).
+    pub(crate) fn note_brought(&self, change: impl FnOnce(&mut FolderBroughtIn)) {
+        change(&mut locked(&self.brought));
+    }
+
+    /// What version 2 plugins brought in since this was last asked.
+    pub(crate) fn take_brought(&self) -> FolderBroughtIn {
+        std::mem::take(&mut *locked(&self.brought))
     }
 
     /// The app's way into folders, if it gave one.
@@ -567,7 +626,8 @@ impl Folders {
     /// artworks in once its saves stop for a while. With none on the hook, nothing: not even a
     /// plugin asked (which folder is asked when the work is done, on a thread of its own).
     pub(crate) fn artwork_saved(self: &Arc<Self>, session: Weak<CanvasSession>, dir: &Path) {
-        if !self.hooks.listens(Hook::ArtworkSaved) {
+        // (for a version 1 plugin on the hook: version 2's do their own work)
+        if !self.hooks.has(Hook::ArtworkSaved) {
             return;
         }
         let timing = *locked(&self.timing);
@@ -608,7 +668,8 @@ impl Folders {
     /// The time-lapse video at `path`, of the artwork named `name`, was exported: copied to the
     /// folder a plugin puts them in, if one does. False if none does.
     pub(crate) fn video_exported(self: &Arc<Self>, path: &Path, name: &str) -> bool {
-        if !self.hooks.listens(Hook::VideoExported) {
+        // (for a version 1 plugin on the hook: version 2's do their own work)
+        if !self.hooks.has(Hook::VideoExported) {
             return false;
         }
         let Some(target) = self.target(Hook::VideoExported) else { return false };
@@ -831,7 +892,7 @@ impl Folders {
     /// the module's words). A long call.
     pub(crate) fn gallery_opened(&self, store: &ArtworkStore) -> FolderBroughtIn {
         let mut brought = FolderBroughtIn::default();
-        if self.hooks.listens(Hook::GalleryOpened)
+        if self.hooks.has(Hook::GalleryOpened)
             && let Some(target) = self.target(Hook::GalleryOpened)
             && let Some((access, work)) = self.ways()
         {
@@ -1016,7 +1077,7 @@ fn follow_renames(records: &mut Records, listing: &[FolderEntry], packages: &[&F
 }
 
 /// The artwork whose folder is named `id` in the gallery at `root`, or in one of its stacks.
-fn find_artwork(root: &Path, id: &str) -> Option<PathBuf> {
+pub(crate) fn find_artwork(root: &Path, id: &str) -> Option<PathBuf> {
     if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
         return None;
     }
@@ -1042,18 +1103,47 @@ pub(crate) fn opened(dir: &Path, session: Weak<CanvasSession>) {
 }
 
 /// Whether the artwork in `dir` is open: kept saved there by a session that is still on.
-fn is_open(dir: &Path) -> bool {
-    locked(&OPEN).iter().any(|(d, s)| d == dir && s.upgrade().is_some_and(|s| !s.closed()))
+pub(crate) fn is_open(dir: &Path) -> bool {
+    session_of(dir).is_some()
+}
+
+/// The session the artwork in `dir` is open as, while it is still on.
+pub(crate) fn session_of(dir: &Path) -> Option<Arc<CanvasSession>> {
+    locked(&OPEN).iter().filter(|(d, _)| d == dir).find_map(|(_, s)| s.upgrade().filter(|s| !s.closed()))
+}
+
+/// The folder `session` keeps its artwork saved in, while it is on.
+pub(crate) fn dir_of(session: &Arc<CanvasSession>) -> Option<PathBuf> {
+    locked(&OPEN).iter().find(|(_, s)| s.upgrade().is_some_and(|s| Arc::ptr_eq(&s, session))).map(|(d, _)| d.clone())
+}
+
+/// The folder of the artwork named `id` that is open, if one is.
+pub(crate) fn open_dir_named(id: &str) -> Option<PathBuf> {
+    locked(&OPEN)
+        .iter()
+        .find(|(d, s)| folder_name(d) == id && s.upgrade().is_some_and(|s| !s.closed()))
+        .map(|(d, _)| d.clone())
 }
 
 /// The package at `source` brought into the gallery `store` as a new artwork in `into` (the
 /// gallery's folder or a stack's), named as it says (with `copy` after its name, if given): its
 /// folder, or why not (none then left half made).
 fn bring_package(store: &ArtworkStore, source: &Path, into: &Path, copy: Option<&str>) -> Result<PathBuf, String> {
+    let naming = copy.map_or(Naming::AsItCame, Naming::Suffixed);
+    bring_package_named(store, source, into, naming)
+}
+
+/// The package at `source` brought in as [`bring_package`] brings it, named so.
+pub(crate) fn bring_package_named(
+    store: &ArtworkStore,
+    source: &Path,
+    into: &Path,
+    naming: Naming<'_>,
+) -> Result<PathBuf, String> {
     let folder = (into != Path::new(&store.root())).then(|| into.to_string_lossy().into_owned());
     let dir = PathBuf::from(store.new_folder(folder));
     let importing = crate::gallery::Importing::begin(&dir);
-    match import_package(source, &dir, copy) {
+    match import_package(source, &dir, naming) {
         Ok(()) => {
             importing.done();
             Ok(dir)
@@ -1068,12 +1158,18 @@ fn bring_package(store: &ArtworkStore, source: &Path, into: &Path, copy: Option<
 /// The layered package at `source` made into the artwork folder `dir`, as the gallery's Import makes
 /// it: its layers and settings, its time-lapse's videos as they are (when their frames can be
 /// counted), and its preview as the thumbnail until it is opened.
-fn import_package(source: &Path, dir: &Path, copy: Option<&str>) -> Result<(), String> {
+fn import_package(source: &Path, dir: &Path, naming: Naming<'_>) -> Result<(), String> {
     let path = source.to_string_lossy().into_owned();
     let s = CanvasSession::open_package(path.clone()).map_err(|e| e.to_string())?;
-    if let Some(copy) = copy {
-        let name = s.name();
-        s.set_name(format!("{name} ({copy})"));
+    match naming {
+        Naming::AsItCame => {}
+        Naming::Named(name) => {
+            s.set_name(name.to_owned());
+        }
+        Naming::Suffixed(copy) => {
+            let name = s.name();
+            s.set_name(format!("{name} ({copy})"));
+        }
     }
     let at = dir.to_string_lossy().into_owned();
     s.save(at.clone()).map_err(|e| e.to_string())?;
@@ -1233,4 +1329,4 @@ impl FolderAccess for PlainFolderAccess {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -53,6 +53,9 @@ pub(crate) const MOST_REPLY: usize = 64 << 20;
 const MOST_WAITING: usize = 1024;
 /// The most pixels one read or write moves.
 const MOST_PIXELS: u64 = 4096 * 4096;
+/// The folder in a plugin's own where the files events hand it are put (`export.done`'s), emptied
+/// as it starts.
+pub(crate) const EXPORTS: &str = "exports";
 
 /// Whether `bytes` is a module a version 2 plugin can be: valid, importing only the interface's
 /// functions with their types (under any of its names), and exporting what it must. Nothing in it
@@ -81,6 +84,7 @@ pub(crate) const TOLD: &[PluginEvent] = &[
     PluginEvent::ToolChange,
     PluginEvent::ExportDone,
     PluginEvent::GalleryOpen,
+    PluginEvent::DocumentClose,
 ];
 
 /// A command a plugin added (`commands.register`): run by name, `<plugin id>:<name>`.
@@ -179,6 +183,10 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl HostShared {
     pub(crate) fn new(id: String, version: String, store: Option<PathBuf>, plugins: Weak<Plugins>) -> Arc<HostShared> {
         let kept = crate::plugin_api::Kept::read(store.as_deref(), &id);
+        // what earlier runs' events handed it and it left (`export.done`'s files) goes
+        if let Some(store) = &store {
+            let _ = std::fs::remove_dir_all(crate::plugin_api::data_folder(store, &id).join(EXPORTS));
+        }
         Arc::new(HostShared {
             id,
             version,
@@ -199,7 +207,6 @@ impl HostShared {
 
     /// Whether it started, and has no message waiting or on: what it does as it starts, or for
     /// what was posted to it, is done.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn idle(&self) -> bool {
         // what is on and what waits, read together under the queue's lock: the plugin's thread
         // takes a message and says it is on it under that lock, so a message taken between reading
@@ -288,6 +295,12 @@ impl HostShared {
         id
     }
 
+    /// Whether a timer of its waits.
+    #[cfg(test)]
+    pub(crate) fn timers_waiting(&self) -> bool {
+        !locked(&self.queue).timers.is_empty()
+    }
+
     pub(crate) fn cancel_timer(&self, id: u64) -> bool {
         let mut queue = locked(&self.queue);
         let before = queue.timers.len();
@@ -374,6 +387,11 @@ impl HostState {
         self.waited += waited;
         self.step = Some(step);
         Some(session)
+    }
+
+    /// `time` the app spent on a call's own work, not counted against the message's time.
+    pub(crate) fn not_counted(&mut self, time: Duration) {
+        self.waited += time;
     }
 
     /// The artwork open, to read.

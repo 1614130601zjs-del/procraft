@@ -590,6 +590,9 @@ pub struct SliderLook {
 /// The most bytes of a picture a file control keeps (interface 11).
 pub(crate) const MOST_PICTURE: usize = 32 << 20;
 
+/// The longest the gallery opening waits for what version 2 plugins bring in as it opens.
+const MOST_GALLERY_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Whether `slider` holds whole numbers: kept as one where what it is kept as matters.
 #[uniffi::export]
 pub fn plugin_slider_whole(slider: PluginSlider) -> bool {
@@ -1088,6 +1091,9 @@ pub struct Plugins {
     restricted: std::sync::atomic::AtomicBool,
     /// Safe mode's state.
     safe: Mutex<v2::SafeMode>,
+    /// How much sooner plugins' timers come in a test's app (1: as asked, 0: at once).
+    #[cfg(test)]
+    timer_scale: Mutex<f64>,
 }
 
 /// A plugin's panel open: whose, what it shows, and the copy of its code its touches go to (under a
@@ -1196,6 +1202,8 @@ impl Plugins {
             v2_panel: Mutex::new(None),
             restricted: std::sync::atomic::AtomicBool::new(restricted),
             safe: Mutex::new(safe),
+            #[cfg(test)]
+            timer_scale: Mutex::new(1.0),
         });
         {
             let mut list = plugins.listed();
@@ -1207,6 +1215,17 @@ impl Plugins {
     /// The folders plugins name (interface 22).
     pub(crate) fn folders(&self) -> Arc<crate::folders::Folders> {
         Arc::clone(&self.folders)
+    }
+
+    /// Plugins' timers come `scale` times as soon (0: at once, the least a timer waits).
+    #[cfg(test)]
+    pub(crate) fn scale_timers(&self, scale: f64) {
+        *self.timer_scale.lock().unwrap_or_else(|e| e.into_inner()) = scale;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timer_scale(&self) -> f64 {
+        *self.timer_scale.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The folder picked for plugin `id`'s control `at`: one of its `folder` controls, with one
@@ -2413,6 +2432,8 @@ impl Plugins {
             control.chosen = None;
             control.location = None;
             self.hooks.control(&id, at, 0.0);
+            let told = PluginControl::Folder { control: control.clone() };
+            self.tell_card_setting(&id, &told);
             self.folders.chosen_again();
             return true;
         }
@@ -2464,6 +2485,9 @@ impl Plugins {
         control.chosen = Some(name);
         control.location = Some(location);
         self.hooks.control(&id, at, 1.0);
+        // a version 2 plugin's card: the plugin told
+        let told = PluginControl::Folder { control: control.clone() };
+        self.tell_card_setting(&id, &told);
         self.folders.chosen_again();
         true
     }
@@ -2481,16 +2505,30 @@ impl Plugins {
     /// comes as a copy beside it); and what to tell once of a folder that can't be reached. A long
     /// call, not for the main thread: with none on the hook, it does nothing.
     pub fn gallery_opened(&self, store: Arc<crate::gallery::ArtworkStore>) -> crate::folders::FolderBroughtIn {
-        self.hooks.post_v2(crate::plugin_host::PluginEvent::GalleryOpen, &serde_json::json!({}));
-        self.folders.gallery_opened(&store)
+        let event = crate::plugin_host::PluginEvent::GalleryOpen;
+        self.folders.note_gallery(PathBuf::from(store.root()));
+        let listening: Vec<_> =
+            self.hooks.v2_hosts().into_iter().filter(|host| host.events() & event.bit() != 0).collect();
+        self.hooks.post_v2(event, &serde_json::json!({}));
+        let mut brought = self.folders.gallery_opened(&store);
+        // what version 2 plugins bring in as it opens, waited for (at most so long: one that takes
+        // longer comes in at the next look)
+        let until = std::time::Instant::now() + MOST_GALLERY_WAIT;
+        while listening.iter().any(|host| !host.idle() && !host.stopping()) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let more = self.folders.take_brought();
+        brought.added += more.added;
+        brought.updated += more.updated;
+        brought.copies += more.copies;
+        brought
     }
 
     /// A time-lapse video of the artwork named `name` was exported to `path` (interface 22): copied
     /// to the folder a plugin on the `video_exported` hook names, before long, from a thread of its
     /// own. False if none names one (nothing to wait for then).
     pub fn video_exported(&self, path: String, name: String) -> bool {
-        let event = crate::plugin_host::PluginEvent::ExportDone;
-        self.hooks.post_v2(event, &serde_json::json!({ "kind": "video", "name": name }));
+        self.export_done("time-lapse", std::path::Path::new(&path), &name);
         self.folders.video_exported(std::path::Path::new(&path), &name)
     }
 

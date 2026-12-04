@@ -38,10 +38,16 @@ interface app {
     use types.{error};
 
     record info {
+        /// procraft, tooncraft, …
+        id: string,
         version: string,
         api: list<u32>,
         /// android, ios, windows, macos or linux.
         platform: string,
+        /// The app's word for its documents: artworks, projects.
+        documents: string,
+        /// The files gallery.import takes.
+        document-extensions: list<string>,
     }
 
     info: func() -> result<info, error>;
@@ -122,6 +128,49 @@ interface document {
     }
 
     info: func() -> result<info, error>;
+
+    /// Where a file goes or comes from: the plugin's own folder (no folder), or a granted one.
+    record place {
+        folder: option<string>,
+        path: string,
+    }
+
+    record exported {
+        /// Where it is now (in a granted folder: name, size, modified), or its bytes.
+        name: option<string>,
+        size: u64,
+        modified: option<s64>,
+        data: option<list<u8>>,
+        revision: string,
+        extension: string,
+    }
+
+    /// The document (the one open with none) written out as the app's own file, the file Share
+    /// makes: into `to`, or handed over. `busy` while something under way keeps it from it.
+    %export: func(document: option<string>, format: option<string>, to: option<place>) -> result<exported, error>;
+}
+
+interface gallery {
+    use types.{error};
+    use document.{place};
+
+    record entry {
+        document: string,
+        name: string,
+        file-name: string,
+        extension: string,
+        /// Another whenever what it holds changes: compared, never read.
+        revision: string,
+        open: bool,
+        stack: option<string>,
+        modified: s64,
+    }
+
+    /// Every document, the stacks' too, in the gallery's order (or the one named).
+    %list: func(document: option<string>) -> result<list<entry>, error>;
+    /// A file (in a place, or handed over and named) brought in: new, beside a document, or in its
+    /// place; named as it came, given a name, or with a suffix in brackets.
+    %import: func(%from: place, replace: option<string>, beside: option<string>, name: option<string>, suffix: option<string>) -> result<entry, error>;
 }
 
 interface layers {
@@ -249,8 +298,8 @@ interface settings {
 interface events {
     use types.{error};
 
-    /// stroke.end, layer.add, layer.change, document.open, document.save, colour.change,
-    /// tool.change.
+    /// stroke.end, layer.add, layer.change, document.open, document.save, document.close,
+    /// colour.change, tool.change, export.done, gallery.open (frame.change in apps with frames).
     subscribe: func(events: list<string>) -> result<_, error>;
     unsubscribe: func(events: list<string>) -> result<_, error>;
 }
@@ -281,6 +330,25 @@ interface files {
     %list: func(path: option<string>) -> result<list<entry>, error>;
     /// Asks the person for a file: the request's number; the file comes as a `picked` message.
     pick: func(accept: option<list<string>>) -> result<u64, error>;
+
+    record granted {
+        folder: string,
+        label: string,
+    }
+
+    record folder-file {
+        name: string,
+        size: u64,
+        modified: s64,
+    }
+
+    /// The folders granted to it (a `folder` control on its card grants one under its key).
+    folders: func() -> result<list<granted>, error>;
+    /// A file copied whole between its own folder and its granted ones (folder none: its own).
+    copy: func(from-folder: option<string>, from-path: string, to-folder: option<string>, to-path: string) -> result<folder-file, error>;
+    /// What it keeps of a granted folder, JSON; gone when another folder takes its place.
+    note: func(folder: string) -> result<option<string>, error>;
+    set-note: func(folder: string, note: option<string>) -> result<_, error>;
 }
 
 interface assets {

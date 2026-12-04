@@ -225,6 +225,41 @@ impl Plugins {
         }
     }
 
+    /// Something of `kind` was exported to `path`, of the artwork named `name`: each version 2
+    /// plugin subscribed told, with a copy of the file in its own folder (`exports/…`) for it to
+    /// take.
+    pub(crate) fn export_done(&self, kind: &str, path: &std::path::Path, name: &str) {
+        let event = crate::plugin_host::PluginEvent::ExportDone;
+        if !self.hooks.v2_listens(event) {
+            return;
+        }
+        static EXPORTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = EXPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ext =
+            path.extension().map(|e| e.to_string_lossy().to_lowercase()).filter(|e| crate::plugin_file::safe_path(e));
+        let ext = ext.unwrap_or_else(|| "bin".to_owned());
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let file = format!("{}/{}-{n}.{ext}", crate::plugin_host::EXPORTS, since.as_millis());
+        let fields = serde_json::json!({
+            "kind": kind,
+            "name": name,
+            "file_name": crate::project::export_file_name(name.to_owned(), false),
+            "extension": ext,
+        });
+        for host in self.hooks.v2_hosts().into_iter().filter(|h| h.events() & event.bit() != 0) {
+            let mut told = fields.clone();
+            let copied = self.store.as_deref().is_some_and(|store| {
+                let to = crate::plugin_api::data_folder(store, &host.id).join(&file);
+                let made = to.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok());
+                made && std::fs::copy(path, &to).map_err(|e| log::warn!("an export for a plugin: {e}")).is_ok()
+            });
+            if copied && let Some(told) = told.as_object_mut() {
+                told.insert("file".into(), serde_json::json!(file));
+            }
+            host.post_event(event, &told);
+        }
+    }
+
     /// The events the version 2 plugins subscribed to, gathered again.
     pub(crate) fn rehook_v2(&self) {
         self.hooks.v2_rehook();
@@ -338,7 +373,16 @@ impl Plugins {
                 {
                     let short = control.key.strip_prefix(id).and_then(|k| k.strip_prefix('.')).unwrap_or(&control.key);
                     let label = control.chosen.clone().unwrap_or_else(|| control.label.clone());
-                    grants.insert(short, craft_plugin_host::folders::Grant { location, label });
+                    let grant = craft_plugin_host::folders::Grant { location, label };
+                    // its notes where the app keeps what it notes of a card's folder (version 1's
+                    // too), gone when another folder is chosen
+                    match self.store.as_deref() {
+                        Some(store) => {
+                            let notes = crate::plugin_file::chosen_folder_paths(store, id, &control.key).2;
+                            grants.insert_noted(short, grant, notes);
+                        }
+                        None => grants.insert(short, grant),
+                    }
                 }
             }
         }

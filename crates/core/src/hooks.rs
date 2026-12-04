@@ -182,7 +182,8 @@ impl Hooks {
         at - before
     }
 
-    fn has(&self, hook: Hook) -> bool {
+    /// Whether a version 1 plugin (or a door) is on `hook`.
+    pub(crate) fn has(&self, hook: Hook) -> bool {
         self.hooked.load(Ordering::Relaxed) & hook.bit() != 0
     }
 
@@ -1411,6 +1412,9 @@ fn v2_event(hook: Hook) -> Option<crate::plugin_host::PluginEvent> {
     match hook {
         Hook::StrokeKept => Some(crate::plugin_host::PluginEvent::StrokeEnd),
         Hook::LayerAdded => Some(crate::plugin_host::PluginEvent::LayerAdd),
+        Hook::ArtworkSaved => Some(crate::plugin_host::PluginEvent::DocumentSave),
+        Hook::VideoExported => Some(crate::plugin_host::PluginEvent::ExportDone),
+        Hook::GalleryOpened => Some(crate::plugin_host::PluginEvent::GalleryOpen),
         _ => None,
     }
 }

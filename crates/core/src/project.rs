@@ -790,15 +790,22 @@ fn write_or_keep_changed(
     result
 }
 
+/// What a version 2 plugin is told of the artwork in `dir` saved (`document.save`): the app's id
+/// for it, as `gallery.list` gives it, and its name.
+pub(crate) fn document_saved(dir: &Path) -> serde_json::Value {
+    serde_json::json!({ "document": crate::folders::folder_name(dir), "name": crate::folders::artwork_name(dir) })
+}
+
 impl CanvasSession {
     /// The artwork was saved into `dir`: a plugin keeping artworks in a folder writes it there
     /// before long (interface 22). Nothing with none on that hook.
     fn folder_saved(&self, dir: &Path) {
         let folders = self.shared.folders.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(folders) = folders {
+            folders.note_saved(dir);
             folders.artwork_saved(self.me.clone(), dir);
         }
-        self.post_plugin_event(crate::plugin_host::PluginEvent::DocumentSave, || serde_json::json!({}));
+        self.post_plugin_event(crate::plugin_host::PluginEvent::DocumentSave, || document_saved(dir));
     }
 
     /// The artwork in `dir` was left, saved: what a plugin's folder waits for goes before long.
@@ -807,6 +814,11 @@ impl CanvasSession {
         if let Some(folders) = folders {
             folders.artwork_left(dir);
         }
+        let document = crate::folders::folder_name(dir);
+        self.post_plugin_event(
+            crate::plugin_host::PluginEvent::DocumentClose,
+            || serde_json::json!({ "document": document }),
+        );
     }
 
     /// Whether its canvas is there to read: made, on a GPU, and not let go.

@@ -196,3 +196,186 @@ looks {looks:?}"
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
 }
+
+/// A test's gallery and the folder its Storage folder keeps, with the folder watched and packages
+/// made on the CPU, for the plugins kept in `plugins`.
+struct FolderApp {
+    root: PathBuf,
+    store: Arc<crate::gallery::ArtworkStore>,
+    folder: PathBuf,
+}
+
+impl FolderApp {
+    fn new(name: &str) -> FolderApp {
+        let root = std::env::temp_dir().join(format!("procraft-moved-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("synced")).unwrap();
+        let store = crate::gallery::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        FolderApp { folder: root.join("synced"), store, root }
+    }
+
+    fn plugins_dir(&self) -> PathBuf {
+        self.root.join("plugins")
+    }
+
+    /// `plugins` given the folder's way in (watched) and packages made on the CPU, at once.
+    fn hand(
+        &self,
+        plugins: &Plugins,
+    ) -> (Arc<crate::folders::tests::Watched>, Arc<crate::folders::tests::CpuPackages>) {
+        use crate::folders::{FolderAccess, MakesPackages};
+        let access = Arc::new(crate::folders::tests::Watched::default());
+        plugins.use_folder_access(
+            Arc::clone(&access) as Arc<dyn FolderAccess>,
+            self.root.join("work").to_string_lossy().into_owned(),
+        );
+        let cpu = Arc::new(crate::folders::tests::CpuPackages::default());
+        plugins.folders().use_maker(Arc::clone(&cpu) as Arc<dyn MakesPackages>, crate::folders::tests::AT_ONCE);
+        plugins.folders().note_gallery(PathBuf::from(self.store.root()));
+        plugins.scale_timers(0.0);
+        (access, cpu)
+    }
+
+    /// A new artwork named `name`, its one layer all `colour` (or the artwork in `dir` saved over).
+    fn artwork(&self, dir: Option<&std::path::Path>, name: &str, colour: [u8; 4]) -> PathBuf {
+        let dir = dir.map_or_else(|| PathBuf::from(self.store.new_folder(None)), std::path::Path::to_path_buf);
+        let package = self.root.join("making.procraft");
+        std::fs::write(&package, crate::folders::tests::package_bytes(name, colour)).unwrap();
+        let s = crate::CanvasSession::open_package(package.to_string_lossy().into_owned()).unwrap();
+        s.save(dir.to_string_lossy().into_owned()).unwrap();
+        dir
+    }
+
+    /// The artwork in `dir` saved: `plugins` told as a session tells them, and their work done.
+    fn saved(&self, plugins: &Plugins, dir: &std::path::Path) {
+        plugins.folders().note_saved(dir);
+        plugins.folders().artwork_saved(std::sync::Weak::new(), dir);
+        let event = crate::plugin_host::PluginEvent::DocumentSave;
+        plugins.hooks().post_v2(event, &crate::project::document_saved(dir));
+        self.done(plugins);
+    }
+
+    fn done(&self, plugins: &Plugins) {
+        assert!(plugins.folders().wait_done(Duration::from_secs(20)));
+        crate::folders::tests::quiet(plugins);
+    }
+
+    fn video(&self, plugins: &Plugins, bytes: &[u8], name: &str) {
+        let video = self.root.join("lapse.mp4");
+        std::fs::write(&video, bytes).unwrap();
+        plugins.video_exported(video.to_string_lossy().into_owned(), name.to_owned());
+        self.done(plugins);
+    }
+
+    /// The folder's file `name` written as another device writes it, a few seconds on.
+    fn written_elsewhere(&self, name: &str, bytes: &[u8]) {
+        let path = self.folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for FolderApp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The Storage folder moved to version 2 and does the work itself: what someone set on version 1
+/// (on, its features, the folder picked) and what was noted of the folder come across, so nothing
+/// kept there is written again or brought in twice, and it goes on from there.
+#[test]
+fn storage_folder_on_version_2_goes_on_from_what_its_version_1_file_kept_and_noted() {
+    use crate::folders::tests::{ID, package_bytes, package_says};
+    let id = bundled_id("storage-folder");
+    assert_eq!(id, ID);
+    let app = FolderApp::new("folder-carry");
+    let plugins_dir = app.plugins_dir();
+    // the app before: version 1, on, its features on, a folder picked, and some work done
+    let old_file = version_1("storage-folder", "1.0.0");
+    let before_files = shipped_with_version_1("storage-folder", &old_file);
+    let before = Plugins::shipping(Some(plugins_dir.clone()), &as_files(&before_files));
+    assert_eq!(card(&before, &id).api, 0);
+    let location = app.folder.to_string_lossy().into_owned();
+    assert!(before.set_folder(format!("{id}.folder"), location.clone(), "Synced".to_owned()));
+    assert!(before.set_on(id.clone(), true));
+    for feature in ["keep_artworks", "keep_videos", "bring_in"] {
+        assert!(before.set_switch(format!("{id}.{feature}"), true));
+    }
+    let (_, _) = app.hand(&before);
+    let cat = app.artwork(None, "Cat", [1, 2, 3, 255]);
+    let dog = app.artwork(None, "Dog", [4, 5, 6, 255]);
+    app.saved(&before, &cat);
+    app.saved(&before, &dog);
+    app.video(&before, &[7; 32], "Cat");
+    app.written_elsewhere("Bird.procraft", &package_bytes("Bird", [8, 8, 8, 255]));
+    assert_eq!(before.gallery_opened(Arc::clone(&app.store)).added, 1);
+    let kept = ["Bird.procraft", "Cat time-lapse.mp4", "Cat.procraft", "Dog.procraft"];
+    assert_eq!(app.files(), kept);
+    let lines = before.kept_lines();
+    drop(before);
+    // the app now: its own version 2 file in the older one's place, what was set read back
+    let after = Plugins::shipping(Some(plugins_dir), crate::bundled::BUNDLED);
+    read_back(&after, &lines);
+    let shown = card(&after, &id);
+    assert_eq!(shown.api, 1);
+    assert!(shown.on && shown.problem.is_none(), "{shown:?}");
+    let folder = shown.top.iter().find_map(|c| match c {
+        PluginControl::Folder { control } => control.location.clone(),
+        _ => None,
+    });
+    assert_eq!(folder.as_deref(), Some(location.as_str()), "the folder picked comes across");
+    let (access, cpu) = app.hand(&after);
+    until("it runs", || after.hooks().v2_host(&id).is_some());
+    app.done(&after);
+    // told what its features need, as version 1 was put on their hooks
+    use crate::plugin_run::Hook;
+    let listens = [Hook::ArtworkSaved, Hook::VideoExported, Hook::GalleryOpened].map(|h| after.hooks().listens(h));
+    assert_eq!(listens, [true; 3]);
+    // nothing brought in again, nothing written again
+    assert_eq!(after.gallery_opened(Arc::clone(&app.store)), crate::folders::FolderBroughtIn::default());
+    app.saved(&after, &cat);
+    app.saved(&after, &dog);
+    let calls = |n: &std::sync::atomic::AtomicU32| n.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!((calls(&access.writes), calls(&access.reads)), (0, 0));
+    assert!(calls(&access.lists) >= 3, "it looked");
+    assert_eq!(app.files(), kept);
+    // and from there on: a change written over its own file, its video over its own, theirs in
+    app.artwork(Some(&dog), "Dog", [9, 9, 9, 255]);
+    app.saved(&after, &dog);
+    assert_eq!(cpu.made.load(std::sync::atomic::Ordering::Relaxed), 1);
+    app.video(&after, &[1; 16], "Cat");
+    assert_eq!(app.files(), kept, "the same files, written over");
+    assert_eq!(std::fs::read(app.folder.join("Cat time-lapse.mp4")).unwrap(), [1; 16]);
+    app.written_elsewhere("Cat.procraft", &package_bytes("Cat", [10, 20, 30, 255]));
+    let brought = after.gallery_opened(Arc::clone(&app.store));
+    assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
+    let names: Vec<String> = app
+        .store
+        .list(None)
+        .into_iter()
+        .filter_map(|e| match e {
+            crate::gallery::GalleryEntry::Artwork { artwork } => Some(artwork.name),
+            crate::gallery::GalleryEntry::Stack { .. } => None,
+        })
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["Bird", "Cat", "Dog"], "one of each");
+    assert_eq!(package_says(&std::fs::read(app.folder.join("Dog.procraft")).unwrap()).0, "Dog");
+    // its notes where version 1's were, in its own words now
+    let notes = crate::plugin_file::chosen_folder_paths(&app.plugins_dir(), &id, &format!("{id}.folder")).2;
+    let noted: serde_json::Value = serde_json::from_slice(&std::fs::read(notes).unwrap()).unwrap();
+    assert!(noted["files"]["Dog.procraft"]["revision"].is_string(), "{noted}");
+    drop(after);
+}

@@ -31,7 +31,10 @@ copied into each app (ProCraft: `crates/craft-plugin-host`) by its `tools/sync_c
 - `records`: the field records doors hand back and forth.
 - `events`: every event a plugin may subscribe to, its name and bit, the same in every app.
 - `folders`: folders a person grants a plugin (`Grants`, kept with it), the app's way into them
-  (`FolderAccess`; `PlainFolderAccess` on the desktop) and the `files.*` methods with a `folder`.
+  (`FolderAccess`; `PlainFolderAccess` on the desktop), the `files.*` methods with a `folder`,
+  each folder's notes (`files.note`), and `files.copy` between the plugin's own folder and those.
+- `documents`: the app's documents as a plugin reaches them (`DocumentAccess`): `gallery.list`,
+  `document.export` (the file Share makes, into a folder or handed over) and `gallery.import`.
 
 Nothing here names an app's document, interface or bindings.
 

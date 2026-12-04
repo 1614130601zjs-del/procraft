@@ -83,7 +83,7 @@ fn storage_path(store: &Path, id: &str) -> PathBuf {
     store.join(id).join(crate::plugin_v2::STORAGE)
 }
 
-fn data_folder(store: &Path, id: &str) -> PathBuf {
+pub(crate) fn data_folder(store: &Path, id: &str) -> PathBuf {
     store.join(id).join(crate::plugin_v2::DATA)
 }
 
@@ -201,11 +201,17 @@ pub(crate) use craft_plugin_host::text::{base64_decode as unbase64, base64_encod
 /// Runs `method` with `args` for the plugin `state` is.
 pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
     match method {
-        "app.info" => Ok(json!({
-            "version": crate::plugin_v2::APP_VERSION,
-            "api": [crate::plugin_v2::API],
-            "platform": std::env::consts::OS,
-        })),
+        "app.info" => {
+            let app = crate::plugin_v2::app();
+            Ok(json!({
+                "id": app.id,
+                "version": crate::plugin_v2::APP_VERSION,
+                "api": [crate::plugin_v2::API],
+                "platform": std::env::consts::OS,
+                "documents": app.documents,
+                "document_extensions": crate::folders::BROUGHT_EXTENSIONS,
+            }))
+        }
         "app.values" => {
             let registry = state.shared.registry();
             let values: Vec<Value> =
@@ -396,9 +402,13 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             Ok(json!(keys))
         }
         "files.read" | "files.write" | "files.list" | "files.rename" if arg(&args, "folder").is_some() => {
-            folder_call(state, method, &args)
+            not_counted(state, |state| folder_call(state, method, &args))
         }
-        "files.folders" => folder_call(state, method, &args),
+        "files.folders" | "files.note" | "files.set_note" => folder_call(state, method, &args),
+        "files.copy" => not_counted(state, |state| folder_call(state, method, &args)),
+        "gallery.list" | "document.export" | "gallery.import" => {
+            not_counted(state, |state| documents_call(state, method, &args))
+        }
         "files.read" => {
             let path = data_path(state, &args)?;
             let bytes =
@@ -442,7 +452,11 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
         }
         "timers.after" | "timers.every" => {
             let ms = number(&args, "ms")?;
-            let wait = Duration::from_secs_f64((ms / 1000.0).clamp(0.0, 86_400.0)).max(LEAST_TIMER);
+            let wait = Duration::from_secs_f64((ms / 1000.0).clamp(0.0, 86_400.0));
+            // (a test's app may run plugins' timers sooner)
+            #[cfg(test)]
+            let wait = state.shared.plugins.upgrade().map_or(wait, |p| wait.mul_f64(p.timer_scale()));
+            let wait = wait.max(LEAST_TIMER);
             let every = (method == "timers.every").then_some(wait);
             Ok(json!({ "timer": state.shared.set_timer(wait, every) }))
         }
@@ -795,6 +809,8 @@ pub(crate) fn setting_value(control: &PluginControl) -> Value {
     match control {
         PluginControl::Switch { control } => json!(control.on),
         PluginControl::Slider { control } => json!(control.value),
+        // (a folder: whether one is chosen; the plugin reaches it through `files.*` by its key)
+        PluginControl::Folder { control } => json!(control.location.is_some()),
         _ => Value::Null,
     }
 }
@@ -975,23 +991,55 @@ fn storage_change(state: &HostState, method: &str, args: &Value) -> Answer {
     Ok(json!({}))
 }
 
-/// Where `args.path` is in the plugin's own folder: never out of it.
-/// `method` on a folder granted to the plugin (a `folder` control on its card, by its key): through
-/// the shared host, and the app's way into folders.
-fn folder_call(state: &HostState, method: &str, args: &Value) -> Answer {
+/// `call` made, its time not counted against the message's: the app's own work (a document
+/// opened and written out, a folder of another app's reached) is no mistake of the plugin's.
+fn not_counted(state: &mut HostState, call: impl FnOnce(&HostState) -> Answer) -> Answer {
+    let started = std::time::Instant::now();
+    let answer = call(state);
+    state.not_counted(started.elapsed());
+    answer
+}
+
+/// What the shared host's file methods need of this app for plugin `state`: its folders granted,
+/// the app's way into them, its own folder and a scratch one beside it; `f` given them.
+fn with_folders(state: &HostState, f: impl FnOnce(&craft_plugin_host::folders::FolderCall<'_>) -> Answer) -> Answer {
     let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
     let store = state.shared.store.as_deref().ok_or_else(|| ApiError::unsupported("no plugin folder"))?;
     let grants = plugins.folder_grants(&state.shared.id);
     let access = plugins.folder_access().map(crate::folders::HostAccess);
     let scratch = store.join(&state.shared.id).join("passing");
+    let data = data_folder(store, &state.shared.id);
     let at = craft_plugin_host::folders::FolderCall {
         grants: &grants,
         access: access.as_ref().map(|a| a as &dyn craft_plugin_host::folders::FolderAccess),
         scratch: &scratch,
+        data: Some(data.as_path()),
+        storage: &AppStorage,
     };
-    craft_plugin_host::folders::call(method, args, &at).map_err(|e| ApiError::new(e.code, e.message))
+    f(&at)
 }
 
+/// `method` on a folder granted to the plugin (a `folder` control on its card, by its key), or a
+/// file copied between its folders: through the shared host, and the app's way into folders.
+fn folder_call(state: &HostState, method: &str, args: &Value) -> Answer {
+    with_folders(state, |at| {
+        craft_plugin_host::folders::call(method, args, at).map_err(|e| ApiError::new(e.code, e.message))
+    })
+}
+
+/// `method` on the artworks (`gallery.list`, `document.export`, `gallery.import`): through the
+/// shared host, the artworks as `documents.rs` reaches them.
+fn documents_call(state: &HostState, method: &str, args: &Value) -> Answer {
+    let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
+    let folders = plugins.folders();
+    let documents = crate::documents::AppDocuments { folders: &folders, open: state.shared.artwork() };
+    with_folders(state, |at| {
+        craft_plugin_host::documents::call(method, args, Some(&documents), at)
+            .map_err(|e| ApiError::new(e.code, e.message))
+    })
+}
+
+/// Where `args.path` is in the plugin's own folder: never out of it.
 fn data_path(state: &HostState, args: &Value) -> Result<PathBuf, ApiError> {
     let path = text(args, "path")?;
     if !safe_path(path) {

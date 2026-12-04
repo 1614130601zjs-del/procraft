@@ -663,7 +663,20 @@ pub struct ArtworkStore {
     root: PathBuf,
 }
 
+/// The gallery's folder an artwork saved in `dir` is in: the folder it is in, or that folder's if
+/// that is a stack.
+pub(crate) fn root_of(dir: &Path) -> Option<PathBuf> {
+    let parent = dir.parent()?;
+    if parent.join(STACK_FILE).is_file() { parent.parent().map(Path::to_path_buf) } else { Some(parent.to_path_buf()) }
+}
+
 impl ArtworkStore {
+    /// The artworks kept in `root`, read as they are (nothing swept up: for reading and adding to
+    /// a gallery the app has open already).
+    pub(crate) fn reading(root: PathBuf) -> ArtworkStore {
+        ArtworkStore { root }
+    }
+
     fn at(&self, folder: Option<String>) -> PathBuf {
         folder.map_or_else(|| self.root.clone(), PathBuf::from)
     }

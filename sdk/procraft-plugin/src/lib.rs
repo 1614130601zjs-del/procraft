@@ -42,7 +42,8 @@ pub use serde_json;
 pub const API: u32 = 1;
 
 /// What went wrong with a call: a code to act on (`unknown_method`, `bad_arguments`,
-/// `no_document`, `not_found`, `refused`, `unsupported`, `too_big`) and words for a person.
+/// `no_document`, `not_found`, `refused`, `unsupported`, `too_big`, `busy`: try again before long,
+/// `unreachable`: a granted folder can't be reached) and words for a person.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     pub code: String,
@@ -336,6 +337,94 @@ pub mod document {
 
     pub fn info() -> Result<Info> {
         call_as("document.info", &Value::Null)
+    }
+
+    /// What [`export`] wrote: where (`name`, `size`, and `modified` in a granted folder), what the
+    /// document held as it was written (its revision, read before), and the extension Share gives
+    /// such a file.
+    #[derive(Clone, Debug, Default, serde::Deserialize)]
+    pub struct Exported {
+        #[serde(default)]
+        pub name: String,
+        #[serde(default)]
+        pub size: u64,
+        #[serde(default)]
+        pub modified: i64,
+        #[serde(default)]
+        pub revision: String,
+        #[serde(default)]
+        pub extension: String,
+    }
+
+    /// Document `document` (the app's id for it, as [`crate::gallery::list`] gives it; none: the
+    /// one open) written out as the app's own file, the file Share makes, to `to`, whole. `busy`
+    /// while something under way on it keeps it from being written: try again before long.
+    pub fn export(document: Option<&str>, to: &crate::files::Place) -> Result<Exported> {
+        call_as("document.export", &json!({ "document": document, "format": "document", "to": to.to_json() }))
+    }
+}
+
+/// The documents in the gallery (artworks, projects: the app's word for them is `app.info`'s).
+pub mod gallery {
+    use super::*;
+
+    /// A document, as the gallery has it.
+    #[derive(Clone, Debug, Default, serde::Deserialize)]
+    pub struct Document {
+        /// The app's id for it: the same while it is there.
+        pub document: String,
+        pub name: String,
+        /// What Share names its file, without the extension, and the extension.
+        #[serde(default)]
+        pub file_name: String,
+        #[serde(default)]
+        pub extension: String,
+        /// Another whenever what it holds changes, and only then: compare it, never read it.
+        #[serde(default)]
+        pub revision: String,
+        #[serde(default)]
+        pub open: bool,
+        /// The stack it is in, by the app's id for it.
+        #[serde(default)]
+        pub stack: Option<String>,
+        #[serde(default)]
+        pub modified: i64,
+    }
+
+    /// Every document, the stacks' too, in the gallery's order.
+    pub fn list() -> Result<Vec<Document>> {
+        call_as("gallery.list", &Value::Null)
+    }
+
+    /// Document `document`, if it is there.
+    pub fn get(document: &str) -> Result<Option<Document>> {
+        let found: Vec<Document> = call_as("gallery.list", &json!({ "document": document }))?;
+        Ok(found.into_iter().next())
+    }
+
+    /// Where a document brought in goes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Placing<'a> {
+        New,
+        /// Beside this document, in its stack.
+        Beside(&'a str),
+        /// In this document's place, which goes (`busy` while it is open).
+        Replace(&'a str),
+    }
+
+    /// The file at `from` brought in as a document, `placing` it, named as it came or, with
+    /// `suffix`, with that after its name in brackets: the new document.
+    pub fn import(from: &crate::files::Place, placing: Placing<'_>, suffix: Option<&str>) -> Result<Document> {
+        let mut args = from.to_json();
+        match placing {
+            Placing::New => {}
+            Placing::Beside(id) => args["beside"] = json!(id),
+            Placing::Replace(id) => args["replace"] = json!(id),
+        }
+        if let Some(suffix) = suffix {
+            args["suffix"] = json!(suffix);
+        }
+        call_as("gallery.import", &args)
     }
 }
 
@@ -738,6 +827,13 @@ pub mod events {
     pub const DOCUMENT_SAVE: &str = "document.save";
     pub const COLOUR_CHANGE: &str = "colour.change";
     pub const TOOL_CHANGE: &str = "tool.change";
+    pub const FRAME_CHANGE: &str = "frame.change";
+    /// `kind`, `name`, `file_name`, `extension`, and `file`: a copy of what was exported in the
+    /// plugin's own folder, for it to take and delete.
+    pub const EXPORT_DONE: &str = "export.done";
+    pub const GALLERY_OPEN: &str = "gallery.open";
+    /// `document`: the document open was left, saved.
+    pub const DOCUMENT_CLOSE: &str = "document.close";
 
     pub fn subscribe(events: &[&str]) -> Result<()> {
         call("events.subscribe", &json!({ "events": events })).map(|_| ())
@@ -813,6 +909,73 @@ pub mod files {
     pub fn pick(accept: &[&str]) -> Result<u64> {
         let reply = call("files.pick", &json!({ "accept": accept }))?;
         Ok(reply.get("request").and_then(Value::as_u64).unwrap_or(0))
+    }
+
+    /// Where a file is: in its own folder, or in one granted to it (a `folder` control on its
+    /// card, by its key) by the name of one file there.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Place {
+        Own(String),
+        Folder(String, String),
+    }
+
+    impl Place {
+        pub fn to_json(&self) -> Value {
+            match self {
+                Place::Own(path) => json!({ "path": path }),
+                Place::Folder(folder, path) => json!({ "folder": folder, "path": path }),
+            }
+        }
+    }
+
+    /// A folder granted to it: its handle, and what its card calls it.
+    #[derive(Clone, Debug, serde::Deserialize)]
+    pub struct Granted {
+        pub folder: String,
+        #[serde(default)]
+        pub label: String,
+    }
+
+    /// The folders granted to it.
+    pub fn folders() -> Result<Vec<Granted>> {
+        call_as("files.folders", &Value::Null)
+    }
+
+    /// A file in a granted folder: its name, size, and when it last changed (milliseconds since
+    /// 1970).
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+    pub struct FolderFile {
+        pub name: String,
+        pub size: u64,
+        #[serde(default)]
+        pub modified: i64,
+    }
+
+    /// The files in granted folder `folder` (its folders and hidden files left out).
+    pub fn folder_list(folder: &str) -> Result<Vec<FolderFile>> {
+        call_as("files.list", &json!({ "folder": folder }))
+    }
+
+    /// Granted folder `folder`'s file `from` named `to`, never over a file there.
+    pub fn folder_rename(folder: &str, from: &str, to: &str) -> Result<FolderFile> {
+        call_as("files.rename", &json!({ "folder": folder, "path": from, "to": to }))
+    }
+
+    /// A file copied whole from `from` to `to`, never through the plugin's memory: what it is
+    /// there now.
+    pub fn copy(from: &Place, to: &Place) -> Result<FolderFile> {
+        call_as("files.copy", &json!({ "from": from.to_json(), "to": to.to_json() }))
+    }
+
+    /// What it keeps of granted folder `folder` (null if nothing): gone when another folder takes
+    /// its place.
+    pub fn note(folder: &str) -> Result<Value> {
+        let reply = call("files.note", &json!({ "folder": folder }))?;
+        Ok(reply.get("note").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn set_note(folder: &str, note: &Value) -> Result<()> {
+        call("files.set_note", &json!({ "folder": folder, "note": note })).map(|_| ())
     }
 }
 

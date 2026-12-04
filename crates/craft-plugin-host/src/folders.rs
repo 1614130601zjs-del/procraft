@@ -8,8 +8,11 @@
 //!   tree's address on Android, a bookmark on the iPad, a path on the desktop): its files listed, a
 //!   file written whole, read out whole, renamed. Nothing takes a file away. [`PlainFolderAccess`]
 //!   is the desktop's (and the tests').
-//! - [`Grants`]: each plugin's folders, kept in `<plugins>/<id>/folders.json`, written whole.
-//! - [`call`]: the `files.*` methods with a `folder`, answered through both.
+//! - [`Grants`]: each plugin's folders, kept in `<plugins>/<id>/folders.json`, written whole, and
+//!   where each folder's notes are kept (`files.note`: what the plugin keeps of that folder, which
+//!   goes when another folder takes its place).
+//! - [`call`]: the `files.*` methods with a `folder`, and `files.copy` between the plugin's own
+//!   folder and its granted ones, answered through both.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -172,11 +175,30 @@ pub struct Grant {
     pub label: String,
 }
 
-/// A plugin's folders, by their handles (`f1`, `f2`, …), kept in its folder.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The most bytes of a folder's notes.
+pub const MOST_NOTE: usize = 16 << 20;
+
+/// The folder in a plugin's own where the notes of the folders it picked are kept.
+pub const NOTES_FOLDER: &str = "folder-notes";
+
+/// A plugin's folders, by their handles (`f1`, `f2`, …), kept in its folder; and where each one's
+/// notes are kept. Two are the same if they grant the same folders.
+#[derive(Clone, Debug, Default)]
 pub struct Grants {
     folders: BTreeMap<String, Grant>,
+    /// Where the notes of a folder granted another way are kept, by its handle.
+    notes: BTreeMap<String, PathBuf>,
+    /// The plugin's own folder, where the notes of those it picked are kept.
+    home: Option<PathBuf>,
 }
+
+impl PartialEq for Grants {
+    fn eq(&self, other: &Grants) -> bool {
+        self.folders == other.folders
+    }
+}
+
+impl Eq for Grants {}
 
 impl Grants {
     /// Plugin `id`'s grants as kept under `store` (none if there are none, or they don't read).
@@ -193,7 +215,7 @@ impl Grants {
                 }
             }
         }
-        Grants { folders }
+        Grants { folders, notes: BTreeMap::new(), home: Some(store.join(id)) }
     }
 
     /// Kept for plugin `id` under `store`, whole.
@@ -232,6 +254,25 @@ impl Grants {
         self.folders.insert(handle.to_owned(), grant);
     }
 
+    /// The same, its notes kept at `notes` (where the app keeps what it notes of that folder, gone
+    /// when another folder is chosen).
+    pub fn insert_noted(&mut self, handle: &str, grant: Grant, notes: PathBuf) {
+        self.folders.insert(handle.to_owned(), grant);
+        self.notes.insert(handle.to_owned(), notes);
+    }
+
+    /// Where folder `handle`'s notes are kept: where the app said, or in the plugin's own folder
+    /// for one it picked; none for a folder not granted, or with nowhere to keep them. (Revoking
+    /// a folder, the app deletes them too.)
+    pub fn notes_path(&self, handle: &str) -> Option<PathBuf> {
+        self.folders.get(handle)?;
+        if let Some(path) = self.notes.get(handle) {
+            return Some(path.clone());
+        }
+        let home = self.home.as_ref()?;
+        crate::text::safe_path(handle).then(|| home.join(NOTES_FOLDER).join(format!("{handle}.json")))
+    }
+
     /// Folder `handle`, if it is granted.
     pub fn get(&self, handle: &str) -> Option<&Grant> {
         self.folders.get(handle)
@@ -249,11 +290,14 @@ impl Grants {
 }
 
 /// What the `files.*` methods with a `folder` need of the app: the plugin's grants, the app's way
-/// into folders, and a folder of the plugin's own for files on their way in and out.
+/// into folders, a folder of the plugin's own for files on their way in and out, the plugin's own
+/// folder (`files.*` without a `folder`: its `data/`), and how files are written whole.
 pub struct FolderCall<'a> {
     pub grants: &'a Grants,
     pub access: Option<&'a dyn FolderAccess>,
     pub scratch: &'a Path,
+    pub data: Option<&'a Path>,
+    pub storage: &'a dyn Storage,
 }
 
 fn base64_of(args: &Value) -> Result<Vec<u8>, ApiError> {
@@ -275,7 +319,13 @@ fn entry_json(e: &FolderEntry) -> Value {
 }
 
 /// A file on its way, in the plugin's scratch folder, gone when dropped.
-struct Passing(PathBuf);
+pub struct Passing(PathBuf);
+
+impl Passing {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
 
 impl Drop for Passing {
     fn drop(&mut self) {
@@ -283,18 +333,139 @@ impl Drop for Passing {
     }
 }
 
-fn passing(scratch: &Path) -> Result<Passing, ApiError> {
+/// A file on its way, named in `scratch` (made if it isn't there), gone when dropped.
+pub fn passing(scratch: &Path) -> Result<Passing, ApiError> {
     std::fs::create_dir_all(scratch).map_err(|e| ApiError::refused(format!("no room for the file: {e}")))?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(Passing(scratch.join(format!(".passing-{}-{n}", std::process::id()))))
 }
 
-/// Method `method` (`files.list`, `files.read`, `files.write`, `files.rename`) with `args` naming
-/// one of the plugin's granted folders (`folder`): its answer. `files.folders` lists the grants.
+/// Where a method's file is: `{ path }` in the plugin's own folder, or `{ folder, path }` in one
+/// of its granted folders.
+pub enum Place<'a> {
+    Own(PathBuf),
+    Folder { location: &'a str, name: &'a str, access: &'a dyn FolderAccess },
+}
+
+impl<'a> Place<'a> {
+    /// The place `args` gives (`folder` and `path`), checked: never out of its folder.
+    pub fn of(args: &'a Value, at: &FolderCall<'a>) -> Result<Place<'a>, ApiError> {
+        match args.get("folder").and_then(Value::as_str) {
+            Some(handle) => {
+                let grant = at
+                    .grants
+                    .get(handle)
+                    .ok_or_else(|| ApiError::not_found(format!("no folder `{handle}` granted")))?;
+                let access =
+                    at.access.ok_or_else(|| ApiError::unsupported("this app can't reach folders outside it"))?;
+                Ok(Place::Folder { location: &grant.location, name: named(args, "path")?, access })
+            }
+            None => {
+                let path =
+                    args.get("path").and_then(Value::as_str).ok_or_else(|| ApiError::bad("`path` is missing"))?;
+                if !crate::text::safe_path(path) {
+                    return Err(ApiError::bad("a path is plain names, `/` between them, inside the plugin's folder"));
+                }
+                let data = at.data.ok_or_else(|| ApiError::unsupported("no plugin folder"))?;
+                Ok(Place::Own(data.join(path)))
+            }
+        }
+    }
+
+    /// The file's name, by which its kind is told.
+    pub fn name(&self) -> String {
+        match self {
+            Place::Own(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            Place::Folder { name, .. } => (*name).to_owned(),
+        }
+    }
+
+    /// The file, as a local file to read: its own, or one read out whole into `scratch` (gone with
+    /// the [`Passing`]).
+    pub fn local(&self, scratch: &Path) -> Result<(PathBuf, Option<Passing>), ApiError> {
+        match self {
+            Place::Own(path) if path.is_file() => Ok((path.clone(), None)),
+            Place::Own(_) => Err(ApiError::not_found("no such file")),
+            Place::Folder { location, name, access } => {
+                let file = passing(scratch)?;
+                access.read_whole(location, name, &file.0).map_err(|e| match e {
+                    FolderError::Failed(_)
+                        if !access.list(location).is_ok_and(|l| l.iter().any(|e| e.name == *name)) =>
+                    {
+                        ApiError::not_found(format!("no file `{name}` there"))
+                    }
+                    e => e.to_api(),
+                })?;
+                Ok((file.0.clone(), Some(file)))
+            }
+        }
+    }
+
+    /// The local file `from` written here, whole: what it is now (`name`, `size`, and in a folder
+    /// `modified`; `path` in its own).
+    pub fn write_from(&self, from: &Path, storage: &dyn Storage) -> Answer {
+        match self {
+            Place::Own(path) => {
+                let bytes = std::fs::read(from).map_err(|e| ApiError::refused(e.to_string()))?;
+                storage
+                    .write_whole(path, &bytes)
+                    .map_err(|e| ApiError::refused(format!("it couldn't be written: {e}")))?;
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                Ok(json!({ "name": name, "size": bytes.len() }))
+            }
+            Place::Folder { location, name, access } => {
+                let written = access.write_whole(location, name, from).map_err(|e| e.to_api())?;
+                Ok(entry_json(&written))
+            }
+        }
+    }
+}
+
+/// `files.copy { from, to }`: a file copied whole between the plugin's own folder and its granted
+/// ones (each `{ path }` or `{ folder, path }`), never through the plugin's memory.
+fn copy(args: &Value, at: &FolderCall<'_>) -> Answer {
+    let from = args.get("from").ok_or_else(|| ApiError::bad("`from` is missing"))?;
+    let to = args.get("to").ok_or_else(|| ApiError::bad("`to` is missing"))?;
+    let (from, to) = (Place::of(from, at)?, Place::of(to, at)?);
+    let (local, _passing) = from.local(at.scratch)?;
+    to.write_from(&local, at.storage)
+}
+
+/// `files.note { folder }`: what the plugin keeps of a granted folder (any JSON, `null` if
+/// nothing); `files.set_note { folder, note }` keeps it whole (`null` lets it go). The notes go
+/// when another folder takes its place.
+fn note(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
+    let handle = args.get("folder").and_then(Value::as_str).ok_or_else(|| ApiError::bad("`folder` is missing"))?;
+    at.grants.get(handle).ok_or_else(|| ApiError::not_found(format!("no folder `{handle}` granted")))?;
+    let path = at.grants.notes_path(handle).ok_or_else(|| ApiError::unsupported("no notes are kept of that folder"))?;
+    if method == "files.note" {
+        let read = std::fs::read(&path).ok().filter(|b| b.len() <= MOST_NOTE);
+        let note: Value = read.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        return Ok(json!({ "note": note }));
+    }
+    let note = args.get("note").ok_or_else(|| ApiError::bad("`note` is missing"))?;
+    if note.is_null() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(json!({}));
+    }
+    let bytes = serde_json::to_vec(note).unwrap_or_default();
+    if bytes.len() > MOST_NOTE {
+        return Err(ApiError::new("too_big", format!("a folder's notes are at most {MOST_NOTE} bytes")));
+    }
+    at.storage.write_whole(&path, &bytes).map_err(|e| ApiError::refused(format!("it couldn't be kept: {e}")))?;
+    Ok(json!({}))
+}
+
+/// Method `method` (`files.list`, `files.read`, `files.write`, `files.rename`, `files.note`,
+/// `files.set_note`) with `args` naming one of the plugin's granted folders (`folder`): its answer.
+/// `files.folders` lists the grants, and `files.copy` copies a file between folders.
 pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
-    if method == "files.folders" {
-        return Ok(at.grants.to_json());
+    match method {
+        "files.folders" => return Ok(at.grants.to_json()),
+        "files.copy" => return copy(args, at),
+        "files.note" | "files.set_note" => return note(method, args, at),
+        _ => {}
     }
     let handle = args.get("folder").and_then(Value::as_str).ok_or_else(|| ApiError::bad("`folder` is missing"))?;
     let grant = at.grants.get(handle).ok_or_else(|| ApiError::not_found(format!("no folder `{handle}` granted")))?;

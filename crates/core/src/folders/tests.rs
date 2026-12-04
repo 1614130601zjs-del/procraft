@@ -2,6 +2,10 @@
 //! named after their artworks, never over a file the app didn't write; what changed there brought
 //! in, both kept when both changed; nothing in the folder ever taken away; a folder out of reach
 //! told once; and nothing at all with the plugin off.
+//!
+//! Most run twice ([`on_both`]): on a version 1 plugin made as the app's Storage folder was, the
+//! app doing the work (this module), and on the version 2 Storage folder the app comes with, doing
+//! it itself through the app's generic methods.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -19,10 +23,59 @@ use crate::plugin_file::tests::pack;
 use crate::plugin_run::MODULE;
 use crate::plugins::PluginControl;
 
-const ID: &str = "io.github.artcraftandroid.storage-folder";
+pub(crate) const ID: &str = "io.github.artcraftandroid.storage-folder";
+
+/// Which Storage folder a test's app runs: version 1's, the app doing the work, or the version 2
+/// one the app comes with, doing it itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edition {
+    V1,
+    V2,
+}
+
+std::thread_local! {
+    static EDITION: std::cell::Cell<Edition> = const { std::cell::Cell::new(Edition::V1) };
+}
+
+/// Says which edition a test failed on.
+struct Running(Edition);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("(on the {:?} Storage folder)", self.0);
+        }
+        EDITION.set(Edition::V1);
+    }
+}
+
+/// `test` run on version 1's Storage folder and then on version 2's: the same answers from both.
+fn on_both(test: impl Fn(Edition)) {
+    for edition in [Edition::V1, Edition::V2] {
+        EDITION.set(edition);
+        let running = Running(edition);
+        test(edition);
+        drop(running);
+    }
+}
+
+/// Waits (up to 30 seconds) until every version 2 plugin running has done what it was told and
+/// has no timer waiting.
+pub(crate) fn quiet(plugins: &Plugins) {
+    let started = Instant::now();
+    while plugins.hooks().v2_hosts().iter().any(|h| !h.idle() || h.timers_waiting()) {
+        assert!(started.elapsed() < Duration::from_secs(30), "a version 2 plugin never settled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The version 2 Storage folder's file, as the app comes with it.
+pub(crate) fn version_2() -> Vec<u8> {
+    crate::bundled::BUNDLED.iter().find(|(n, _)| *n == "storage-folder").unwrap().1.to_vec()
+}
 
 /// The work as soon as it is asked for: no waiting for saves to stop.
-const AT_ONCE: Timing =
+pub(crate) const AT_ONCE: Timing =
     Timing { settle: Duration::ZERO, left: Duration::ZERO, longest: Duration::ZERO, again: Duration::from_millis(5) };
 
 /// A plugin made as the app's Storage folder is: a folder at the top of its card and three features,
@@ -75,15 +128,15 @@ fn plugin_file() -> Vec<u8> {
 /// A folder of the system's, plain files, watched: each call counted, every file name it ever
 /// listed noted, and made to fail its writes partway or to be out of reach.
 #[derive(Default)]
-struct Watched {
-    lists: AtomicU32,
-    writes: AtomicU32,
-    reads: AtomicU32,
+pub(crate) struct Watched {
+    pub(crate) lists: AtomicU32,
+    pub(crate) writes: AtomicU32,
+    pub(crate) reads: AtomicU32,
     fail_writes: AtomicBool,
     unreachable: AtomicBool,
     seen: Mutex<BTreeSet<String>>,
     /// Each rename asked for and made: from, to.
-    renamed: Mutex<Vec<(String, String)>>,
+    pub(crate) renamed: Mutex<Vec<(String, String)>>,
     /// Renames fail, as a folder whose provider can't rename its files fails them.
     fail_renames: AtomicBool,
 }
@@ -142,7 +195,7 @@ impl FolderAccess for Watched {
 }
 
 /// A layered package of a little canvas named `name`, its one layer all `colour`.
-fn package_bytes(name: &str, colour: [u8; 4]) -> Vec<u8> {
+pub(crate) fn package_bytes(name: &str, colour: [u8; 4]) -> Vec<u8> {
     let doc = Document::new(8, 8);
     let mut pixels = std::collections::HashMap::new();
     pixels.insert(doc.current(), colour.repeat(64));
@@ -165,20 +218,26 @@ fn package_bytes(name: &str, colour: [u8; 4]) -> Vec<u8> {
 }
 
 /// The colour of the one layer of the package `bytes`, and its name.
-fn package_says(bytes: &[u8]) -> (String, [u8; 4]) {
+pub(crate) fn package_says(bytes: &[u8]) -> (String, [u8; 4]) {
     let read = procraft_engine::native::read(bytes).unwrap();
     let (_, pixels) = read.pixels.first().unwrap();
     (read.name, [pixels[0], pixels[1], pixels[2], pixels[3]])
 }
 
 /// Packages made on the CPU from what an artwork's folder says: its name, and a colour of its file
-/// (another each time it is saved differently). Never busy.
-struct CpuPackages {
-    made: AtomicU32,
+/// (another each time it is saved differently). Busy only the first `busy` times it is asked.
+#[derive(Default)]
+pub(crate) struct CpuPackages {
+    pub(crate) made: AtomicU32,
+    busy: AtomicU32,
 }
 
 impl MakesPackages for CpuPackages {
     fn make(&self, _: Option<Arc<CanvasSession>>, dir: &Path, to: &Path) -> Result<bool, String> {
+        let busy = self.busy.load(Ordering::Relaxed);
+        if busy > 0 && self.busy.compare_exchange(busy, busy - 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            return Ok(false);
+        }
         self.made.fetch_add(1, Ordering::Relaxed);
         let mut bytes = std::fs::read(dir.join("artwork.json")).map_err(|e| e.to_string())?;
         let mut layers: Vec<PathBuf> =
@@ -194,8 +253,8 @@ impl MakesPackages for CpuPackages {
     }
 }
 
-/// A test's app: its plugins (the storage folder's imported and on), its gallery, the folder
-/// picked (watched), and where packages are made.
+/// A test's app: its plugins (the storage folder's imported and on, of the edition the test runs
+/// on), its gallery, the folder picked (watched), and where packages are made.
 struct App {
     root: PathBuf,
     plugins: Arc<Plugins>,
@@ -216,7 +275,35 @@ impl App {
                 assert!(app.plugins.set_switch(format!("{ID}.{feature}"), true), "{feature}");
             }
         }
+        app.done();
         app
+    }
+
+    /// The feature `feature` turned on or off, and taken in.
+    fn switch(&self, feature: &str, on: bool) {
+        assert!(self.plugins.set_switch(format!("{ID}.{feature}"), on), "{feature}");
+        self.done();
+    }
+
+    /// What the plugin was told is done: the app's work for version 1's, and version 2's own.
+    fn done(&self) {
+        assert!(self.folders().wait_done(Duration::from_secs(20)));
+        quiet(&self.plugins);
+    }
+
+    /// What was told since this was last asked: version 1's folder out of reach, through the app,
+    /// or what version 2's said.
+    fn told(&self) -> Vec<String> {
+        let mut told: Vec<String> = self.folders().take_notice().into_iter().collect();
+        told.extend(self.plugins.hooks().take_said());
+        told
+    }
+
+    /// The time-lapse video at `video`, of the artwork named `name`, exported, and the plugin's work
+    /// on it done.
+    fn video(&self, video: &Path, name: &str) {
+        self.plugins.video_exported(video.to_string_lossy().into_owned(), name.to_owned());
+        self.done();
     }
 
     fn bare(name: &str) -> App {
@@ -231,16 +318,26 @@ impl App {
         for feature in on {
             assert!(app.plugins.set_switch(format!("{ID}.{feature}"), true), "{feature}");
         }
+        app.done();
         app
     }
 
     fn bare_with(name: &str, folder: Option<&Path>) -> App {
-        let root = std::env::temp_dir().join(format!("procraft-folders-{name}-{}", std::process::id()));
+        let edition = EDITION.get();
+        let root = std::env::temp_dir().join(format!("procraft-folders-{name}-{edition:?}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let folder = folder.map_or_else(|| root.join("synced"), Path::to_path_buf);
         std::fs::create_dir_all(&folder).unwrap();
         let plugins = Plugins::with_store(root.join("plugins").to_string_lossy().into_owned());
-        assert_eq!(plugins.install(plugin_file()), None);
+        match edition {
+            Edition::V1 => assert_eq!(plugins.install(plugin_file()), None),
+            Edition::V2 => {
+                assert_eq!(plugins.install(version_2()), None);
+                assert!(plugins.set_restricted(false));
+                // its waits at once (the least a timer waits)
+                plugins.scale_timers(0.0);
+            }
+        }
         let key = format!("{ID}.folder");
         assert!(plugins.set_folder(key, folder.to_string_lossy().into_owned(), "Synced".to_owned()));
         let access = Arc::new(Watched::default());
@@ -248,9 +345,11 @@ impl App {
             Arc::clone(&access) as Arc<dyn FolderAccess>,
             root.join("work").to_string_lossy().into_owned(),
         );
-        let cpu = Arc::new(CpuPackages { made: AtomicU32::new(0) });
+        let cpu = Arc::new(CpuPackages::default());
         plugins.folders().use_maker(Arc::clone(&cpu) as Arc<dyn MakesPackages>, AT_ONCE);
         let store = ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        // the gallery shown, as the app shows it first
+        plugins.folders().note_gallery(PathBuf::from(store.root()));
         App { root, plugins, store, folder, access, cpu }
     }
 
@@ -275,8 +374,11 @@ impl App {
 
     /// The artwork in `dir` was saved: the plugin told, as the session tells it, and its work done.
     fn saved(&self, dir: &Path) {
+        self.folders().note_saved(dir);
         self.folders().artwork_saved(Weak::new(), dir);
-        assert!(self.folders().wait_done(Duration::from_secs(20)));
+        let event = crate::plugin_host::PluginEvent::DocumentSave;
+        self.plugins.hooks().post_v2(event, &crate::project::document_saved(dir));
+        self.done();
     }
 
     /// The folder's files, by name, with what each holds.
@@ -318,7 +420,7 @@ impl Drop for App {
 }
 
 /// The colour of the one layer of the artwork in `dir`, as it opens.
-fn artwork_colour(dir: &Path) -> [u8; 4] {
+pub(crate) fn artwork_colour(dir: &Path) -> [u8; 4] {
     let s = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
     let mut st = s.shared.lock();
     let (w, h) = (st.doc.width(), st.doc.height());
@@ -475,30 +577,32 @@ fn what_was_noted_reads_leniently_and_another_folder_starts_afresh() {
 
 #[test]
 fn twenty_saves_keep_one_whole_package_in_the_folder() {
-    let app = App::new("twenty", &["keep_artworks"]);
-    let dir = app.artwork("Dragon", [200, 10, 10, 255]);
-    let mut colours = BTreeSet::new();
-    for i in 0..20u8 {
-        app.save_over(&dir, "Dragon", [i * 10, 255 - i * 10, 7, 255]);
-        app.saved(&dir);
-        let files = app.folder_files();
-        assert_eq!(files.keys().collect::<Vec<_>>(), ["Dragon.procraft"], "save {i}");
-        // whole and readable, as the artwork now is
-        let (name, colour) = package_says(files.get("Dragon.procraft").unwrap());
-        assert_eq!(name, "Dragon");
-        colours.insert(colour);
-    }
-    let writes = app.access.writes.load(Ordering::Relaxed);
-    println!(
-        "20 saves: {writes} packages written, {} distinct, {} made",
-        colours.len(),
-        app.cpu.made.load(Ordering::Relaxed)
-    );
-    assert_eq!(writes, 20);
-    assert_eq!(colours.len(), 20, "each package was the artwork as saved");
-    // nothing half written left beside it, in the folder or where packages are made
-    assert!(std::fs::read_dir(&app.folder).unwrap().count() == 1);
-    assert_eq!(std::fs::read_dir(app.root.join("work")).unwrap().count(), 0);
+    on_both(|_edition| {
+        let app = App::new("twenty", &["keep_artworks"]);
+        let dir = app.artwork("Dragon", [200, 10, 10, 255]);
+        let mut colours = BTreeSet::new();
+        for i in 0..20u8 {
+            app.save_over(&dir, "Dragon", [i * 10, 255 - i * 10, 7, 255]);
+            app.saved(&dir);
+            let files = app.folder_files();
+            assert_eq!(files.keys().collect::<Vec<_>>(), ["Dragon.procraft"], "save {i}");
+            // whole and readable, as the artwork now is
+            let (name, colour) = package_says(files.get("Dragon.procraft").unwrap());
+            assert_eq!(name, "Dragon");
+            colours.insert(colour);
+        }
+        let writes = app.access.writes.load(Ordering::Relaxed);
+        println!(
+            "20 saves: {writes} packages written, {} distinct, {} made",
+            colours.len(),
+            app.cpu.made.load(Ordering::Relaxed)
+        );
+        assert_eq!(writes, 20);
+        assert_eq!(colours.len(), 20, "each package was the artwork as saved");
+        // nothing half written left beside it, in the folder or where packages are made
+        assert!(std::fs::read_dir(&app.folder).unwrap().count() == 1);
+        assert_eq!(std::fs::read_dir(app.root.join("work")).map_or(0, Iterator::count), 0);
+    });
 }
 
 #[test]
@@ -521,215 +625,245 @@ fn saves_close_together_are_one_package_once_they_stop() {
 
 #[test]
 fn a_write_that_fails_leaves_the_last_good_package() {
-    let app = App::new("failed", &["keep_artworks"]);
-    let dir = app.artwork("Kept", [10, 20, 30, 255]);
-    app.saved(&dir);
-    let good = app.folder_files();
-    assert_eq!(good.len(), 1);
-    app.access.fail_writes.store(true, Ordering::Relaxed);
-    for i in 0..5u8 {
-        app.save_over(&dir, "Kept", [i, i, i, 255]);
+    on_both(|_edition| {
+        let app = App::new("failed", &["keep_artworks"]);
+        let dir = app.artwork("Kept", [10, 20, 30, 255]);
         app.saved(&dir);
-        // byte for byte as it was, readable, and nothing half written beside it
-        assert_eq!(app.folder_files(), good, "failed write {i}");
-        assert_eq!(package_says(good.values().next().unwrap()).0, "Kept");
-    }
-    // not a folder out of reach: nothing told
-    assert_eq!(app.folders().take_notice(), None);
-    app.access.fail_writes.store(false, Ordering::Relaxed);
-    app.save_over(&dir, "Kept", [99, 98, 97, 255]);
-    app.saved(&dir);
-    assert_ne!(app.folder_files(), good, "written again once writes work");
-    assert_eq!(app.access.writes.load(Ordering::Relaxed), 7);
+        let good = app.folder_files();
+        assert_eq!(good.len(), 1);
+        app.access.fail_writes.store(true, Ordering::Relaxed);
+        for i in 0..5u8 {
+            app.save_over(&dir, "Kept", [i, i, i, 255]);
+            app.saved(&dir);
+            // byte for byte as it was, readable, and nothing half written beside it
+            assert_eq!(app.folder_files(), good, "failed write {i}");
+            assert_eq!(package_says(good.values().next().unwrap()).0, "Kept");
+        }
+        // not a folder out of reach: nothing told
+        assert_eq!(app.told(), Vec::<String>::new());
+        app.access.fail_writes.store(false, Ordering::Relaxed);
+        app.save_over(&dir, "Kept", [99, 98, 97, 255]);
+        app.saved(&dir);
+        assert_ne!(app.folder_files(), good, "written again once writes work");
+        assert_eq!(app.access.writes.load(Ordering::Relaxed), 7);
+    });
 }
 
 #[test]
 fn a_package_dropped_into_the_folder_comes_into_the_gallery_once() {
-    let app = App::new("dropped", &["bring_in"]);
-    let mine = app.artwork("Already here", [5, 5, 5, 255]);
-    app.written_elsewhere("From_the_phone.procraft", &package_bytes("From the phone", [0, 128, 255, 255]));
-    app.written_elsewhere("notes.txt", b"not a package");
-    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
-    assert_eq!((brought.added, brought.updated, brought.copies, brought.notice), (1, 0, 0, None));
-    let gallery = app.gallery();
-    assert_eq!(gallery.len(), 2);
-    let (_, new) = gallery.iter().find(|(n, _)| n == "From the phone").unwrap();
-    assert_eq!(artwork_colour(new), [0, 128, 255, 255]);
-    assert!(gallery.iter().any(|(_, d)| *d == mine));
-    // opened again: nothing new, nothing twice
-    for _ in 0..3 {
-        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
-    }
-    assert_eq!(app.gallery().len(), 2);
-    // deleted from the gallery, it stays deleted until it changes there
-    app.store.delete(new.to_string_lossy().into_owned());
-    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)).added, 0);
-    app.written_elsewhere("From_the_phone.procraft", &package_bytes("From the phone", [1, 2, 3, 255]));
-    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)).added, 1);
-    assert_eq!(app.access.reads.load(Ordering::Relaxed), 2);
+    on_both(|_edition| {
+        let app = App::new("dropped", &["bring_in"]);
+        let mine = app.artwork("Already here", [5, 5, 5, 255]);
+        app.written_elsewhere("From_the_phone.procraft", &package_bytes("From the phone", [0, 128, 255, 255]));
+        app.written_elsewhere("notes.txt", b"not a package");
+        let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+        assert_eq!((brought.added, brought.updated, brought.copies, brought.notice), (1, 0, 0, None));
+        let gallery = app.gallery();
+        assert_eq!(gallery.len(), 2);
+        let (_, new) = gallery.iter().find(|(n, _)| n == "From the phone").unwrap();
+        assert_eq!(artwork_colour(new), [0, 128, 255, 255]);
+        assert!(gallery.iter().any(|(_, d)| *d == mine));
+        // opened again: nothing new, nothing twice
+        for _ in 0..3 {
+            assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+        }
+        assert_eq!(app.gallery().len(), 2);
+        // deleted from the gallery, it stays deleted until it changes there
+        app.store.delete(new.to_string_lossy().into_owned());
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)).added, 0);
+        app.written_elsewhere("From_the_phone.procraft", &package_bytes("From the phone", [1, 2, 3, 255]));
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)).added, 1);
+        assert_eq!(app.access.reads.load(Ordering::Relaxed), 2);
+    });
 }
 
 /// Brought in on a thread with an iPad dispatch queue's stack (512 KB; an Android thread has 1 MB),
 /// as the apps bring artworks in as the gallery opens.
 #[test]
 fn a_package_comes_in_on_a_queues_small_stack() {
-    let app = App::new("small-stack", &["bring_in"]);
-    app.written_elsewhere("Small.procraft", &package_bytes("Small", [3, 4, 5, 255]));
-    let (plugins, store) = (Arc::clone(&app.plugins), Arc::clone(&app.store));
-    let brought = std::thread::Builder::new()
-        .name("bringing in on a 512 KB stack".into())
-        .stack_size(512 * 1024)
-        .spawn(move || plugins.gallery_opened(store))
-        .unwrap()
-        .join()
-        .unwrap();
-    assert_eq!(brought.added, 1);
+    on_both(|_edition| {
+        let app = App::new("small-stack", &["bring_in"]);
+        app.written_elsewhere("Small.procraft", &package_bytes("Small", [3, 4, 5, 255]));
+        let (plugins, store) = (Arc::clone(&app.plugins), Arc::clone(&app.store));
+        let brought = std::thread::Builder::new()
+            .name("bringing in on a 512 KB stack".into())
+            .stack_size(512 * 1024)
+            .spawn(move || plugins.gallery_opened(store))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(brought.added, 1);
+    });
 }
 
 #[test]
 fn newer_there_comes_in_over_the_gallerys_copy_in_its_place() {
-    let app = App::new("newer", &["keep_artworks", "bring_in"]);
-    let first = app.artwork("First", [1, 1, 1, 255]);
-    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
-    let last = app.artwork("Last", [3, 3, 3, 255]);
-    app.saved(&dragon);
-    let order = |app: &App| app.gallery().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
-    let before = order(&app);
-    assert_eq!(before, ["Last", "Dragon", "First"]);
-    // the app's own package is no change: nothing comes in
-    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
-    // another device painted on it
-    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [40, 50, 60, 255]));
-    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
-    assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
-    assert_eq!(order(&app), before, "in its place");
-    let now = app.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1;
-    assert_ne!(now, dragon);
-    assert!(!dragon.exists());
-    assert_eq!(artwork_colour(&now), [40, 50, 60, 255]);
-    assert!(first.exists() && last.exists());
-    // and from then on it is the one written there, over the same file
-    app.save_over(&now, "Dragon", [7, 8, 9, 255]);
-    app.saved(&now);
-    assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Dragon.procraft"]);
-    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    on_both(|_edition| {
+        let app = App::new("newer", &["keep_artworks", "bring_in"]);
+        let first = app.artwork("First", [1, 1, 1, 255]);
+        let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+        let last = app.artwork("Last", [3, 3, 3, 255]);
+        app.saved(&dragon);
+        let order = |app: &App| app.gallery().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let before = order(&app);
+        assert_eq!(before, ["Last", "Dragon", "First"]);
+        // the app's own package is no change: nothing comes in
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+        // another device painted on it
+        app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [40, 50, 60, 255]));
+        let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+        assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
+        assert_eq!(order(&app), before, "in its place");
+        let now = app.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1;
+        assert_ne!(now, dragon);
+        assert!(!dragon.exists());
+        assert_eq!(artwork_colour(&now), [40, 50, 60, 255]);
+        assert!(first.exists() && last.exists());
+        // and from then on it is the one written there, over the same file
+        app.save_over(&now, "Dragon", [7, 8, 9, 255]);
+        app.saved(&now);
+        assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Dragon.procraft"]);
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    });
 }
 
 #[test]
 fn an_artwork_changed_on_both_sides_is_kept_both_ways() {
-    let app = App::new("both", &["keep_artworks", "bring_in"]);
-    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
-    app.saved(&dragon);
-    // changed here (saved, its package not written yet) and there
-    assert!(app.plugins.set_switch(format!("{ID}.keep_artworks"), false));
-    app.save_over(&dragon, "Dragon", [11, 12, 13, 255]);
-    app.saved(&dragon);
-    let theirs = package_bytes("Dragon", [70, 80, 90, 255]);
-    app.written_elsewhere("Dragon.procraft", &theirs);
-    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
-    assert_eq!((brought.added, brought.updated, brought.copies), (0, 0, 1));
-    // the gallery's as it was, and theirs beside it as a copy, named plainly
-    assert_eq!(artwork_colour(&dragon), [11, 12, 13, 255]);
-    let copy = app.gallery().into_iter().find(|(n, _)| n == "Dragon (from folder)").unwrap().1;
-    assert_eq!(artwork_colour(&copy), [70, 80, 90, 255]);
-    assert_eq!(app.folder_files().get("Dragon.procraft"), Some(&theirs), "the folder's left as it was");
-    // not brought in twice
-    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
-    // writing again: ours goes there (theirs is kept as the copy), and the copy has a file of its own
-    assert!(app.plugins.set_switch(format!("{ID}.keep_artworks"), true));
-    app.saved(&dragon);
-    app.saved(&copy);
-    let files = app.folder_files();
-    assert_eq!(files.keys().collect::<Vec<_>>(), ["Dragon.procraft", "Dragon_from_folder.procraft"]);
-    assert_eq!(package_says(files.get("Dragon_from_folder.procraft").unwrap()).0, "Dragon (from folder)");
-    // an artwork open here is changed here: never brought in over
-    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [1, 1, 1, 255]));
-    let open = CanvasSession::open(dragon.to_string_lossy().into_owned()).unwrap();
-    opened(&dragon, Arc::downgrade(&open));
-    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
-    assert_eq!((brought.updated, brought.copies), (0, 1));
-    assert!(dragon.exists());
+    on_both(|_edition| {
+        let app = App::new("both", &["keep_artworks", "bring_in"]);
+        let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+        app.saved(&dragon);
+        // changed here (saved, its package not written yet) and there
+        app.switch("keep_artworks", false);
+        app.save_over(&dragon, "Dragon", [11, 12, 13, 255]);
+        app.saved(&dragon);
+        let theirs = package_bytes("Dragon", [70, 80, 90, 255]);
+        app.written_elsewhere("Dragon.procraft", &theirs);
+        let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+        assert_eq!((brought.added, brought.updated, brought.copies), (0, 0, 1));
+        // the gallery's as it was, and theirs beside it as a copy, named plainly
+        assert_eq!(artwork_colour(&dragon), [11, 12, 13, 255]);
+        let copy = app.gallery().into_iter().find(|(n, _)| n == "Dragon (from folder)").unwrap().1;
+        assert_eq!(artwork_colour(&copy), [70, 80, 90, 255]);
+        assert_eq!(app.folder_files().get("Dragon.procraft"), Some(&theirs), "the folder's left as it was");
+        // not brought in twice
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+        // writing again: ours goes there (theirs is kept as the copy), and the copy has a file of its own
+        app.switch("keep_artworks", true);
+        app.saved(&dragon);
+        app.saved(&copy);
+        let files = app.folder_files();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["Dragon.procraft", "Dragon_from_folder.procraft"]);
+        assert_eq!(package_says(files.get("Dragon_from_folder.procraft").unwrap()).0, "Dragon (from folder)");
+        // an artwork open here is changed here: never brought in over
+        app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [1, 1, 1, 255]));
+        let open = CanvasSession::open(dragon.to_string_lossy().into_owned()).unwrap();
+        opened(&dragon, Arc::downgrade(&open));
+        let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+        assert_eq!((brought.updated, brought.copies), (0, 1));
+        assert!(dragon.exists());
+    });
 }
 
 #[test]
 fn nothing_in_the_folder_is_ever_taken_away() {
-    let app = App::new("kept", &["keep_artworks", "keep_videos", "bring_in"]);
-    app.written_elsewhere("Theirs.procraft", &package_bytes("Theirs", [9, 9, 9, 255]));
-    app.written_elsewhere("Dragon.procraft", &package_bytes("Someone else's dragon", [9, 9, 9, 255]));
-    app.written_elsewhere("readme.txt", b"hello");
-    let a = app.artwork("Dragon", [1, 0, 0, 255]);
-    let b = app.artwork("Wyvern", [0, 1, 0, 255]);
-    for round in 0..4u8 {
-        app.save_over(&a, "Dragon", [round, 0, 0, 255]);
-        app.saved(&a);
-        app.saved(&b);
-        app.plugins.gallery_opened(Arc::clone(&app.store));
-        app.written_elsewhere("Wyvern.procraft", &package_bytes("Wyvern", [round, round, 1, 255]));
-        app.plugins.gallery_opened(Arc::clone(&app.store));
-        // renamed: its file renamed with it
-        app.store.rename(a.to_string_lossy().into_owned(), format!("Dragon {round}"));
-        app.saved(&a);
-        let video = app.root.join("lapse.mp4");
-        std::fs::write(&video, [round; 64]).unwrap();
-        assert!(app.plugins.video_exported(video.to_string_lossy().into_owned(), "Wyvern".to_owned()));
-        assert!(app.folders().wait_done(Duration::from_secs(10)));
-        app.store.delete(b.to_string_lossy().into_owned());
-    }
-    let seen = app.access.seen.lock().unwrap().clone();
-    let there: BTreeSet<String> = app.folder_files().into_keys().collect();
-    // a file of the app's renamed with its artwork is still there, under the name it took
-    let renamed = app.access.renamed.lock().unwrap().clone();
-    let gone: Vec<&String> = seen.difference(&there).filter(|n| !renamed.iter().any(|(from, _)| from == *n)).collect();
-    println!(
-        "{} files seen in the folder over the run, {} there now, {} renamed with their artworks, {} gone",
-        seen.len(),
-        there.len(),
-        renamed.len(),
-        gone.len()
-    );
-    assert!(gone.is_empty(), "taken away: {gone:?}");
-    assert!(renamed.len() >= 4, "{renamed:?}");
-    assert!(renamed.iter().all(|(from, _)| from != "Dragon.procraft" && from != "Theirs.procraft"), "{renamed:?}");
-    assert_eq!(app.folder_files().get("readme.txt").map(Vec::as_slice), Some(b"hello".as_slice()));
-    let someone = app.folder_files().get("Dragon.procraft").cloned().unwrap();
-    assert_eq!(package_says(&someone).0, "Someone else's dragon", "a file the app didn't write is never written over");
+    on_both(|_edition| {
+        let app = App::new("kept", &["keep_artworks", "keep_videos", "bring_in"]);
+        app.written_elsewhere("Theirs.procraft", &package_bytes("Theirs", [9, 9, 9, 255]));
+        app.written_elsewhere("Dragon.procraft", &package_bytes("Someone else's dragon", [9, 9, 9, 255]));
+        app.written_elsewhere("readme.txt", b"hello");
+        let a = app.artwork("Dragon", [1, 0, 0, 255]);
+        let b = app.artwork("Wyvern", [0, 1, 0, 255]);
+        for round in 0..4u8 {
+            app.save_over(&a, "Dragon", [round, 0, 0, 255]);
+            app.saved(&a);
+            app.saved(&b);
+            app.plugins.gallery_opened(Arc::clone(&app.store));
+            app.written_elsewhere("Wyvern.procraft", &package_bytes("Wyvern", [round, round, 1, 255]));
+            app.plugins.gallery_opened(Arc::clone(&app.store));
+            // renamed: its file renamed with it
+            app.store.rename(a.to_string_lossy().into_owned(), format!("Dragon {round}"));
+            app.saved(&a);
+            let video = app.root.join("lapse.mp4");
+            std::fs::write(&video, [round; 64]).unwrap();
+            app.video(&video, "Wyvern");
+            app.store.delete(b.to_string_lossy().into_owned());
+        }
+        let seen = app.access.seen.lock().unwrap().clone();
+        let there: BTreeSet<String> = app.folder_files().into_keys().collect();
+        // a file of the app's renamed with its artwork is still there, under the name it took
+        let renamed = app.access.renamed.lock().unwrap().clone();
+        let gone: Vec<&String> =
+            seen.difference(&there).filter(|n| !renamed.iter().any(|(from, _)| from == *n)).collect();
+        println!(
+            "{} files seen in the folder over the run, {} there now, {} renamed with their artworks, {} gone",
+            seen.len(),
+            there.len(),
+            renamed.len(),
+            gone.len()
+        );
+        assert!(gone.is_empty(), "taken away: {gone:?}");
+        assert!(renamed.len() >= 4, "{renamed:?}");
+        assert!(renamed.iter().all(|(from, _)| from != "Dragon.procraft" && from != "Theirs.procraft"), "{renamed:?}");
+        assert_eq!(app.folder_files().get("readme.txt").map(Vec::as_slice), Some(b"hello".as_slice()));
+        let someone = app.folder_files().get("Dragon.procraft").cloned().unwrap();
+        assert_eq!(
+            package_says(&someone).0,
+            "Someone else's dragon",
+            "a file the app didn't write is never written over"
+        );
+    });
 }
 
 #[test]
 fn a_folder_out_of_reach_is_told_once_and_again_after_it_was_reached() {
-    let app = App::new("reach", &["keep_artworks", "bring_in"]);
-    let dir = app.artwork("Out of reach", [1, 2, 3, 255]);
-    app.access.unreachable.store(true, Ordering::Relaxed);
-    let mut told = Vec::new();
-    for _ in 0..5 {
+    on_both(|edition| {
+        let app = App::new("reach", &["keep_artworks", "bring_in"]);
+        let dir = app.artwork("Out of reach", [1, 2, 3, 255]);
+        app.access.unreachable.store(true, Ordering::Relaxed);
+        let mut told = Vec::new();
+        // what each says: the app's words for version 1's, the plugin's own for version 2's
+        let said = |told: &[String]| {
+            told.len() == 1
+                && match edition {
+                    Edition::V1 => told[0] == FOLDER_UNREACHABLE,
+                    Edition::V2 => told[0].contains("can't be reached"),
+                }
+        };
+        for _ in 0..5 {
+            app.saved(&dir);
+            told.extend(app.told());
+            told.extend(app.plugins.gallery_opened(Arc::clone(&app.store)).notice);
+            told.extend(app.told());
+        }
+        println!("folder out of reach through 5 saves and 5 gallery openings: told {} time(s)", told.len());
+        assert!(said(&told), "{told:?}");
+        // the app goes on: the artwork as it was, nothing in the gallery changed
+        assert_eq!(app.gallery().len(), 1);
+        assert!(Stamp::of_artwork(&dir).is_some());
+        // reached again: works, and the next time it can't be, told again, once
+        app.access.unreachable.store(false, Ordering::Relaxed);
         app.saved(&dir);
-        told.extend(app.folders().take_notice());
-        told.extend(app.plugins.gallery_opened(Arc::clone(&app.store)).notice);
-    }
-    println!("folder out of reach through 5 saves and 5 gallery openings: told {} time(s)", told.len());
-    assert_eq!(told, [FOLDER_UNREACHABLE]);
-    // the app goes on: the artwork as it was, nothing in the gallery changed
-    assert_eq!(app.gallery().len(), 1);
-    assert!(Stamp::of_artwork(&dir).is_some());
-    // reached again: works, and the next time it can't be, told again, once
-    app.access.unreachable.store(false, Ordering::Relaxed);
-    app.saved(&dir);
-    assert_eq!(app.folder_files().len(), 1);
-    app.access.unreachable.store(true, Ordering::Relaxed);
-    let mut again = Vec::new();
-    for _ in 0..3 {
-        app.saved(&dir);
-        again.extend(app.plugins.gallery_opened(Arc::clone(&app.store)).notice);
-    }
-    assert_eq!(again, [FOLDER_UNREACHABLE]);
-    // a folder picked again starts afresh
-    app.access.unreachable.store(false, Ordering::Relaxed);
-    assert!(app.plugins.set_folder(
-        format!("{ID}.folder"),
-        app.folder.to_string_lossy().into_owned(),
-        "Synced".to_owned()
-    ));
-    assert_eq!(app.folders().take_notice(), None);
+        assert_eq!(app.folder_files().len(), 1);
+        app.access.unreachable.store(true, Ordering::Relaxed);
+        let mut again = Vec::new();
+        for _ in 0..3 {
+            app.saved(&dir);
+            again.extend(app.told());
+            again.extend(app.plugins.gallery_opened(Arc::clone(&app.store)).notice);
+            again.extend(app.told());
+        }
+        assert!(said(&again), "{again:?}");
+        // a folder picked again starts afresh
+        app.access.unreachable.store(false, Ordering::Relaxed);
+        assert!(app.plugins.set_folder(
+            format!("{ID}.folder"),
+            app.folder.to_string_lossy().into_owned(),
+            "Synced".to_owned()
+        ));
+        app.done();
+        assert_eq!(app.told(), Vec::<String>::new());
+    });
 }
 
 #[test]
@@ -744,36 +878,50 @@ fn a_session_tells_a_folder_out_of_reach_with_its_other_notices() {
 
 #[test]
 fn with_the_plugin_off_nothing_goes_to_a_folder_or_comes_from_one() {
-    for (name, on) in [("off", &[][..]), ("features-off", &["none"][..])] {
-        let app = App::new(name, &[]);
-        if on == ["none"] {
-            // on, its features each off
-            assert!(app.plugins.set_on(ID.to_owned(), true));
+    on_both(|edition| {
+        for (name, on) in [("off", &[][..]), ("features-off", &["none"][..]), ("no-folder", &["all"][..])] {
+            let app = App::new(name, &[]);
+            if on == ["none"] {
+                // on, its features each off
+                assert!(app.plugins.set_on(ID.to_owned(), true));
+            }
+            if on == ["all"] {
+                // on, every feature on, but no folder picked
+                assert!(app.plugins.clear_file(format!("{ID}.folder")));
+                assert!(app.plugins.set_on(ID.to_owned(), true));
+                for feature in ["keep_artworks", "keep_videos", "bring_in"] {
+                    assert!(app.plugins.set_switch(format!("{ID}.{feature}"), true));
+                }
+            }
+            app.done();
+            app.written_elsewhere("Theirs.procraft", &package_bytes("Theirs", [9, 9, 9, 255]));
+            let dir = app.artwork("Mine", [1, 1, 1, 255]);
+            let package = app.root.join("mine.procraft");
+            std::fs::write(&package, package_bytes("Mine", [1, 1, 1, 255])).unwrap();
+            let s = CanvasSession::open_package(package.to_string_lossy().into_owned()).unwrap();
+            s.use_plugins(Arc::clone(&app.plugins));
+            for _ in 0..20 {
+                s.save(dir.to_string_lossy().into_owned()).unwrap();
+            }
+            let video = app.root.join("lapse.mp4");
+            std::fs::write(&video, [1u8; 16]).unwrap();
+            assert!(!app.plugins.video_exported(video.to_string_lossy().into_owned(), "Mine".to_owned()));
+            assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+            app.done();
+            println!("{name}: 20 saves, a video and the gallery: {} calls on the folder", app.access.calls());
+            assert_eq!(app.access.calls(), 0, "{name}");
+            assert_eq!(app.cpu.made.load(Ordering::Relaxed), 0, "{name}");
+            let folders = app.folders();
+            let queue = locked(&folders.queue);
+            // (version 1's features on wake the app's worker, which finds no folder and stops a
+            // second later; off, nothing wakes it)
+            let woken = edition == Edition::V1 && name == "no-folder";
+            assert!(queue.jobs.is_empty() && (woken || !queue.worker), "{name}");
+            drop(queue);
+            assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Theirs.procraft"]);
+            assert_eq!(app.gallery().len(), 1);
         }
-        app.written_elsewhere("Theirs.procraft", &package_bytes("Theirs", [9, 9, 9, 255]));
-        let dir = app.artwork("Mine", [1, 1, 1, 255]);
-        let package = app.root.join("mine.procraft");
-        std::fs::write(&package, package_bytes("Mine", [1, 1, 1, 255])).unwrap();
-        let s = CanvasSession::open_package(package.to_string_lossy().into_owned()).unwrap();
-        s.use_plugins(Arc::clone(&app.plugins));
-        for _ in 0..20 {
-            s.save(dir.to_string_lossy().into_owned()).unwrap();
-        }
-        let video = app.root.join("lapse.mp4");
-        std::fs::write(&video, [1u8; 16]).unwrap();
-        assert!(!app.plugins.video_exported(video.to_string_lossy().into_owned(), "Mine".to_owned()));
-        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
-        assert!(app.folders().wait_done(Duration::from_secs(5)));
-        println!("{name}: 20 saves, a video and the gallery: {} calls on the folder", app.access.calls());
-        assert_eq!(app.access.calls(), 0, "{name}");
-        assert_eq!(app.cpu.made.load(Ordering::Relaxed), 0, "{name}");
-        let folders = app.folders();
-        let queue = locked(&folders.queue);
-        assert!(queue.jobs.is_empty() && !queue.worker, "{name}");
-        drop(queue);
-        assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Theirs.procraft"]);
-        assert_eq!(app.gallery().len(), 1);
-    }
+    });
 }
 
 #[test]
@@ -820,23 +968,40 @@ fn the_storage_folder_the_app_comes_with_names_its_folder_as_its_features_say() 
     let plugins = Plugins::with_bundled(root.join("plugins").to_string_lossy().into_owned());
     let card = plugins.plugins().into_iter().find(|p| p.id == ID).unwrap();
     assert!(!card.on, "it comes off");
-    let folders = plugins.folders();
-    let named = |folders: &Folders| {
-        [Hook::ArtworkSaved, Hook::VideoExported, Hook::GalleryOpened].map(|h| folders.target(h).is_some())
+    // version 2: it does the work itself, told what each feature needs (nothing while it is off)
+    assert_eq!(card.api, 1);
+    let hooks = plugins.hooks();
+    let told = |plugins: &Plugins| {
+        quiet(plugins);
+        [Hook::ArtworkSaved, Hook::VideoExported, Hook::GalleryOpened].map(|h| hooks.listens(h))
     };
     let location = root.join("synced").to_string_lossy().into_owned();
     assert!(plugins.set_folder(format!("{ID}.folder"), location.clone(), "Synced".to_owned()));
-    assert_eq!(named(&folders), [false; 3], "off");
+    assert_eq!(told(&plugins), [false; 3], "off");
     assert!(plugins.set_on(ID.to_owned(), true));
-    assert_eq!(named(&folders), [false; 3], "on, every feature off");
+    let started = Instant::now();
+    while hooks.v2_host(ID).is_none() {
+        assert!(started.elapsed() < Duration::from_secs(30), "it never ran");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(told(&plugins), [false; 3], "on, every feature off");
     for (feature, now) in
         [("keep_artworks", [true, false, false]), ("keep_videos", [true, true, false]), ("bring_in", [true; 3])]
     {
         assert!(plugins.set_switch(format!("{ID}.{feature}"), true));
-        assert_eq!(named(&folders), now, "{feature}");
+        assert_eq!(told(&plugins), now, "{feature}");
     }
-    let target = folders.target(Hook::GalleryOpened).unwrap();
-    assert_eq!((target.key.as_str(), target.location.as_str()), (format!("{ID}.folder").as_str(), location.as_str()));
+    // the folder granted to it by its card's key, its notes kept where the app keeps a card's
+    let grants = plugins.folder_grants(ID);
+    assert_eq!(grants.get("folder").map(|g| g.location.as_str()), Some(location.as_str()));
+    let notes =
+        crate::plugin_file::chosen_folder_paths(Path::new(&root.join("plugins")), ID, &format!("{ID}.folder")).2;
+    assert_eq!(grants.notes_path("folder"), Some(notes));
+    // and the version 1 work done for none of it
+    let folders = plugins.folders();
+    assert!(
+        [Hook::ArtworkSaved, Hook::VideoExported, Hook::GalleryOpened].iter().all(|h| folders.target(*h).is_none())
+    );
     // the card: the folder at its top, the three features under it with their words
     let card = plugins.plugins().into_iter().find(|p| p.id == ID).unwrap();
     assert!(
@@ -850,80 +1015,151 @@ fn the_storage_folder_the_app_comes_with_names_its_folder_as_its_features_say() 
     assert!(card.features.iter().all(|f| !f.description.is_empty()));
     assert!(card.features.last().unwrap().description.starts_with("Careful"));
     assert!(plugins.clear_file(format!("{ID}.folder")));
-    assert_eq!(named(&folders), [false; 3], "no folder picked");
+    assert!(plugins.folder_grants(ID).get("folder").is_none(), "no folder picked");
+    drop(plugins);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Version 2's own waits: saves close together are one package once they stop, as version 1's
+/// were (its waits made 1/66 as long).
+#[test]
+fn version_2_s_saves_close_together_are_one_package_once_they_stop() {
+    EDITION.set(Edition::V2);
+    let running = Running(Edition::V2);
+    let app = App::new("settle-v2", &["keep_artworks"]);
+    // 150 ms after the last save, at most 1.8 s after the first
+    app.plugins.scale_timers(0.015);
+    let dir = app.artwork("Settled", [1, 2, 3, 255]);
+    let started = Instant::now();
+    for _ in 0..20 {
+        app.plugins
+            .hooks()
+            .post_v2(crate::plugin_host::PluginEvent::DocumentSave, &crate::project::document_saved(&dir));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.done();
+    let made = app.cpu.made.load(Ordering::Relaxed);
+    println!("20 saves 10 ms apart: {made} package, written {:?} after the first", started.elapsed());
+    assert_eq!(made, 1);
+    assert_eq!(app.folder_files().len(), 1);
+    drop(running);
+}
+
+/// An artwork busy each time its package is asked for (a stroke under way) is asked again before
+/// long, and written once it can be.
+#[test]
+fn a_busy_artwork_is_written_once_it_can_be() {
+    on_both(|_edition| {
+        let app = App::new("busy", &["keep_artworks"]);
+        let dir = app.artwork("Busy", [1, 2, 3, 255]);
+        app.cpu.busy.store(3, Ordering::Relaxed);
+        app.saved(&dir);
+        assert_eq!(app.cpu.made.load(Ordering::Relaxed), 1);
+        assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Busy.procraft"]);
+        assert_eq!(app.access.writes.load(Ordering::Relaxed), 1);
+    });
 }
 
 #[test]
 fn a_time_lapse_video_goes_into_the_folder_too() {
-    let app = App::new("video", &["keep_videos"]);
-    let video = app.root.join("export.mp4");
-    std::fs::write(&video, [1u8; 100]).unwrap();
-    assert!(app.plugins.video_exported(video.to_string_lossy().into_owned(), "Dragon".to_owned()));
-    assert!(app.folders().wait_done(Duration::from_secs(10)));
-    assert_eq!(app.folder_files().get("Dragon time-lapse.mp4").map(Vec::len), Some(100));
-    // exported again: over its own
-    std::fs::write(&video, [2u8; 50]).unwrap();
-    assert!(app.plugins.video_exported(video.to_string_lossy().into_owned(), "Dragon".to_owned()));
-    assert!(app.folders().wait_done(Duration::from_secs(10)));
-    assert_eq!(app.folder_files().get("Dragon time-lapse.mp4").map(Vec::len), Some(50));
-    // one there someone else wrote under that name: never over it
-    app.written_elsewhere("Wyvern time-lapse.mp4", &[9u8; 10]);
-    assert!(app.plugins.video_exported(video.to_string_lossy().into_owned(), "Wyvern".to_owned()));
-    assert!(app.folders().wait_done(Duration::from_secs(10)));
+    on_both(|_edition| {
+        let app = App::new("video", &["keep_videos"]);
+        let video = app.root.join("export.mp4");
+        std::fs::write(&video, [1u8; 100]).unwrap();
+        app.video(&video, "Dragon");
+        assert_eq!(app.folder_files().get("Dragon time-lapse.mp4").map(Vec::len), Some(100));
+        // exported again: over its own
+        std::fs::write(&video, [2u8; 50]).unwrap();
+        app.video(&video, "Dragon");
+        assert_eq!(app.folder_files().get("Dragon time-lapse.mp4").map(Vec::len), Some(50));
+        // one there someone else wrote under that name: never over it
+        app.written_elsewhere("Wyvern time-lapse.mp4", &[9u8; 10]);
+        app.video(&video, "Wyvern");
+        let files = app.folder_files();
+        assert_eq!(files.get("Wyvern time-lapse.mp4").map(Vec::len), Some(10));
+        assert_eq!(files.get("Wyvern time-lapse 2.mp4").map(Vec::len), Some(50));
+        // the video stays where the app made it, and the copy version 2's was handed is let go
+        assert!(video.exists());
+        let handed = app.root.join("plugins").join(ID).join("data").join(crate::plugin_host::EXPORTS);
+        assert_eq!(std::fs::read_dir(handed).map_or(0, Iterator::count), 0);
+    });
+}
+
+/// In an app whose videos are animations (`export.done` of kind `video`), version 2's puts each one
+/// exported in the folder under the name the app gave it, over its own as a time-lapse goes over
+/// its own; another kind of export (a picture) stays out.
+#[test]
+fn an_animation_video_exported_goes_into_the_folder_under_its_own_name() {
+    EDITION.set(Edition::V2);
+    let running = Running(Edition::V2);
+    let app = App::new("animation", &["keep_videos"]);
+    let video = app.root.join("Walk cycle.mp4");
+    std::fs::write(&video, [3u8; 40]).unwrap();
+    app.plugins.export_done("video", &video, "Walk cycle");
+    app.done();
+    std::fs::write(&video, [4u8; 30]).unwrap();
+    app.plugins.export_done("video", &video, "Walk cycle");
+    app.done();
+    let picture = app.root.join("Walk cycle.png");
+    std::fs::write(&picture, [5u8; 20]).unwrap();
+    app.plugins.export_done("image", &picture, "Walk cycle");
+    app.done();
     let files = app.folder_files();
-    assert_eq!(files.get("Wyvern time-lapse.mp4").map(Vec::len), Some(10));
-    assert_eq!(files.get("Wyvern time-lapse 2.mp4").map(Vec::len), Some(50));
-    // the video stays where the app made it
-    assert!(video.exists());
+    assert_eq!(files.keys().collect::<Vec<_>>(), ["Walk cycle.mp4"]);
+    assert_eq!(files.get("Walk cycle.mp4").map(Vec::len), Some(30));
+    drop(running);
 }
 
 /// The packages written for the folder are Share's, byte for byte: made from the artwork while it
 /// is open (20 saves of it, painted between), and from its folder once it was left.
 #[test]
 fn twenty_saves_of_an_open_artwork_write_shares_package_each_time() {
-    use crate::tests::{pixel, sample, session};
-    let Some(s) = session(96, 96) else { return };
-    let app = App::new("share", &["keep_artworks"]);
-    app.folders().use_maker(Arc::new(SharePackages), AT_ONCE);
-    let dir = PathBuf::from(app.store.new_folder(None));
-    let at = dir.to_string_lossy().into_owned();
-    s.set_name("Share's".to_owned());
-    s.use_plugins(Arc::clone(&app.plugins));
-    let share = app.root.join("share.procraft");
-    let mut took = Duration::ZERO;
-    for i in 0..20 {
-        let y = 8.0 + i as f32 * 4.0;
-        s.set_color((i as f32 * 0.37).fract(), 0.5, 0.2);
-        s.stroke_begin(crate::PointerKind::Stylus, vec![sample(8.0, y, 0.0)]);
-        s.stroke_add(vec![sample(80.0, y + 3.0, 16.0)]);
+    on_both(|_edition| {
+        use crate::tests::{pixel, sample, session};
+        let Some(s) = session(96, 96) else { return };
+        let app = App::new("share", &["keep_artworks"]);
+        app.folders().use_maker(Arc::new(SharePackages), AT_ONCE);
+        let dir = PathBuf::from(app.store.new_folder(None));
+        let at = dir.to_string_lossy().into_owned();
+        s.set_name("Share's".to_owned());
+        s.use_plugins(Arc::clone(&app.plugins));
+        // open there, as the app keeps it saved there
+        opened(&dir, Arc::downgrade(&s));
+        let share = app.root.join("share.procraft");
+        let mut took = Duration::ZERO;
+        for i in 0..20 {
+            let y = 8.0 + i as f32 * 4.0;
+            s.set_color((i as f32 * 0.37).fract(), 0.5, 0.2);
+            s.stroke_begin(crate::PointerKind::Stylus, vec![sample(8.0, y, 0.0)]);
+            s.stroke_add(vec![sample(80.0, y + 3.0, 16.0)]);
+            s.stroke_end(vec![]);
+            let _ = pixel(&s, 0, 0);
+            s.save(at.clone()).unwrap();
+            let started = Instant::now();
+            app.done();
+            took += started.elapsed();
+            s.export_package(share.to_string_lossy().into_owned(), seed_of(&dir), time_lapse_of(&dir)).unwrap();
+            let files = app.folder_files();
+            assert_eq!(files.len(), 1, "save {i}");
+            assert_eq!(files.get("Shares.procraft"), Some(&std::fs::read(&share).unwrap()), "save {i}");
+        }
+        println!("20 saves: 20 packages identical to Share's, {:?} each on average", took / 20);
+        assert_eq!(app.access.writes.load(Ordering::Relaxed), 20);
+        // painted on once more and left: written again from its folder, as Share makes it of the
+        // artwork opened again
+        s.stroke_begin(crate::PointerKind::Stylus, vec![sample(8.0, 90.0, 0.0)]);
+        s.stroke_add(vec![sample(80.0, 92.0, 16.0)]);
         s.stroke_end(vec![]);
         let _ = pixel(&s, 0, 0);
-        s.save(at.clone()).unwrap();
-        let started = Instant::now();
-        assert!(app.folders().wait_done(Duration::from_secs(30)));
-        took += started.elapsed();
-        s.export_package(share.to_string_lossy().into_owned(), seed_of(&dir), time_lapse_of(&dir)).unwrap();
-        let files = app.folder_files();
-        assert_eq!(files.len(), 1, "save {i}");
-        assert_eq!(files.get("Shares.procraft"), Some(&std::fs::read(&share).unwrap()), "save {i}");
-    }
-    println!("20 saves: 20 packages identical to Share's, {:?} each on average", took / 20);
-    assert_eq!(app.access.writes.load(Ordering::Relaxed), 20);
-    // painted on once more and left: written again from its folder, as Share makes it of the
-    // artwork opened again
-    s.stroke_begin(crate::PointerKind::Stylus, vec![sample(8.0, 90.0, 0.0)]);
-    s.stroke_add(vec![sample(80.0, 92.0, 16.0)]);
-    s.stroke_end(vec![]);
-    let _ = pixel(&s, 0, 0);
-    let saved = Arc::clone(&s).save_to_leave(at.clone());
-    assert_eq!(saved, crate::project::Leaving::Left);
-    s.release_canvas();
-    app.saved(&dir);
-    let again = CanvasSession::open(at.clone()).unwrap();
-    assert!(again.prepare_offscreen());
-    again.export_package(share.to_string_lossy().into_owned(), seed_of(&dir), time_lapse_of(&dir)).unwrap();
-    assert_eq!(app.folder_files().get("Shares.procraft"), Some(&std::fs::read(&share).unwrap()));
+        let saved = Arc::clone(&s).save_to_leave(at.clone());
+        assert_eq!(saved, crate::project::Leaving::Left);
+        s.release_canvas();
+        app.saved(&dir);
+        let again = CanvasSession::open(at.clone()).unwrap();
+        assert!(again.prepare_offscreen());
+        again.export_package(share.to_string_lossy().into_owned(), seed_of(&dir), time_lapse_of(&dir)).unwrap();
+        assert_eq!(app.folder_files().get("Shares.procraft"), Some(&std::fs::read(&share).unwrap()));
+    });
 }
 
 /// The package made for a plugin's folder waits for a stroke under way, and never cuts it short.
@@ -954,109 +1190,117 @@ fn opened_and_left(app: &App, dir: &Path) {
     s.add_tracked_time(90_000);
     s.stop_autosave();
     s.save(at).unwrap();
-    assert!(app.folders().wait_done(Duration::from_secs(20)));
+    app.done();
 }
 
 #[test]
 fn renaming_an_artwork_renames_its_file_in_the_folder_and_writes_no_second_one() {
-    // #441: renamed in the app, it was written under its new name beside the old file, which
-    // every other device then brought in as a second artwork
-    let app = App::new("rename", &["keep_artworks", "bring_in"]);
-    let dir = app.artwork("1", [5, 6, 7, 255]);
-    app.saved(&dir);
-    assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["1.procraft"]);
-    app.store.rename(dir.to_string_lossy().into_owned(), "2".to_owned());
-    app.saved(&dir);
-    let files = app.folder_files();
-    assert_eq!(files.keys().collect::<Vec<_>>(), ["2.procraft"], "one file, renamed");
-    assert_eq!(package_says(files.get("2.procraft").unwrap()).0, "2");
-    assert_eq!(*app.access.renamed.lock().unwrap(), [("1.procraft".to_owned(), "2.procraft".to_owned())]);
-    // nothing comes back in from it, and saves as it was write nothing more
-    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
-    let writes = app.access.writes.load(Ordering::Relaxed);
-    opened_and_left(&app, &dir);
-    assert_eq!(app.access.writes.load(Ordering::Relaxed), writes, "left as it was: not written again");
-    assert_eq!(app.gallery().len(), 1);
-    // a folder that can't rename its files: written on under the name it has, never a second file
-    app.access.fail_renames.store(true, Ordering::Relaxed);
-    app.store.rename(dir.to_string_lossy().into_owned(), "3".to_owned());
-    app.saved(&dir);
-    let files = app.folder_files();
-    assert_eq!(files.keys().collect::<Vec<_>>(), ["2.procraft"]);
-    assert_eq!(package_says(files.get("2.procraft").unwrap()).0, "3");
-    // and renamed once it can be
-    app.access.fail_renames.store(false, Ordering::Relaxed);
-    app.save_over(&dir, "3", [8, 8, 8, 255]);
-    app.saved(&dir);
-    assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["3.procraft"]);
-    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
-    assert_eq!(app.gallery().len(), 1);
+    on_both(|_edition| {
+        // #441: renamed in the app, it was written under its new name beside the old file, which
+        // every other device then brought in as a second artwork
+        let app = App::new("rename", &["keep_artworks", "bring_in"]);
+        let dir = app.artwork("1", [5, 6, 7, 255]);
+        app.saved(&dir);
+        assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["1.procraft"]);
+        app.store.rename(dir.to_string_lossy().into_owned(), "2".to_owned());
+        app.saved(&dir);
+        let files = app.folder_files();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["2.procraft"], "one file, renamed");
+        assert_eq!(package_says(files.get("2.procraft").unwrap()).0, "2");
+        assert_eq!(*app.access.renamed.lock().unwrap(), [("1.procraft".to_owned(), "2.procraft".to_owned())]);
+        // nothing comes back in from it, and saves as it was write nothing more
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+        let writes = app.access.writes.load(Ordering::Relaxed);
+        opened_and_left(&app, &dir);
+        assert_eq!(app.access.writes.load(Ordering::Relaxed), writes, "left as it was: not written again");
+        assert_eq!(app.gallery().len(), 1);
+        // a folder that can't rename its files: written on under the name it has, never a second file
+        app.access.fail_renames.store(true, Ordering::Relaxed);
+        app.store.rename(dir.to_string_lossy().into_owned(), "3".to_owned());
+        app.saved(&dir);
+        let files = app.folder_files();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["2.procraft"]);
+        assert_eq!(package_says(files.get("2.procraft").unwrap()).0, "3");
+        // and renamed once it can be
+        app.access.fail_renames.store(false, Ordering::Relaxed);
+        app.save_over(&dir, "3", [8, 8, 8, 255]);
+        app.saved(&dir);
+        assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["3.procraft"]);
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+        assert_eq!(app.gallery().len(), 1);
+    });
 }
 
 #[test]
 fn an_artwork_opened_and_left_as_it_was_takes_a_newer_one_from_the_folder_over_it() {
-    // #441: edited on another device, then opened (and left) here before the gallery brought it
-    // in: leaving saved it, which counted as a change here, so the newer one came in beside it as
-    // a copy "(from folder)", and this one went to the folder under a name of its own
-    let app = App::new("left-as-it-was", &["keep_artworks", "bring_in"]);
-    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
-    app.saved(&dragon);
-    let writes = app.access.writes.load(Ordering::Relaxed);
-    app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [40, 50, 60, 255]));
-    opened_and_left(&app, &dragon);
-    assert_eq!(app.access.writes.load(Ordering::Relaxed), writes, "nothing written over theirs, nor beside it");
-    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
-    assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
-    let gallery = app.gallery();
-    assert_eq!(gallery.len(), 1, "{gallery:?}");
-    let now = &gallery[0].1;
-    assert_eq!(artwork_colour(now), [40, 50, 60, 255]);
-    // painted on here from then on, it goes over the same file
-    app.save_over(now, "Dragon", [9, 9, 9, 255]);
-    app.saved(now);
-    let files = app.folder_files();
-    assert_eq!(files.keys().collect::<Vec<_>>(), ["Dragon.procraft"]);
-    assert_ne!(files.get("Dragon.procraft"), Some(&package_bytes("Dragon", [40, 50, 60, 255])), "written over");
-    assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    on_both(|_edition| {
+        // #441: edited on another device, then opened (and left) here before the gallery brought it
+        // in: leaving saved it, which counted as a change here, so the newer one came in beside it as
+        // a copy "(from folder)", and this one went to the folder under a name of its own
+        let app = App::new("left-as-it-was", &["keep_artworks", "bring_in"]);
+        let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+        app.saved(&dragon);
+        let writes = app.access.writes.load(Ordering::Relaxed);
+        app.written_elsewhere("Dragon.procraft", &package_bytes("Dragon", [40, 50, 60, 255]));
+        opened_and_left(&app, &dragon);
+        assert_eq!(app.access.writes.load(Ordering::Relaxed), writes, "nothing written over theirs, nor beside it");
+        let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+        assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
+        let gallery = app.gallery();
+        assert_eq!(gallery.len(), 1, "{gallery:?}");
+        let now = &gallery[0].1;
+        assert_eq!(artwork_colour(now), [40, 50, 60, 255]);
+        // painted on here from then on, it goes over the same file
+        app.save_over(now, "Dragon", [9, 9, 9, 255]);
+        app.saved(now);
+        let files = app.folder_files();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["Dragon.procraft"]);
+        assert_ne!(files.get("Dragon.procraft"), Some(&package_bytes("Dragon", [40, 50, 60, 255])), "written over");
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    });
 }
 
 #[test]
 fn a_file_renamed_in_the_folder_by_another_device_is_followed_not_brought_in_again() {
-    let app = App::new("renamed-there", &["keep_artworks", "bring_in"]);
-    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
-    app.saved(&dragon);
-    // another device's artwork renamed: the file renamed as it was (its size and time kept)
-    std::fs::rename(app.folder.join("Dragon.procraft"), app.folder.join("Wyvern.procraft")).unwrap();
-    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
-    assert_eq!(brought, FolderBroughtIn::default(), "followed, nothing brought in");
-    // saved here as it was: nothing written, the old name not put back
-    opened_and_left(&app, &dragon);
-    assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
-    // then written there with its new name: it comes in over this one
-    app.written_elsewhere("Wyvern.procraft", &package_bytes("Wyvern", [3, 3, 3, 255]));
-    let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
-    assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
-    let gallery = app.gallery();
-    assert_eq!(gallery.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Wyvern"]);
-    // and painted on here, it goes over that file
-    app.save_over(&gallery[0].1, "Wyvern", [4, 4, 4, 255]);
-    app.saved(&gallery[0].1);
-    assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
+    on_both(|_edition| {
+        let app = App::new("renamed-there", &["keep_artworks", "bring_in"]);
+        let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+        app.saved(&dragon);
+        // another device's artwork renamed: the file renamed as it was (its size and time kept)
+        std::fs::rename(app.folder.join("Dragon.procraft"), app.folder.join("Wyvern.procraft")).unwrap();
+        let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+        assert_eq!(brought, FolderBroughtIn::default(), "followed, nothing brought in");
+        // saved here as it was: nothing written, the old name not put back
+        opened_and_left(&app, &dragon);
+        assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
+        // then written there with its new name: it comes in over this one
+        app.written_elsewhere("Wyvern.procraft", &package_bytes("Wyvern", [3, 3, 3, 255]));
+        let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+        assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
+        let gallery = app.gallery();
+        assert_eq!(gallery.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Wyvern"]);
+        // and painted on here, it goes over that file
+        app.save_over(&gallery[0].1, "Wyvern", [4, 4, 4, 255]);
+        app.saved(&gallery[0].1);
+        assert_eq!(app.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
+    });
 }
 
 #[test]
 fn a_file_taken_out_of_the_folder_is_not_put_back_unless_its_artwork_changes() {
-    let app = App::new("taken-out", &["keep_artworks"]);
-    let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
-    app.saved(&dragon);
-    std::fs::remove_file(app.folder.join("Dragon.procraft")).unwrap();
-    opened_and_left(&app, &dragon);
-    assert!(app.folder_files().is_empty(), "not put back");
-    app.save_over(&dragon, "Dragon", [3, 3, 3, 255]);
-    app.saved(&dragon);
-    let files = app.folder_files();
-    assert_eq!(files.len(), 1, "{:?}", files.keys());
-    assert_eq!(package_says(files.values().next().unwrap()).0, "Dragon");
+    on_both(|_edition| {
+        let app = App::new("taken-out", &["keep_artworks"]);
+        let dragon = app.artwork("Dragon", [2, 2, 2, 255]);
+        app.saved(&dragon);
+        std::fs::remove_file(app.folder.join("Dragon.procraft")).unwrap();
+        opened_and_left(&app, &dragon);
+        assert!(app.folder_files().is_empty(), "not put back");
+        app.save_over(&dragon, "Dragon", [3, 3, 3, 255]);
+        app.saved(&dragon);
+        let files = app.folder_files();
+        assert_eq!(files.len(), 1, "{:?}", files.keys());
+        assert_eq!(package_says(files.values().next().unwrap()).0, "Dragon");
+    });
 }
 
 #[test]
@@ -1102,60 +1346,62 @@ fn saves_count_what_changed_an_artwork_not_its_being_saved() {
 
 #[test]
 fn two_devices_sharing_a_folder_keep_one_file_through_edits_on_each_and_a_rename() {
-    // #441 end to end: two devices' apps keeping their artworks in one folder
-    let pause = || std::thread::sleep(Duration::from_millis(30));
-    let a = App::new("two-a", &["keep_artworks", "bring_in"]);
-    let b = App::sharing("two-b", &["keep_artworks", "bring_in"], &a.folder);
-    let dragon = a.artwork("Dragon", [1, 2, 3, 255]);
-    a.saved(&dragon);
-    assert_eq!(b.plugins.gallery_opened(Arc::clone(&b.store)).added, 1);
-    let on_b = b.gallery()[0].1.clone();
-    // B opened and left it as it was: nothing written back
-    opened_and_left(&b, &on_b);
-    assert_eq!(b.access.writes.load(Ordering::Relaxed), 0);
-    // edited on B, written over the same file
-    pause();
-    b.save_over(&on_b, "Dragon", [4, 5, 6, 255]);
-    b.saved(&on_b);
-    assert_eq!(a.folder_files().keys().collect::<Vec<_>>(), ["Dragon.procraft"]);
-    // A opens and leaves it before its gallery brings that in: nothing written, beside or over
-    let writes = a.access.writes.load(Ordering::Relaxed);
-    opened_and_left(&a, &dragon);
-    assert_eq!(a.access.writes.load(Ordering::Relaxed), writes);
-    // then its gallery brings B's in over its own: one artwork, B's picture, one file
-    let brought = a.plugins.gallery_opened(Arc::clone(&a.store));
-    assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
-    let on_a = a.gallery()[0].1.clone();
-    assert_eq!(a.gallery().len(), 1);
-    let in_folder = |app: &App| package_says(app.folder_files().get("Dragon.procraft").unwrap()).1;
-    assert_eq!(artwork_colour(&on_a), in_folder(&a), "B's, as it wrote it");
-    assert_eq!(b.plugins.gallery_opened(Arc::clone(&b.store)), FolderBroughtIn::default());
-    // edited on A in turn: B takes it over its own
-    pause();
-    a.save_over(&on_a, "Dragon", [7, 8, 9, 255]);
-    a.saved(&on_a);
-    let brought = b.plugins.gallery_opened(Arc::clone(&b.store));
-    assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
-    assert_eq!(b.gallery().len(), 1);
-    assert_eq!(artwork_colour(&b.gallery()[0].1), in_folder(&b), "A's, as it wrote it");
-    // renamed on A: the file renamed and written; never a second file
-    pause();
-    a.store.rename(on_a.to_string_lossy().into_owned(), "Wyvern".to_owned());
-    a.saved(&on_a);
-    assert_eq!(a.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
-    // B (which saw only the file renamed and rewritten at once) brings it in, and its own copy,
-    // left as it was, is never put back in the folder under its old name
-    assert_eq!(b.plugins.gallery_opened(Arc::clone(&b.store)).added, 1);
-    let old_on_b = b.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1;
-    opened_and_left(&b, &old_on_b);
-    b.saved(&old_on_b);
-    assert_eq!(a.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
-    println!(
-        "two devices: {} writes and {} renames by A, {} writes by B, files at the end: {:?}",
-        a.access.writes.load(Ordering::Relaxed),
-        a.access.renamed.lock().unwrap().len(),
-        b.access.writes.load(Ordering::Relaxed),
-        a.folder_files().keys().collect::<Vec<_>>()
-    );
-    drop(b);
+    on_both(|_edition| {
+        // #441 end to end: two devices' apps keeping their artworks in one folder
+        let pause = || std::thread::sleep(Duration::from_millis(30));
+        let a = App::new("two-a", &["keep_artworks", "bring_in"]);
+        let b = App::sharing("two-b", &["keep_artworks", "bring_in"], &a.folder);
+        let dragon = a.artwork("Dragon", [1, 2, 3, 255]);
+        a.saved(&dragon);
+        assert_eq!(b.plugins.gallery_opened(Arc::clone(&b.store)).added, 1);
+        let on_b = b.gallery()[0].1.clone();
+        // B opened and left it as it was: nothing written back
+        opened_and_left(&b, &on_b);
+        assert_eq!(b.access.writes.load(Ordering::Relaxed), 0);
+        // edited on B, written over the same file
+        pause();
+        b.save_over(&on_b, "Dragon", [4, 5, 6, 255]);
+        b.saved(&on_b);
+        assert_eq!(a.folder_files().keys().collect::<Vec<_>>(), ["Dragon.procraft"]);
+        // A opens and leaves it before its gallery brings that in: nothing written, beside or over
+        let writes = a.access.writes.load(Ordering::Relaxed);
+        opened_and_left(&a, &dragon);
+        assert_eq!(a.access.writes.load(Ordering::Relaxed), writes);
+        // then its gallery brings B's in over its own: one artwork, B's picture, one file
+        let brought = a.plugins.gallery_opened(Arc::clone(&a.store));
+        assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
+        let on_a = a.gallery()[0].1.clone();
+        assert_eq!(a.gallery().len(), 1);
+        let in_folder = |app: &App| package_says(app.folder_files().get("Dragon.procraft").unwrap()).1;
+        assert_eq!(artwork_colour(&on_a), in_folder(&a), "B's, as it wrote it");
+        assert_eq!(b.plugins.gallery_opened(Arc::clone(&b.store)), FolderBroughtIn::default());
+        // edited on A in turn: B takes it over its own
+        pause();
+        a.save_over(&on_a, "Dragon", [7, 8, 9, 255]);
+        a.saved(&on_a);
+        let brought = b.plugins.gallery_opened(Arc::clone(&b.store));
+        assert_eq!((brought.added, brought.updated, brought.copies), (0, 1, 0));
+        assert_eq!(b.gallery().len(), 1);
+        assert_eq!(artwork_colour(&b.gallery()[0].1), in_folder(&b), "A's, as it wrote it");
+        // renamed on A: the file renamed and written; never a second file
+        pause();
+        a.store.rename(on_a.to_string_lossy().into_owned(), "Wyvern".to_owned());
+        a.saved(&on_a);
+        assert_eq!(a.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
+        // B (which saw only the file renamed and rewritten at once) brings it in, and its own copy,
+        // left as it was, is never put back in the folder under its old name
+        assert_eq!(b.plugins.gallery_opened(Arc::clone(&b.store)).added, 1);
+        let old_on_b = b.gallery().into_iter().find(|(n, _)| n == "Dragon").unwrap().1;
+        opened_and_left(&b, &old_on_b);
+        b.saved(&old_on_b);
+        assert_eq!(a.folder_files().keys().collect::<Vec<_>>(), ["Wyvern.procraft"]);
+        println!(
+            "two devices: {} writes and {} renames by A, {} writes by B, files at the end: {:?}",
+            a.access.writes.load(Ordering::Relaxed),
+            a.access.renamed.lock().unwrap().len(),
+            b.access.writes.load(Ordering::Relaxed),
+            a.folder_files().keys().collect::<Vec<_>>()
+        );
+        drop(b);
+    });
 }

@@ -135,11 +135,21 @@ fn an_update_keeps_what_a_version_2_plugin_stored_and_removing_it_takes_it_away(
     assert_eq!(plugins.install(package(&manifest(HELLO, "Hello"), &storing)), None);
     assert!(plugins.set_on(HELLO.into(), true));
     until("it stored", || kept(&dir, HELLO).storage.get("n") == Some(&json!(7)));
+    // a folder granted to it, and its notes
+    use craft_plugin_host::folders::Grants;
+    let mut grants = Grants::read(Path::new(&dir), HELLO);
+    let handle = grants.grant("/a/folder", "Folder").unwrap();
+    grants.write(&crate::plugin_api::AppStorage, Path::new(&dir), HELLO).unwrap();
+    let notes = grants.notes_path(&handle).unwrap();
+    std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    std::fs::write(&notes, "[1]").unwrap();
     let mut newer = manifest(HELLO, "Hello");
     newer["version"] = json!("1.1.0");
     assert_eq!(plugins.install(package(&newer, &quiet())), None);
     assert_eq!(card(&plugins, HELLO).version, "1.1.0");
     assert_eq!(kept(&dir, HELLO).storage.get("n"), Some(&json!(7)), "an update keeps it");
+    assert_eq!(Grants::read(Path::new(&dir), HELLO), grants, "and the folders granted to it");
+    assert_eq!(std::fs::read_to_string(&notes).ok().as_deref(), Some("[1]"), "and their notes");
     assert!(plugins.remove(HELLO.into()).is_some());
     assert!(!PathBuf::from(&dir).join(HELLO).exists(), "removing it takes its folder");
     assert!(!runs(&plugins, HELLO));

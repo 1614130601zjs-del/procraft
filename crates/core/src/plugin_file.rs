@@ -1355,8 +1355,8 @@ pub(crate) fn read_manifest(text: &[u8]) -> Result<Manifest, Refusal> {
     // brush engines, for code written to interface 4 or later: on the brushes hook while it has any
     let engined = has(PluginPart::Hooks) && compat.interface.is_some_and(|interface| interface >= 4);
     let mut engine_keys = HashSet::new();
-    let ending =
-        |e: &String| (1..=8).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    // (the endings as the shared host takes them, the same in every app)
+    let ending = |e: &String| craft_plugin_host::brushes::ending(e);
     let engines_fit = raw.brush_engines.len() <= MOST_ENGINES
         && raw.brush_engines.iter().all(|e| {
             let mut endings = HashSet::new();
@@ -3292,6 +3292,10 @@ pub(crate) mod tests {
         assert_eq!(of("/brush_engines", engine(json!(["a.b"]), json!(null))), Refusal::Described);
         assert_eq!(of("/brush_engines", engine(json!(["pens", "pens"]), json!(null))), Refusal::Described);
         assert_eq!(of("/brush_engines", engine(json!(["pens"]), json!("other"))), Refusal::Described);
+        // an ending up to sixteen characters long (a brush library's twelve), not seventeen
+        let long = |ending: &str| with(manifest.clone(), "/brush_engines", engine(json!([ending]), json!(null)));
+        assert!(read_package(&a_coded_file(&long("brushlibrary"), &module)).is_ok());
+        assert_eq!(of("/brush_engines", engine(json!(["abcdefghijklmnopq"]), json!(null))), Refusal::Described);
         assert!(
             read_package(&a_coded_file(
                 &with(manifest.clone(), "/brush_engines", engine(json!(["pens"]), json!(null))),

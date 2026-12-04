@@ -59,6 +59,7 @@ mod crop;
 mod crop_edit;
 mod cursor_turn;
 mod device;
+mod documents;
 mod drawn_previews;
 mod export_run;
 #[cfg(test)]

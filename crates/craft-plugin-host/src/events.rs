@@ -15,8 +15,8 @@ pub enum Event {
     LayerChange,
     /// A document was opened: `width`, `height`.
     DocumentOpen,
-    /// The document open was saved: `document` (the app's id for it) and `name`, where the app
-    /// gives them.
+    /// The document open was saved: `document` (the app's id for it, as `gallery.list` gives it)
+    /// and `name`, where the app gives them.
     DocumentSave,
     /// The paint colour changed: `rgb`. At most one waits.
     ColourChange,
@@ -24,16 +24,20 @@ pub enum Event {
     ToolChange,
     /// The frame shown changed: `frame`. At most one waits.
     FrameChange,
-    /// Something was exported: `kind` (`video`, `image`, `document`, …), `name`, and the
-    /// document's id where the app gives it.
+    /// Something was exported: `kind` (`video`, `image`, `document`, …), `name` (the document's),
+    /// `file_name` (what the app named the file, without its extension) and `extension`; and the
+    /// file itself as `file`, a copy in the plugin's own folder (`exports/…`) for it to take and
+    /// delete, where the app gives it.
     ExportDone,
     /// The gallery (the documents' list) was opened.
     GalleryOpen,
+    /// The document open was left (closed), saved: `document`.
+    DocumentClose,
 }
 
 impl Event {
     /// Every event, in the order of their bits.
-    pub const ALL: [Event; 10] = [
+    pub const ALL: [Event; 11] = [
         Event::StrokeEnd,
         Event::LayerAdd,
         Event::LayerChange,
@@ -44,6 +48,7 @@ impl Event {
         Event::FrameChange,
         Event::ExportDone,
         Event::GalleryOpen,
+        Event::DocumentClose,
     ];
 
     /// Its name, as a plugin subscribes to it and is told it. Never changed.
@@ -59,6 +64,7 @@ impl Event {
             Event::FrameChange => "frame.change",
             Event::ExportDone => "export.done",
             Event::GalleryOpen => "gallery.open",
+            Event::DocumentClose => "document.close",
         }
     }
 
@@ -118,6 +124,7 @@ mod tests {
         // the bits the apps kept before the events were shared
         assert_eq!(Event::DocumentSave.bit(), 1 << 4);
         assert_eq!(Event::FrameChange.bit(), 1 << 7);
+        assert_eq!(Event::DocumentClose.bit(), 1 << 10);
     }
 
     #[test]

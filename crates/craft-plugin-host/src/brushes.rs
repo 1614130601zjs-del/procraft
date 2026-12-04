@@ -51,6 +51,8 @@ pub const MOST_MADE: usize = i32::MAX as usize;
 /// of a tip or a texture.
 pub const MOST_ENGINES: usize = 4;
 pub const MOST_ACCEPTS: usize = 8;
+/// The most characters of a file ending an engine accepts (`brushlibrary` is twelve).
+pub const MOST_ENDING: usize = 16;
 pub const MOST_TIPS: usize = 255;
 pub const MOST_TIP_SIDE: u32 = 4096;
 /// The most a look's colours under a stroke's start may ask for (a square's side), and how often
@@ -247,9 +249,10 @@ pub struct Engine {
     pub studio: Option<String>,
 }
 
-/// Whether `ending` may be one an engine accepts: one to eight lower-case letters or digits.
+/// Whether `ending` may be one an engine accepts: one to [`MOST_ENDING`] lower-case letters or
+/// digits.
 pub fn ending(ending: &str) -> bool {
-    (1..=8).contains(&ending.len()) && ending.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    (1..=MOST_ENDING).contains(&ending.len()) && ending.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 /// Whether `engines` (as a plugin declares them, keys its own) hold up: at most [`MOST_ENGINES`],

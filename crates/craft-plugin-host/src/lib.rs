@@ -11,6 +11,7 @@ pub mod abi;
 pub mod app;
 pub mod brushes;
 pub mod digest;
+pub mod documents;
 pub mod doors;
 pub mod events;
 pub mod folders;

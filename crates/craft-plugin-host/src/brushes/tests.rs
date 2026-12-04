@@ -274,9 +274,14 @@ fn engines_are_checked_as_declared_and_files_go_to_those_that_read_them() {
     assert!(fit(std::slice::from_ref(&studio)));
     studio.studio = Some("other".into());
     assert!(!fit(&[studio]));
-    let engines = [engine("pens", &["brush", "brushset"]), engine("krita", &["kpp", "bundle"])];
+    // endings up to sixteen characters long: a brush library's twelve, not seventeen
+    assert!(fit(&[engine("pens", &["brush", "brushset", "brushlibrary"])]));
+    assert!(fit(&[engine("pens", &["abcdefghijklmnop"])]) && !fit(&[engine("pens", &["abcdefghijklmnopq"])]));
+    assert!(ending("brushlibrary") && !ending("") && !ending("brush.set") && !ending("brush-set"));
+    let engines = [engine("pens", &["brush", "brushset", "brushlibrary"]), engine("krita", &["kpp", "bundle"])];
     let reading = |name: &str| engines_for(&engines, name).map(|(i, _)| i).collect::<Vec<_>>();
     assert_eq!(reading("Set.BRUSHSET"), [0]);
+    assert_eq!(reading("Mine.brushlibrary"), [0]);
     assert_eq!(reading("a.kpp"), [1]);
     assert_eq!(reading("a.abr"), Vec::<usize>::new());
     assert_eq!(reading(""), [0, 1], "a file with no name goes to every engine");

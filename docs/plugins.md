@@ -73,8 +73,10 @@ once was: `colour-tools`, `interface-look`, `view-tools`, `brush-extras`, `layer
 `keyboard-shortcuts` rebinds keys from a panel of its own and keeps what it binds, and
 `pop-up-palette` has an action a pen's button runs, which shows a ring of the recent colours and
 brushes where the pen is. `storage-folder` has a [folder](#folders) at the top of its card and three
-features, each naming it on a hook of its own (interface 22): its artworks kept there, the time-lapse
-videos exported put there too, and what changed there brought into the gallery.
+features: its artworks kept there, the time-lapse videos exported put there too, and what changed
+there brought into the gallery. Its version 1 named the folder on a hook for each (interface 22); it
+is version 2 now and does that work itself through the app's generic methods (see
+[`plugins/v2.md`](plugins/v2.md)), going on from what version 1 noted of the folder.
 
 ## What you write
 
@@ -1449,8 +1451,11 @@ when it is gone or the app's permission to it was taken back, is told once, on t
 gallery opens, until it can be again; meanwhile the app goes on as usual. With no plugin on these
 hooks the app asks nothing and writes nothing.
 
-Storage folder, which the app comes with, names its folder on each hook while that feature is on:
-Keep artworks in a folder, Save time-lapse videos there and Bring in changes from the folder.
+Storage folder, which the app comes with, named its folder on each hook while that feature was on
+(Keep artworks in a folder, Save time-lapse videos there and Bring in changes from the folder) until
+it moved to version 2, where it does the same work itself: `document.save`, `export.done` and
+`gallery.open` tell it, and `gallery.list`, `document.export`, `gallery.import` and its folder's
+`files.*` do it. The notes the app kept of its folder are the ones it reads (`files.note`).
 
 ### Limits
 
@@ -1943,7 +1948,7 @@ manifest lists its engines:
 ```
 
 A plugin can list up to four engines. `accepts` names the endings of the files each reads, one to
-eight, each a few lower-case letters or digits. `studio` is optional: the key of one of its actions,
+eight, each one to sixteen lower-case letters or digits. `studio` is optional: the key of one of its actions,
 which needs the `panel` permission. The import screen says the plugin can read brush files and draw
 their brushes its own way.
 
