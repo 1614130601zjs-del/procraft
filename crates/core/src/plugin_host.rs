@@ -250,9 +250,11 @@ impl HostShared {
     /// what was posted to it, is done.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn idle(&self) -> bool {
-        self.started.load(Ordering::Acquire)
-            && !self.busy.load(Ordering::Acquire)
-            && locked(&self.queue).waiting.is_empty()
+        // what is on and what waits, read together under the queue's lock: the plugin's thread
+        // takes a message and says it is on it under that lock, so a message taken between reading
+        // one and the other can't read as neither
+        let queue = locked(&self.queue);
+        self.started.load(Ordering::Acquire) && !self.busy.load(Ordering::Acquire) && queue.waiting.is_empty()
     }
 
     pub(crate) fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -839,6 +841,56 @@ pub(crate) mod tests {
         assert_eq!(first["type"], "command");
         shared.stop();
         assert!(shared.next_message().is_none());
+    }
+
+    /// Idle means what was posted is done, however the threads fall: the plugin's thread taking a
+    /// message as idle is asked (busy threads beside them, as a build's load) never reads as idle
+    /// with the message not yet done.
+    #[test]
+    fn a_plugin_is_never_idle_while_a_message_posted_to_it_is_still_to_be_done() {
+        let shared = HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new());
+        shared.started.store(true, Ordering::Release);
+        let done = Arc::new(AtomicU64::new(0));
+        let plugin = {
+            let (shared, done) = (Arc::clone(&shared), Arc::clone(&done));
+            std::thread::spawn(move || {
+                while shared.next_message().is_some() {
+                    done.fetch_add(1, Ordering::Relaxed);
+                    shared.busy.store(false, Ordering::Release);
+                }
+            })
+        };
+        let spinning = Arc::new(AtomicBool::new(true));
+        let load: Vec<_> = (0..std::thread::available_parallelism().map_or(4, |n| n.get()))
+            .map(|_| {
+                let spinning = Arc::clone(&spinning);
+                std::thread::spawn(move || {
+                    while spinning.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        let mut early = 0;
+        for posted in 1..=20_000_u64 {
+            shared.post(json!({ "type": "setting", "key": "n", "value": posted }));
+            while !shared.idle() {
+                std::hint::spin_loop();
+            }
+            if done.load(Ordering::Relaxed) != posted {
+                early += 1;
+                while done.load(Ordering::Relaxed) != posted {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        spinning.store(false, Ordering::Relaxed);
+        shared.stop();
+        plugin.join().unwrap();
+        for spinner in load {
+            spinner.join().unwrap();
+        }
+        assert_eq!(early, 0, "idle with the message posted not yet done, {early} times in 20000");
     }
 
     #[test]
