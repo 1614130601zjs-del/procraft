@@ -1,4 +1,4 @@
-# Brush files
+# ProCraft brushes
 
 A plugin for ProCraft and ToonCraft (one file, a version 2 plugin naming both in its manifest's
 `apps`) that is a brush engine behind the `brush_engine` door (see the guide's "Brush engines of its

@@ -1,7 +1,7 @@
 {
   "id": "io.github.artcraftandroid.brush-engine",
-  "name": "Brush files",
-  "version": "1.0.0",
+  "name": "ProCraft brushes",
+  "version": "1.1.1",
   "minAppVersion": "0.0.8",
   "api": 1,
   "apps": {
@@ -17,7 +17,8 @@
       "label": "Brush files",
       "accepts": [
         "brush",
-        "brushset"
+        "brushset",
+        "brushlibrary"
       ]
     }
   ]
