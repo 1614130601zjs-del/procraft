@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 
 /// Each shared crate, and where its copy lives here (as the sync script has them).
-const CRATES: [(&str, &str); 1] = [("craft-plugin-sdk", "sdk/procraft-plugin")];
+const CRATES: [(&str, &str); 2] =
+    [("craft-plugin-sdk", "sdk/procraft-plugin"), ("craft-plugin-host", "crates/craft-plugin-host")];
 
 fn files(folder: &Path, at: &str, found: &mut Vec<String>) {
     for entry in std::fs::read_dir(folder.join(at)).unwrap() {

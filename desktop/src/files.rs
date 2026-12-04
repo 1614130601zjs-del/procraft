@@ -480,16 +480,19 @@ pub fn import_profile() -> Option<String> {
     name
 }
 
+/// What a plugin file's name ends with: `.craft-plugin`, the names the other Craft apps gave it
+/// (read as the same), and ProCraft's old one.
+const PLUGIN_EXTENSIONS: [&str; 4] = ["craft-plugin", "procraft-plugin", "tooncraft-plugin", "procraftplugin"];
+
 /// Whether the file at `path` is a plugin, by its name.
 pub fn is_plugin_file(path: &Path) -> bool {
-    // (the old name too, from before the hyphen)
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("procraft-plugin") || e.eq_ignore_ascii_case("procraftplugin"))
+    // (the format's every name, and the old one from before the hyphen)
+    path.extension().is_some_and(|e| PLUGIN_EXTENSIONS.iter().any(|ext| e.eq_ignore_ascii_case(ext)))
 }
 
 /// A plugin file the user picks.
 pub fn pick_plugin() -> Option<PathBuf> {
-    dialog().set_title("Import").add_filter("ProCraft plugins", &["procraft-plugin", "procraftplugin"]).pick_file()
+    dialog().set_title("Import").add_filter("Plugins", &PLUGIN_EXTENSIONS).pick_file()
 }
 
 /// A picture the user picks (PNG, JPEG, WebP, GIF, BMP or TIFF), to make a new artwork of

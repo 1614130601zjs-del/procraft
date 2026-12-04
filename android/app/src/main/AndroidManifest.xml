@@ -63,6 +63,12 @@
                 <data android:pathSuffix=".procraft-plugin" />
                 <data android:pathPattern=".*\\.procraft-plugin" />
                 <data android:pathPattern=".*\\..*\\.procraft-plugin" />
+                <data android:pathSuffix=".craft-plugin" />
+                <data android:pathPattern=".*\\.craft-plugin" />
+                <data android:pathPattern=".*\\..*\\.craft-plugin" />
+                <data android:pathSuffix=".tooncraft-plugin" />
+                <data android:pathPattern=".*\\.tooncraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.tooncraft-plugin" />
                 <data android:pathSuffix=".procraftplugin" />
                 <data android:pathPattern=".*\\.procraftplugin" />
                 <data android:pathPattern=".*\\..*\\.procraftplugin" />
@@ -129,6 +135,12 @@
                 <data android:pathSuffix=".procraft-plugin" />
                 <data android:pathPattern=".*\\.procraft-plugin" />
                 <data android:pathPattern=".*\\..*\\.procraft-plugin" />
+                <data android:pathSuffix=".craft-plugin" />
+                <data android:pathPattern=".*\\.craft-plugin" />
+                <data android:pathPattern=".*\\..*\\.craft-plugin" />
+                <data android:pathSuffix=".tooncraft-plugin" />
+                <data android:pathPattern=".*\\.tooncraft-plugin" />
+                <data android:pathPattern=".*\\..*\\.tooncraft-plugin" />
                 <data android:pathSuffix=".procraftplugin" />
                 <data android:pathPattern=".*\\.procraftplugin" />
                 <data android:pathPattern=".*\\..*\\.procraftplugin" />

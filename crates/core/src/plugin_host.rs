@@ -9,10 +9,11 @@
 //! mistakes: a message runs for at most [`MOST_MESSAGE_TIME`], and its memory is capped. One that
 //! traps or runs over is switched off and says why, as version 1's are.
 //!
-//! The module exports `memory`, `procraft_alloc(len: i32) -> i32` (where the app may write `len`
-//! bytes), `procraft_start() -> i32` (once, as it's turned on: 0 for started) and
-//! `procraft_message(at: i32, len: i32) -> i32` (a message, JSON text), and may export
-//! `procraft_stop()`. It imports only from `procraft@1` ([`IMPORTS_1`]).
+//! The module is built against the first interface (`craft@1`, or `procraft@1`, the same:
+//! [`craft_plugin_host::abi`]): it exports `memory`, `craft_alloc(len: i32) -> i32` (where the app
+//! may write `len` bytes), `craft_start() -> i32` (once, as it's turned on: 0 for started) and
+//! `craft_message(at: i32, len: i32) -> i32` (a message, JSON text), and may export `craft_stop()`
+//! (or the same under `procraft_`), and imports only the interface's functions.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -21,44 +22,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
-use wasmi::errors::ErrorKind;
-use wasmi::{
-    Caller, Config, EnforcedLimits, Engine, Extern, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
-    TrapCode, TypedFunc, TypedResumableCall, ValType, WasmParams, WasmResults,
+use craft_plugin_host::runtime::{
+    self, Budget, Caller, Engine, ErrorKind, Extern, Linker, Memory, Module, Store, StoreLimitsBuilder, TypedFunc,
+    WasmParams, WasmResults,
 };
+use serde_json::{Value, json};
 
 use crate::CanvasSession;
 use crate::plugin_commands::OwnedPluginStep;
 use crate::plugin_run::Stop;
 use crate::plugins::{PluginAction, PluginControl, Plugins};
 
-/// The first plugin interface: the module its functions are imported from.
-pub(crate) const INTERFACE_1: &str = "procraft@1";
-
-const ALLOC: &str = "procraft_alloc";
-const START: &str = "procraft_start";
-const MESSAGE: &str = "procraft_message";
-const STOP: &str = "procraft_stop";
-const MEMORY: &str = "memory";
-
-use ValType::{I32, I64};
-
-/// Each function of `procraft@1`: its name, parameters and results. Never change one: add.
-pub(crate) const IMPORTS_1: &[(&str, &[ValType], &[ValType])] = &[
-    ("call", &[I32, I32, I32, I32], &[I32]),
-    ("reply", &[I32], &[I32]),
-    ("read_pixels", &[I64, I32, I32, I32, I32, I32], &[I32]),
-    ("write_pixels", &[I64, I32, I32, I32, I32, I32], &[I32]),
-    ("read_mask", &[I32, I32, I32, I32, I32], &[I32]),
-    ("write_mask", &[I32, I32, I32, I32, I32], &[I32]),
-    ("log", &[I32, I32, I32], &[]),
-];
+const MEMORY: &str = craft_plugin_host::abi::MEMORY;
 
 /// The most memory a plugin may have.
 const MOST_MEMORY: usize = 512 << 20;
 const MOST_TABLE: usize = 100_000;
-const MOST_CALLS_DEEP: usize = 1024;
 /// What starting may spend, and a message: the interpreter's steps, in slices, for at most so long.
 const START_FUEL: u64 = 4_000_000_000;
 const MESSAGE_FUEL: u64 = 4_000_000_000;
@@ -76,37 +55,12 @@ const MOST_WAITING: usize = 1024;
 /// The most pixels one read or write moves.
 const MOST_PIXELS: u64 = 4096 * 4096;
 
-/// Whether `bytes` is a module a version 2 plugin can be: valid, importing only `procraft@1`'s
-/// functions with their types, and exporting what it must. Nothing in it runs.
+/// Whether `bytes` is a module a version 2 plugin can be: valid, importing only the interface's
+/// functions with their types (under any of its names), and exporting what it must. Nothing in it
+/// runs. (The app reads plugin files through the shared host, which checks this.)
+#[cfg(test)]
 pub(crate) fn can_load(bytes: &[u8]) -> bool {
-    guarded(|| {
-        let module = Module::new(&engine(), bytes).map_err(|_| Stop::Damaged)?;
-        let imports = module.imports().all(|import| {
-            let found = (import.module() == INTERFACE_1)
-                .then(|| IMPORTS_1.iter().find(|(name, ..)| *name == import.name()))
-                .flatten();
-            found.is_some_and(|(_, params, results)| {
-                import.ty().func().is_some_and(|f| f.params() == *params && f.results() == *results)
-            })
-        });
-        let exports = |name: &str, params: &[ValType], results: &[ValType]| {
-            module.exports().any(|e| {
-                e.name() == name && e.ty().func().is_some_and(|f| f.params() == params && f.results() == results)
-            })
-        };
-        let memory = module.exports().any(|e| e.name() == MEMORY && e.ty().memory().is_some());
-        let stop_fits = module
-            .exports()
-            .filter(|e| e.name() == STOP)
-            .all(|e| e.ty().func().is_some_and(|f| f.params().is_empty() && f.results().is_empty()));
-        Ok(imports
-            && memory
-            && exports(ALLOC, &[I32], &[I32])
-            && exports(START, &[], &[I32])
-            && exports(MESSAGE, &[I32, I32], &[I32])
-            && stop_fits)
-    })
-    .unwrap_or(false)
+    craft_plugin_host::abi::can_load(bytes).is_some()
 }
 
 /// `run`, a panic in the interpreter or in our code counting as a crash of the plugin.
@@ -115,15 +69,15 @@ fn guarded<T>(run: impl FnOnce() -> Result<T, Stop>) -> Result<T, Stop> {
 }
 
 fn engine() -> Engine {
-    let mut config = Config::default();
-    config.consume_fuel(true).enforced_limits(EnforcedLimits::strict()).set_max_recursion_depth(MOST_CALLS_DEEP);
-    Engine::new(&config)
+    craft_plugin_host::abi::engine()
 }
 
-fn stop_of(error: &wasmi::Error) -> Stop {
-    match (error.as_trap_code(), error.kind()) {
-        (Some(TrapCode::OutOfFuel), _) => Stop::TooSlow,
-        (Some(TrapCode::GrowthOperationLimited), _) | (_, ErrorKind::Instantiation(_)) => Stop::Memory,
+fn stop_of(error: &runtime::Error) -> Stop {
+    match error.kind() {
+        ErrorKind::OutOfFuel | ErrorKind::OutOfTime => Stop::TooSlow,
+        ErrorKind::Cancelled => Stop::Cancelled,
+        // its imports checked before, all that can keep one from starting is the caps
+        ErrorKind::Memory | ErrorKind::Instantiation => Stop::Memory,
         _ => Stop::Crashed,
     }
 }
@@ -441,7 +395,6 @@ impl HostShared {
 
 /// What a plugin's module reaches while it runs.
 pub(crate) struct HostState {
-    limits: StoreLimits,
     pub(crate) shared: Arc<HostShared>,
     /// The reply to its last call, until it takes it.
     reply: Vec<u8>,
@@ -491,8 +444,8 @@ struct Running {
     calls: Calls,
 }
 
-/// `func` called with `params` on `left` steps, in slices, until `until`; cut short once the plugin
-/// is asked to stop.
+/// `func` called with `params` on `left` steps, in slices, until `until` (put off by the time it
+/// waited for the pen); cut short once the plugin is asked to stop.
 fn long_call<P: WasmParams, R: WasmResults>(
     store: &mut Store<HostState>,
     func: &TypedFunc<P, R>,
@@ -500,32 +453,14 @@ fn long_call<P: WasmParams, R: WasmResults>(
     left: &mut u64,
     until: Instant,
 ) -> Result<R, Stop> {
-    let give = (*left).min(FUEL_SLICE);
-    *left -= give;
-    store.set_fuel(give).map_err(|_| Stop::Damaged)?;
-    let mut call = func.call_resumable(&mut *store, params).map_err(|e| stop_of(&e))?;
-    loop {
-        match call {
-            TypedResumableCall::Finished(result) => {
-                *left += store.get_fuel().unwrap_or(0);
-                return Ok(result);
-            }
-            TypedResumableCall::HostTrap(_) => return Err(Stop::Crashed),
-            TypedResumableCall::OutOfFuel(paused) => {
-                if store.data().shared.stopping() {
-                    return Err(Stop::Cancelled);
-                }
-                let need = paused.required_fuel();
-                if need > *left || *left == 0 || Instant::now() >= until + store.data().waited {
-                    return Err(Stop::TooSlow);
-                }
-                let give = (*left).min(FUEL_SLICE.max(need));
-                *left -= give;
-                store.set_fuel(give).map_err(|_| Stop::Damaged)?;
-                call = paused.resume(&mut *store).map_err(|e| stop_of(&e))?;
-            }
-        }
-    }
+    let budget = Budget {
+        left,
+        slice: FUEL_SLICE,
+        until,
+        later: |state: &HostState| state.waited,
+        cancelled: |state: &HostState| state.shared.stopping(),
+    };
+    func.call_sliced(store, params, budget).map_err(|e| stop_of(&e))
 }
 
 fn memory_of(caller: &Caller<'_, HostState>) -> Option<Memory> {
@@ -558,30 +493,33 @@ fn rect_on(size: (u32, u32), x: i32, y: i32, w: i32, h: i32) -> Option<(procraft
 /// is called on the app's own paths (a pen's sample, a stroke, a key), so it reaches nothing of the
 /// app's. A method answers the error `refused`, the pixel and mask doors nothing; it may write to
 /// the log.
-pub(crate) fn link_door(linker: &mut Linker<crate::plugin_commands::Host>) -> Result<(), wasmi::Error> {
+pub(crate) fn link_door(linker: &mut Linker<crate::plugin_commands::Host>) -> Result<(), runtime::Error> {
+    for family in craft_plugin_host::format::FAMILIES {
+        link_door_as(linker, &craft_plugin_host::format::interface(family, craft_plugin_host::abi::API))?;
+    }
+    Ok(())
+}
+
+fn link_door_as(linker: &mut Linker<crate::plugin_commands::Host>, interface: &str) -> Result<(), runtime::Error> {
     type DoorCaller<'a> = Caller<'a, crate::plugin_commands::Host>;
-    linker.func_wrap(INTERFACE_1, "call", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32| -> i32 { -1 })?;
-    linker.func_wrap(INTERFACE_1, "reply", |_: DoorCaller<'_>, _: i32| -> i32 { 0 })?;
+    linker.func_wrap(interface, "call", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32| -> i32 { -1 })?;
+    linker.func_wrap(interface, "reply", |_: DoorCaller<'_>, _: i32| -> i32 { 0 })?;
     linker.func_wrap(
-        INTERFACE_1,
+        interface,
         "read_pixels",
         |_: DoorCaller<'_>, _: i64, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 },
     )?;
     linker.func_wrap(
-        INTERFACE_1,
+        interface,
         "write_pixels",
         |_: DoorCaller<'_>, _: i64, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 },
     )?;
-    linker.func_wrap(INTERFACE_1, "read_mask", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 {
-        0
-    })?;
-    linker.func_wrap(
-        INTERFACE_1,
-        "write_mask",
-        |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 },
-    )?;
-    linker.func_wrap(INTERFACE_1, "log", |caller: DoorCaller<'_>, level: i32, at: i32, len: i32| {
-        let memory = caller.get_export(MEMORY).and_then(wasmi::Extern::into_memory);
+    linker
+        .func_wrap(interface, "read_mask", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 })?;
+    linker
+        .func_wrap(interface, "write_mask", |_: DoorCaller<'_>, _: i32, _: i32, _: i32, _: i32, _: i32| -> i32 { 0 })?;
+    linker.func_wrap(interface, "log", |caller: DoorCaller<'_>, level: i32, at: i32, len: i32| {
+        let memory = caller.get_export(MEMORY).and_then(Extern::into_memory);
         let (Some(memory), Ok(at), Ok(len)) = (memory, usize::try_from(at), usize::try_from(len)) else { return };
         let mut bytes = vec![0_u8; len.min(4096)];
         if memory.read(&caller, at, &mut bytes).is_err() {
@@ -598,10 +536,18 @@ pub(crate) fn link_door(linker: &mut Linker<crate::plugin_commands::Host>) -> Re
     Ok(())
 }
 
-/// `procraft@1`'s functions, put in `linker`.
-fn link_1(linker: &mut Linker<HostState>) -> Result<(), wasmi::Error> {
+/// The first interface's functions, put in `linker` under each of its names (`craft@1`,
+/// `procraft@1`, …): a module imports from one.
+fn link_1(linker: &mut Linker<HostState>) -> Result<(), runtime::Error> {
+    for family in craft_plugin_host::format::FAMILIES {
+        link_1_as(linker, &craft_plugin_host::format::interface(family, craft_plugin_host::abi::API))?;
+    }
+    Ok(())
+}
+
+fn link_1_as(linker: &mut Linker<HostState>, interface: &str) -> Result<(), runtime::Error> {
     linker.func_wrap(
-        INTERFACE_1,
+        interface,
         "call",
         |mut caller: Caller<'_, HostState>, method: i32, method_len: i32, args: i32, args_len: i32| -> i32 {
             let name = read_bytes(&caller, method, method_len, MOST_METHOD).and_then(|b| String::from_utf8(b).ok());
@@ -627,12 +573,12 @@ fn link_1(linker: &mut Linker<HostState>) -> Result<(), wasmi::Error> {
             if ok { len } else { -len - 1 }
         },
     )?;
-    linker.func_wrap(INTERFACE_1, "reply", |mut caller: Caller<'_, HostState>, to: i32| -> i32 {
+    linker.func_wrap(interface, "reply", |mut caller: Caller<'_, HostState>, to: i32| -> i32 {
         let reply = std::mem::take(&mut caller.data_mut().reply);
         i32::from(write_bytes(&mut caller, to, &reply))
     })?;
     linker.func_wrap(
-        INTERFACE_1,
+        interface,
         "read_pixels",
         |mut caller: Caller<'_, HostState>, layer: i64, x: i32, y: i32, w: i32, h: i32, to: i32| -> i32 {
             let Some(session) = caller.data().reading() else { return 0 };
@@ -644,7 +590,7 @@ fn link_1(linker: &mut Linker<HostState>) -> Result<(), wasmi::Error> {
         },
     )?;
     linker.func_wrap(
-        INTERFACE_1,
+        interface,
         "write_pixels",
         |mut caller: Caller<'_, HostState>, layer: i64, x: i32, y: i32, w: i32, h: i32, from: i32| -> i32 {
             let Some(session) = caller.data().reading() else { return 0 };
@@ -658,7 +604,7 @@ fn link_1(linker: &mut Linker<HostState>) -> Result<(), wasmi::Error> {
         },
     )?;
     linker.func_wrap(
-        INTERFACE_1,
+        interface,
         "read_mask",
         |mut caller: Caller<'_, HostState>, x: i32, y: i32, w: i32, h: i32, to: i32| -> i32 {
             let Some(session) = caller.data().reading() else { return 0 };
@@ -669,7 +615,7 @@ fn link_1(linker: &mut Linker<HostState>) -> Result<(), wasmi::Error> {
         },
     )?;
     linker.func_wrap(
-        INTERFACE_1,
+        interface,
         "write_mask",
         |mut caller: Caller<'_, HostState>, x: i32, y: i32, w: i32, h: i32, from: i32| -> i32 {
             let Some(session) = caller.data().reading() else { return 0 };
@@ -682,7 +628,7 @@ fn link_1(linker: &mut Linker<HostState>) -> Result<(), wasmi::Error> {
             i32::from(session.plugin_write_selection(rect, &part))
         },
     )?;
-    linker.func_wrap(INTERFACE_1, "log", |caller: Caller<'_, HostState>, level: i32, at: i32, len: i32| {
+    linker.func_wrap(interface, "log", |caller: Caller<'_, HostState>, level: i32, at: i32, len: i32| {
         let Some(text) = read_bytes(&caller, at, len, 4096).map(|b| String::from_utf8_lossy(&b).into_owned()) else {
             return;
         };
@@ -699,8 +645,11 @@ fn link_1(linker: &mut Linker<HostState>) -> Result<(), wasmi::Error> {
 impl Running {
     /// `bytes` started for `shared`: instantiated, then `procraft_start` called.
     fn start(bytes: &[u8], shared: Arc<HostShared>) -> Result<Running, Stop> {
-        let engine = engine();
-        let module = Module::new(&engine, bytes).map_err(|_| Stop::Damaged)?;
+        use craft_plugin_host::abi::{ALLOC, MESSAGE, START, STOP};
+        // the names its exports carry
+        let names = craft_plugin_host::abi::can_load(bytes).ok_or(Stop::Damaged)?;
+        let module = Module::new(&engine(), bytes).map_err(|_| Stop::Damaged)?;
+        let engine = module.engine();
         let limits = StoreLimitsBuilder::new()
             .memory_size(MOST_MEMORY)
             .table_elements(MOST_TABLE)
@@ -710,19 +659,19 @@ impl Running {
             .trap_on_grow_failure(true)
             .build();
         let mut store =
-            Store::new(&engine, HostState { limits, shared, reply: Vec::new(), step: None, waited: Duration::ZERO });
-        store.limiter(|state| &mut state.limits);
+            Store::new(engine, HostState { shared, reply: Vec::new(), step: None, waited: Duration::ZERO }, limits);
         store.set_fuel(START_FUEL).map_err(|_| Stop::Damaged)?;
-        let mut linker = Linker::new(&engine);
+        let mut linker = Linker::new(engine);
         link_1(&mut linker).map_err(|_| Stop::Damaged)?;
         let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| stop_of(&e))?;
         let calls = Calls {
-            alloc: instance.get_typed_func(&store, ALLOC).map_err(|_| Stop::Damaged)?,
-            message: instance.get_typed_func(&store, MESSAGE).map_err(|_| Stop::Damaged)?,
-            stop: instance.get_typed_func(&store, STOP).ok(),
-            memory: instance.get_memory(&store, MEMORY).ok_or(Stop::Damaged)?,
+            alloc: instance.get_typed_func(&mut store, &names.export(ALLOC)).map_err(|_| Stop::Damaged)?,
+            message: instance.get_typed_func(&mut store, &names.export(MESSAGE)).map_err(|_| Stop::Damaged)?,
+            stop: instance.get_typed_func(&mut store, &names.export(STOP)).ok(),
+            memory: instance.get_memory(&mut store, MEMORY).ok_or(Stop::Damaged)?,
         };
-        let start: TypedFunc<(), i32> = instance.get_typed_func(&store, START).map_err(|_| Stop::Damaged)?;
+        let start: TypedFunc<(), i32> =
+            instance.get_typed_func(&mut store, &names.export(START)).map_err(|_| Stop::Damaged)?;
         let mut running = Running { store, calls };
         let mut left = START_FUEL;
         let started = long_call(&mut running.store, &start, (), &mut left, Instant::now() + MOST_MESSAGE_TIME);
@@ -820,13 +769,7 @@ pub(crate) mod tests {
     /// What a plugin reaches, for calling the API with no app around it.
     pub(crate) fn state() -> HostState {
         let shared = HostShared::new("jane.test".into(), "1.0.0".into(), None, Weak::new());
-        HostState {
-            limits: StoreLimitsBuilder::new().build(),
-            shared,
-            reply: Vec::new(),
-            step: None,
-            waited: Duration::ZERO,
-        }
+        HostState { shared, reply: Vec::new(), step: None, waited: Duration::ZERO }
     }
 
     #[test]

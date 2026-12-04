@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
+use craft_plugin_host::runtime::{self, Caller, Extern, Linker, Memory, Module, ValType};
 use procraft_engine::document::{LayerId, LayerKind};
 use procraft_engine::geom::IRect;
-use wasmi::{Caller, Extern, Linker, Memory, Module, StoreLimits, ValType};
 
 use crate::CanvasSession;
 use crate::plugin_panel::{PluginPanel, read_panel_with};
@@ -74,7 +74,6 @@ impl PluginPermission {
 /// (a [`CanvasSession`], held unnamed so the plugin list needn't take on all it holds), and the panel
 /// it asked to show or to close meanwhile.
 pub(crate) struct Host {
-    pub(crate) limits: StoreLimits,
     pub(crate) session: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(crate) panel: Option<PluginPanel>,
     pub(crate) close_panel: bool,
@@ -97,9 +96,8 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub(crate) fn new(limits: StoreLimits) -> Host {
+    pub(crate) fn new() -> Host {
         Host {
-            limits,
             session: None,
             panel: None,
             close_panel: false,
@@ -236,7 +234,7 @@ pub(crate) fn decoded_image(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 /// The utilities, put in `linker` for any plugin's module to import.
-fn link_utilities(linker: &mut Linker<Host>) -> Result<(), wasmi::Error> {
+fn link_utilities(linker: &mut Linker<Host>) -> Result<(), runtime::Error> {
     fn handed(caller: &Caller<'_, Host>, from: i32, len: i32) -> Option<Vec<u8>> {
         let len = usize::try_from(len).ok().filter(|&n| n <= MOST_HANDED)?;
         read_bytes(caller, from, len)
@@ -415,7 +413,7 @@ impl CanvasSession {
 
 /// The utilities and the app's functions `granted` gives, put in `linker` for a plugin's module
 /// to import.
-pub(crate) fn link(linker: &mut Linker<Host>, granted: &[PluginPermission]) -> Result<(), wasmi::Error> {
+pub(crate) fn link(linker: &mut Linker<Host>, granted: &[PluginPermission]) -> Result<(), runtime::Error> {
     link_utilities(linker)?;
     if granted.contains(&PluginPermission::View) {
         // how far the canvas is turned on the screen, clockwise, in radians (-pi to pi)

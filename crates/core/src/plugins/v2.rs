@@ -76,7 +76,7 @@ pub struct SafeModeOffer {
 }
 
 /// What a plugin from outside the app shows on its card while Restricted mode is on.
-pub(crate) const RESTRICTED_NOTE: &str = "Restricted mode is on, so plugins from outside the app don't run. Turn it off at the top of this page to use this one.";
+pub(crate) use craft_plugin_host::trust::RESTRICTED_NOTE;
 
 /// What turning Restricted mode off asks first.
 pub const FULL_ACCESS_WARNING: &str = "Plugins can do anything ProCraft can do, including reading and changing your artworks and using the internet. Only turn on plugins from people you trust.";
@@ -87,11 +87,6 @@ pub(crate) const FULL_ACCESS_SENTENCE: &str = "This plugin can do anything ProCr
 /// What it adds to the import screen while Restricted mode is on.
 const RESTRICTED_OFFER: &str = " Restricted mode is on: turn it off on the Plugins page to use this plugin.";
 
-/// Where Restricted mode is written down in the plugin folder (`on` or `off`).
-const RESTRICTED_FILE: &str = "restricted";
-/// Where the plugins running in the foreground are noted, an id a line.
-const LIVE_FILE: &str = "live";
-
 /// The app's platform, held for plugins.
 pub(crate) struct Platform(pub(crate) Arc<dyn PluginPlatform>);
 
@@ -101,36 +96,12 @@ impl std::fmt::Debug for Platform {
     }
 }
 
-/// Safe mode's state: the plugins held off until the app asks about them, whether the app is in
-/// the foreground, and what the note in the folder says now.
-#[derive(Debug, Default)]
-pub(crate) struct SafeMode {
-    pub offer: Option<Vec<String>>,
-    pub foreground: bool,
-    pub noted: Vec<String>,
-}
-
-/// Restricted mode as written down in `store`; none if it never was.
-pub(crate) fn read_restricted(store: &Path) -> Option<bool> {
-    let text = crate::plugin_file::read_capped(&store.join(RESTRICTED_FILE), 16)?;
-    match String::from_utf8_lossy(&text).trim() {
-        "on" => Some(true),
-        "off" => Some(false),
-        _ => None,
-    }
-}
+/// Safe mode's state, Restricted mode as written down, and the plugins noted running.
+pub(crate) use craft_plugin_host::trust::{SafeMode, read_live, read_restricted};
 
 fn write_restricted(store: &Path, on: bool) -> bool {
-    // whole, so a start never finds it half written and decides it again
-    let written = crate::plugin_api::write_whole(&store.join(RESTRICTED_FILE), if on { b"on" } else { b"off" });
+    let written = craft_plugin_host::trust::write_restricted(&crate::plugin_api::AppStorage, store, on);
     written.map_err(|e| log::warn!("Restricted mode couldn't be kept: {e}")).is_ok()
-}
-
-/// The plugins noted as running in the foreground when the app last ended, as `store` has them.
-pub(crate) fn read_live(store: &Path) -> Vec<String> {
-    let text = crate::plugin_file::read_capped(&store.join(LIVE_FILE), 64 << 10).unwrap_or_default();
-    let ids = String::from_utf8_lossy(&text).lines().map(str::trim).map(str::to_owned).collect::<Vec<_>>();
-    ids.into_iter().filter(|id| crate::plugin_file::valid_id(id)).collect()
 }
 
 /// Whether plugin `id` is from outside the app: kept from any file but the app's own file of it,
@@ -138,12 +109,7 @@ pub(crate) fn read_live(store: &Path) -> Vec<String> {
 /// its id or where it came from.
 pub(super) fn community(list: &Listed, id: &str) -> bool {
     let kept = list.shapes.get(id).map(|shape| shape.digest.as_str());
-    !apps_own(list, id, kept)
-}
-
-/// Whether a file of plugin `id` holding `digest` is the app's own file of it.
-fn apps_own(list: &Listed, id: &str, digest: Option<&str>) -> bool {
-    matches!((list.shipped.get(id), digest), (Some(own), Some(digest)) if !own.is_empty() && own == digest)
+    list.shipped.community(id, kept)
 }
 
 impl Plugins {
@@ -206,24 +172,9 @@ impl Plugins {
     pub(crate) fn note_live(&self) {
         let Some(store) = self.store.as_deref() else { return };
         let running = self.hooks.running_ids();
-        let mut safe = self.safe();
-        if safe.offer.is_some() {
-            return;
-        }
-        let noted = if safe.foreground { running } else { Vec::new() };
-        if noted == safe.noted {
-            return;
-        }
-        let path = store.join(LIVE_FILE);
-        let written = if noted.is_empty() {
-            std::fs::remove_file(&path)
-                .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
-        } else {
-            crate::storage::write(&path, noted.join("\n"))
-        };
-        match written {
-            Ok(()) => safe.noted = noted,
-            Err(e) => log::warn!("the running plugins couldn't be noted: {e}"),
+        let noted = self.safe().note(&crate::plugin_api::AppStorage, store, running);
+        if let Err(e) = noted {
+            log::warn!("the running plugins couldn't be noted: {e}");
         }
     }
 
@@ -602,7 +553,7 @@ impl Plugins {
     /// What the import screen adds about Restricted mode, for a file from outside the app.
     pub(crate) fn restricted_offer(&self, manifest: &crate::plugin_file::Manifest) -> Option<&'static str> {
         let list = self.listed();
-        let own = apps_own(&list, &manifest.id, Some(&manifest.shape.digest));
+        let own = list.shipped.apps_own(&manifest.id, Some(&manifest.shape.digest));
         (self.is_restricted() && !own).then_some(RESTRICTED_OFFER)
     }
 }
@@ -720,14 +671,7 @@ impl Plugins {
             let list = self.listed();
             ids.iter().filter_map(|id| list.files.iter().find(|p| p.id == *id).map(|p| p.name.clone())).collect()
         };
-        let named = match names.split_last() {
-            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-            Some((last, _)) => last.clone(),
-            None => "some plugins".to_owned(),
-        };
-        let message = format!(
-            "ProCraft closed unexpectedly while these plugins were on: {named}. Start with them turned off? You can turn each on again on the Plugins page."
-        );
+        let message = craft_plugin_host::trust::safe_mode_question(&crate::plugin_v2::app(), &names);
         Some(SafeModeOffer { ids, names, message })
     }
 
@@ -766,6 +710,7 @@ impl Plugins {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_plugin_host::trust::{LIVE_FILE, RESTRICTED_FILE};
 
     #[test]
     fn only_on_and_off_are_read_as_restricted_mode() {

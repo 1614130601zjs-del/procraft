@@ -1,0 +1,52 @@
+[package]
+name = "craft-plugin-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "The app side of the Craft apps' plugin system: plugin files, trust, Restricted and safe mode, and the engines plugins run on, reached by each app through traits"
+readme = "README.md"
+
+[lib]
+name = "craft_plugin_host"
+
+[features]
+default = []
+# A compiler (wasmtime with Cranelift) where one can run: 64-bit Android, Linux and macOS, and
+# Windows on x64. Elsewhere (the iPad, 32-bit Android, Windows on ARM, where wasmtime's support is
+# young) and wherever it can't start, the interpreter runs plugins.
+jit = ["dep:wasmtime"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+# entries of plugin files, inflated
+miniz_oxide = "0.8"
+# The interpreter: no code is made at run time, which the iPad wouldn't allow. Portable dispatch: the
+# default's tail calls can overflow the stack on a long module, which ends the process.
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "stable", "portable-dispatch"] }
+
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios"), not(all(windows, target_arch = "aarch64"))))'.dependencies]
+# The compiler, its compiled modules kept on disk by the module's hash and the engine's version.
+wasmtime = { version = "51", optional = true, default-features = false, features = ["cranelift", "runtime", "std", "cache"] }
+
+[dev-dependencies]
+# modules written out in the tests
+wat = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# Never crash on input: no unwrap/expect/panics/indexing outside tests (see clippy.toml).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "warn"
+too_many_arguments = "allow"

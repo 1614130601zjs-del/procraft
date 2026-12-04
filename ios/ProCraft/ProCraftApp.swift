@@ -204,10 +204,13 @@ struct RootView: View {
         DispatchQueue.global(qos: .utility).async { session.trimMemory() }
     }
 
+    /// What a plugin file's name ends with: the format's every name, and ProCraft's old one.
+    private static let pluginEndings = [".craft-plugin", ".procraft-plugin", ".tooncraft-plugin", ".procraftplugin"]
+
     /// Whether `url` is a plugin file, by its name (the old ending still opens).
     private static func isPluginFile(_ url: URL) -> Bool {
         let name = url.lastPathComponent.lowercased()
-        return name.hasSuffix(".procraft-plugin") || name.hasSuffix(".procraftplugin")
+        return pluginEndings.contains { name.hasSuffix($0) }
     }
 
     /// Asks about the plugin file at `url`: nothing in it runs, and nothing is kept until it is
@@ -418,7 +421,7 @@ enum ScreenCapture {
         guard let folder = pluginFiles, let names = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return }
         let plugins = PluginsModel.shared
         // the old name still opens
-        for name in names where name.hasSuffix(".procraft-plugin") || name.hasSuffix(".procraftplugin") {
+        for name in names where pluginEndings.contains(where: { name.lowercased().hasSuffix($0) }) {
             guard let bytes = FileManager.default.contents(atPath: folder + "/" + name) else { continue }
             if plugins.store.inspect(bytes: bytes).refused == nil {
                 _ = plugins.store.install(bytes: bytes)

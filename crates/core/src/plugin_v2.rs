@@ -1,5 +1,6 @@
-//! Version 2 plugins' files (`docs/plugins/v2.md`): a `.procraft-plugin` zip holding `manifest.json`,
-//! `plugin.wasm` built against `procraft@1`, and optionally `assets/…` and a readme. Unlike version
+//! Version 2 plugins' files (`docs/plugins/v2.md`): a `.craft-plugin` zip (`.procraft-plugin` too) holding
+//! `manifest.json`, `plugin.wasm` built against `craft@1` (`procraft@1` too), and optionally `assets/…`
+//! and a readme. The format is the Craft apps' (craft-plugin-host reads and checks it). Unlike version
 //! 1's, the manifest lists no files: as one is kept, the app writes the list itself (`files.json`
 //! beside it), so a kept plugin whose files changed on the disk counts as absent, as version 1's do.
 //!
@@ -8,51 +9,47 @@
 //! interface its code is built against. Everything that keeps, lists, turns on and removes plugins
 //! goes on as it is.
 
-use std::collections::HashSet;
 use std::path::Path;
 
-use procraft_engine::zip::ZipReader;
-use serde::{Deserialize, Serialize};
+use craft_plugin_host::format::App;
+use craft_plugin_host::zip::ZipReader;
 
-use crate::plugin_file::{
-    self, Listed, MOST_ENTRY, MOST_MANIFEST, Manifest, OWN_PREFIX, Package, Refusal, Shape, read_capped, safe_path,
-    sha_digits, sha256, shows_plainly, valid_id, valid_version, version_parts,
-};
+use crate::plugin_file::{self, Listed, Manifest, Package, Refusal, Shape, read_capped, safe_path};
 use crate::plugin_run::MODULE;
 use crate::plugins::PluginPart;
 
-/// The manifest's name in a version 2 plugin, and in its folder.
-pub(crate) const MANIFEST: &str = "manifest.json";
-/// The list of a kept plugin's files, which the app writes as it keeps one.
-pub(crate) const FILES: &str = "files.json";
-/// What a version 2 plugin keeps beside its versions in its home: its own files, and its settings
-/// and what it stores. An update keeps them, and removing the plugin deletes them.
-pub(crate) const DATA: &str = "data";
-pub(crate) const STORAGE: &str = "storage.json";
-pub(crate) const KEPT_BESIDE: [&str; 2] = [DATA, STORAGE];
-/// The newest plugin interface this app gives: `procraft@1`. Every older one stays.
-pub(crate) const API: u32 = 1;
+pub(crate) use craft_plugin_host::abi::API;
+/// The manifest's name in a version 2 plugin and its folder, the list of a kept plugin's files the
+/// app writes, and what a plugin keeps beside its versions in its home (its own files, its settings
+/// and what it stores: an update keeps them, removing the plugin deletes them).
+pub(crate) use craft_plugin_host::package::{DATA, FILES, KEPT_BESIDE, MANIFEST, STORAGE};
 /// The most bytes of a module.
-pub(crate) const MOST_MODULE: usize = MOST_ENTRY;
-/// The app's version, which a plugin's `minAppVersion` is held to.
+pub(crate) const MOST_MODULE: usize = plugin_file::MOST_ENTRY;
+/// The app's version, which a plugin's `minAppVersion` (or its `apps`' entry for this app) is held to.
 pub(crate) const APP_VERSION: &str = env!("PROCRAFT_VERSION");
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawManifest {
-    id: String,
-    name: String,
-    version: String,
-    min_app_version: String,
-    api: u32,
-    author: String,
-    description: String,
-    #[serde(default)]
-    author_url: Option<String>,
-    #[serde(default)]
-    repo: Option<String>,
-    #[serde(default)]
-    funding_url: Option<String>,
+/// This app, as the plugin host knows it.
+pub(crate) fn app() -> App {
+    App::new("procraft", "ProCraft", APP_VERSION)
+}
+
+impl From<craft_plugin_host::package::Refusal> for Refusal {
+    fn from(refusal: craft_plugin_host::package::Refusal) -> Refusal {
+        use craft_plugin_host::package::Refusal as Host;
+        match refusal {
+            Host::NotAPlugin => Refusal::NotAPlugin,
+            Host::TooBig => Refusal::TooBig,
+            Host::Unsafe => Refusal::Unsafe,
+            Host::Mismatch => Refusal::Mismatch,
+            Host::Damaged => Refusal::Damaged,
+            Host::Described => Refusal::Described,
+            Host::Code => Refusal::Code,
+            Host::Newer => Refusal::Newer,
+            Host::OtherApp => Refusal::OtherApp,
+            Host::NewerInstalled => Refusal::NewerInstalled,
+            Host::NotKept => Refusal::NotKept,
+        }
+    }
 }
 
 /// What a version 2 manifest may carry of a version 1 manifest's card, as written there
@@ -133,55 +130,19 @@ fn card_of(text: &[u8], files: &[Listed]) -> Result<Option<Manifest>, Refusal> {
     plugin_file::read_manifest(&text).map(Some)
 }
 
-/// A web address a manifest gives: http or https, plain, at most 200 characters.
-fn web_address(url: &str) -> bool {
-    let after = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
-    after.is_some_and(|rest| !rest.is_empty())
-        && url.len() <= 200
-        && shows_plainly(url, 200)
-        && !url.chars().any(char::is_whitespace)
-}
-
-/// A GitHub repository as `owner/name`.
-fn repository(repo: &str) -> bool {
-    let plain = |part: &str| {
-        !part.is_empty() && part.len() <= 100 && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    let mut parts = repo.split('/');
-    matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(name), None) if plain(owner) && plain(name))
-}
-
 /// `text` as a version 2 manifest, if it holds up and this app can run what it describes; its files
-/// are `files`.
+/// are `files`. (Files and folders are read whole: [`read_package`], [`read_folder`].)
+#[cfg(test)]
 pub(crate) fn read_manifest(text: &[u8], files: Vec<Listed>) -> Result<Manifest, Refusal> {
-    if text.len() > MOST_MANIFEST {
-        return Err(Refusal::TooBig);
-    }
-    let raw: RawManifest = serde_json::from_slice(text).map_err(|_| Refusal::Described)?;
-    let named = |text: &str, most: usize| !text.trim().is_empty() && shows_plainly(text, most);
-    if !valid_id(&raw.id) || raw.id.starts_with(OWN_PREFIX) || !valid_version(&raw.version) {
-        return Err(Refusal::Described);
-    }
-    if !named(&raw.name, 60) || !named(&raw.author, 60) || !named(&raw.description, 200) {
-        return Err(Refusal::Described);
-    }
-    let addresses = [&raw.author_url, &raw.funding_url];
-    if addresses.iter().any(|url| url.as_deref().is_some_and(|url| !web_address(url))) {
-        return Err(Refusal::Described);
-    }
-    if raw.repo.as_deref().is_some_and(|repo| !repository(repo)) {
-        return Err(Refusal::Described);
-    }
-    // what it needs: an interface this app has, and an app at least this one
-    let needs = version_parts(&raw.min_app_version).ok_or(Refusal::Described)?;
-    if raw.api == 0 {
-        return Err(Refusal::Described);
-    }
-    if raw.api > API || version_parts(APP_VERSION).is_some_and(|app| needs > app) {
-        return Err(Refusal::Newer);
-    }
-    let card = card_of(text, &files)?;
-    let digest = plugin_file::content_digest(text, Some(&files));
+    let read = craft_plugin_host::manifest::read(text, files, &app())?;
+    from_host(text, read)
+}
+
+/// The manifest the host read from `text`, as the app keeps one: the card it carries read as
+/// version 1's is.
+fn from_host(text: &[u8], read: craft_plugin_host::manifest::Manifest) -> Result<Manifest, Refusal> {
+    let card = card_of(text, &read.files)?;
+    let digest = read.digest;
     let (holds, controls, brush_controls, actions, kinds, layer_kinds, brush_engines, shape) = match card {
         Some(card) => (
             card.holds,
@@ -205,12 +166,12 @@ pub(crate) fn read_manifest(text: &[u8], files: Vec<Listed>) -> Result<Manifest,
         ),
     };
     Ok(Manifest {
-        id: raw.id,
-        name: raw.name,
+        id: read.id,
+        name: read.name,
         holds,
-        version: raw.version,
-        publisher: raw.author,
-        description: raw.description,
+        version: read.version,
+        publisher: read.author,
+        description: read.description,
         experimental: false,
         interface: 0,
         hooks: Vec::new(),
@@ -222,80 +183,33 @@ pub(crate) fn read_manifest(text: &[u8], files: Vec<Listed>) -> Result<Manifest,
         brush_engines,
         permissions: Vec::new(),
         shape,
-        files,
-        api: raw.api,
-        min_app: Some(raw.min_app_version),
-        author_url: raw.author_url,
-        repo: raw.repo,
-        funding_url: raw.funding_url,
+        files: read.files,
+        api: read.api,
+        min_app: read.min_app_version,
+        author_url: read.author_url,
+        repo: read.repo,
+        funding_url: read.funding_url,
     })
 }
 
 /// A version 2 plugin file, its entries already checked for what they claim (sizes, paths, how far
 /// they shrink): its manifest read and its module checked, nothing run.
 pub(crate) fn read_package(zip: &ZipReader<'_>) -> Result<Package, Refusal> {
-    let text = zip.read(MANIFEST).ok_or(Refusal::Damaged)?;
-    let names: Vec<String> = zip.names().filter(|n| *n != MANIFEST).map(str::to_owned).collect();
-    // the list is the app's to write; and code it must have
-    if names.iter().any(|n| n == FILES || n == plugin_file::MANIFEST) || !names.iter().any(|n| n == MODULE) {
-        return Err(Refusal::Described);
-    }
-    let mut files = Vec::with_capacity(names.len());
-    let mut listed = Vec::with_capacity(names.len());
-    for name in names {
-        let data = zip.read(&name).ok_or(Refusal::Damaged)?;
-        if name == MODULE && (data.len() > MOST_MODULE || !crate::plugin_host::can_load(&data)) {
-            return Err(Refusal::Code);
-        }
-        listed.push(Listed { path: name.clone(), sha256: sha256(&data), size: data.len() });
-        files.push((name, data));
-    }
-    let manifest = read_manifest(&text, listed)?;
-    Ok(Package { manifest, text, files })
-}
-
-#[derive(Serialize, Deserialize)]
-struct ListedFile {
-    path: String,
-    sha256: String,
-    size: usize,
+    let package = craft_plugin_host::package::read(zip, &app(), &[plugin_file::MANIFEST])?;
+    let manifest = from_host(&package.text, package.manifest)?;
+    Ok(Package { manifest, text: package.text, files: package.files })
 }
 
 /// The list of a kept plugin's `files`, as the app writes it beside them.
 pub(crate) fn files_list(files: &[Listed]) -> Vec<u8> {
-    let listed: Vec<ListedFile> =
-        files.iter().map(|f| ListedFile { path: f.path.clone(), sha256: f.sha256.clone(), size: f.size }).collect();
-    serde_json::to_vec_pretty(&listed).unwrap_or_default()
+    craft_plugin_host::package::files_list(files)
 }
 
 /// The version 2 plugin kept in `folder`, holding `found` (its paths), if all of it is as the list
 /// written as it was kept says, and it is `id` at `version`.
 pub(crate) fn read_folder(folder: &Path, id: &str, version: &str, found: &[String]) -> Option<Manifest> {
-    let text = read_capped(&folder.join(MANIFEST), MOST_MANIFEST)?;
-    let list = read_capped(&folder.join(FILES), MOST_MANIFEST)?;
-    let listed: Vec<ListedFile> = serde_json::from_slice(&list).ok()?;
-    // exactly what is listed, besides the manifest and the list
-    let mut paths = HashSet::new();
-    let fits = listed.iter().all(|f| safe_path(&f.path) && sha_digits(&f.sha256) && paths.insert(f.path.clone()));
-    if !fits
-        || found.len() != listed.len() + 2
-        || !found.iter().all(|f| f == MANIFEST || f == FILES || paths.contains(f))
-    {
-        return None;
-    }
-    let mut files = Vec::with_capacity(listed.len());
-    for f in listed {
-        let data = read_capped(&folder.join(&f.path), f.size)?;
-        if data.len() != f.size || sha256(&data) != f.sha256 {
-            return None;
-        }
-        if f.path == MODULE && !crate::plugin_host::can_load(&data) {
-            return None;
-        }
-        files.push(Listed { path: f.path, sha256: f.sha256, size: f.size });
-    }
-    let manifest = read_manifest(&text, files).ok()?;
-    (manifest.id == id && manifest.version == version).then_some(manifest)
+    let kept = craft_plugin_host::package::read_folder(folder, id, version, found, &app())?;
+    from_host(&kept.text, kept.manifest).ok()
 }
 
 /// The module of the version 2 plugin `id` at `version` in `dir`, if all of it holds up as it did.
@@ -323,6 +237,7 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use craft_plugin_host::text::{repository, web_address};
 
     /// A manifest that holds up.
     pub(crate) fn manifest_json() -> Value {

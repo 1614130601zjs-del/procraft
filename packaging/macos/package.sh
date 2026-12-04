@@ -67,8 +67,9 @@ done
 
 # ---- signing -------------------------------------------------------------------------------------
 if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
-  # the hardened runtime and a timestamp, as notarization wants; the app needs no entitlements
-  codesign --force --options runtime --timestamp --sign "$APPLE_SIGN_IDENTITY" "$APP"
+  # the hardened runtime and a timestamp, as notarization wants; its one entitlement lets plugins'
+  # code be compiled as it runs (without it they run on the interpreter)
+  codesign --force --options runtime --timestamp --entitlements "$ROOT/packaging/macos/procraft.entitlements"     --sign "$APPLE_SIGN_IDENTITY" "$APP"
 else
   # ad hoc: an Apple silicon Mac runs nothing unsigned
   codesign --force --sign - "$APP"

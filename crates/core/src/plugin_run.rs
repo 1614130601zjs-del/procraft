@@ -208,10 +208,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
 use crate::plugin_commands::{Host, PluginPermission};
-use wasmi::errors::ErrorKind;
-use wasmi::{
-    Config, EnforcedLimits, Engine, Linker, Memory, Module, Store, StoreLimitsBuilder, TrapCode, TypedFunc,
-    TypedResumableCall, ValType, WasmParams, WasmResults,
+use craft_plugin_host::runtime::{
+    self, Budget, Config, Engine, ErrorKind, Linker, Memory, Module, Store, StoreLimitsBuilder, TypedFunc, ValType,
+    WasmParams, WasmResults,
 };
 
 /// The module's name in a plugin's folder.
@@ -437,7 +436,7 @@ enum Linkage<'a> {
 /// Whether `bytes`, a version 2 plugin's module, exports what each of `hooks` calls (its doors).
 pub(crate) fn doors_fit(bytes: &[u8], hooks: &[Hook]) -> bool {
     guarded(|| {
-        let module = Module::new(&engine(), bytes).map_err(|_| Stop::Damaged)?;
+        let module = Module::new(&checker(), bytes).map_err(|_| Stop::Damaged)?;
         Ok(hooks.iter().all(|hook| hook.fits(&module)))
     })
     .unwrap_or(false)
@@ -819,11 +818,12 @@ impl Stop {
     }
 }
 
-fn stop_of(error: &wasmi::Error) -> Stop {
-    match (error.as_trap_code(), error.kind()) {
-        (Some(TrapCode::OutOfFuel), _) => Stop::TooSlow,
+fn stop_of(error: &runtime::Error) -> Stop {
+    match error.kind() {
+        ErrorKind::OutOfFuel | ErrorKind::OutOfTime => Stop::TooSlow,
+        ErrorKind::Cancelled => Stop::Cancelled,
         // its imports checked before, all that can keep one from starting is the caps
-        (Some(TrapCode::GrowthOperationLimited), _) | (_, ErrorKind::Instantiation(_)) => Stop::Memory,
+        ErrorKind::Memory | ErrorKind::Instantiation => Stop::Memory,
         _ => Stop::Crashed,
     }
 }
@@ -911,9 +911,18 @@ fn guarded<T>(run: impl FnOnce() -> Result<T, Stop>) -> Result<T, Stop> {
 }
 
 fn engine() -> Engine {
-    let mut config = Config::default();
-    config.consume_fuel(true).enforced_limits(EnforcedLimits::strict()).set_max_recursion_depth(MOST_CALLS_DEEP);
-    Engine::new(&config)
+    Engine::new(Config::default().consume_fuel(true).set_max_recursion_depth(MOST_CALLS_DEEP))
+}
+
+/// The engine a module is only checked on, nothing in it run: the interpreter, which checks every
+/// module whichever engine runs it, so nothing is compiled just to be looked at.
+fn checker() -> Engine {
+    Engine::new(
+        Config::default()
+            .consume_fuel(true)
+            .set_max_recursion_depth(MOST_CALLS_DEEP)
+            .engine(runtime::EngineKind::Interpreter),
+    )
 }
 
 /// A number as a module writes one, and how many bytes it took.
@@ -979,7 +988,7 @@ pub(crate) fn can_act(
         return false;
     }
     let fits = guarded(|| {
-        let module = Module::new(&engine(), bytes).map_err(|_| Stop::Damaged)?;
+        let module = Module::new(&checker(), bytes).map_err(|_| Stop::Damaged)?;
         Ok(crate::plugin_commands::imports_fit(&module, permissions)
             && hooks.iter().all(|hook| hook.fits(&module))
             && (!controls || exports(&module, CONTROL, &[ValType::I32, ValType::F32], &[]))
@@ -1094,33 +1103,8 @@ fn long_call<P: WasmParams, R: WasmResults>(
     left: &mut u64,
     until: Instant,
 ) -> Result<R, Stop> {
-    let give = (*left).min(FUEL_SLICE);
-    *left -= give;
-    store.set_fuel(give).map_err(|_| Stop::Damaged)?;
-    let mut call = func.call_resumable(&mut *store, params).map_err(|e| stop_of(&e))?;
-    loop {
-        match call {
-            TypedResumableCall::Finished(result) => {
-                // what the slice had left goes back
-                *left += store.get_fuel().unwrap_or(0);
-                return Ok(result);
-            }
-            TypedResumableCall::HostTrap(_) => return Err(Stop::Crashed),
-            TypedResumableCall::OutOfFuel(paused) => {
-                let need = paused.required_fuel();
-                if store.data().cancelled() {
-                    return Err(Stop::Cancelled);
-                }
-                if need > *left || *left == 0 || Instant::now() >= until {
-                    return Err(Stop::TooSlow);
-                }
-                let give = (*left).min(FUEL_SLICE.max(need));
-                *left -= give;
-                store.set_fuel(give).map_err(|_| Stop::Damaged)?;
-                call = paused.resume(&mut *store).map_err(|e| stop_of(&e))?;
-            }
-        }
-    }
+    let budget = Budget { left, slice: FUEL_SLICE, until, later: runtime::not_later, cancelled: Host::cancelled };
+    func.call_sliced(store, params, budget).map_err(|e| stop_of(&e))
 }
 
 /// A plugin's module, instantiated, with what it has of ours to call.
@@ -1322,8 +1306,8 @@ impl Running {
 
     fn start_linked(bytes: &[u8], controls: &[f32], most_memory: usize, linkage: Linkage<'_>) -> Result<Running, Stop> {
         let mut running = guarded(|| {
-            let engine = engine();
-            let module = Module::new(&engine, bytes).map_err(|_| Stop::Damaged)?;
+            let module = Module::new(&engine(), bytes).map_err(|_| Stop::Damaged)?;
+            let engine = module.engine();
             let limits = StoreLimitsBuilder::new()
                 .memory_size(most_memory)
                 .table_elements(MOST_TABLE)
@@ -1332,149 +1316,148 @@ impl Running {
                 .tables(1)
                 .trap_on_grow_failure(true)
                 .build();
-            let mut store = Store::new(&engine, Host::new(limits));
-            store.limiter(|host| &mut host.limits);
+            let mut store = Store::new(engine, Host::new(), limits);
             store.set_fuel(START_FUEL).map_err(|_| Stop::Damaged)?;
             // the app's functions its permissions give, and nothing else
-            let mut linker = Linker::new(&engine);
+            let mut linker = Linker::new(engine);
             match linkage {
                 Linkage::Version1(permissions) => crate::plugin_commands::link(&mut linker, permissions),
                 Linkage::Door => crate::plugin_host::link_door(&mut linker),
             }
             .map_err(|_| Stop::Damaged)?;
             let instance = linker.instantiate_and_start(&mut store, &module).map_err(|e| stop_of(&e))?;
-            let position = instance.get_typed_func(&store, POSITION).ok();
-            let pick_layer = instance.get_typed_func(&store, PICK_LAYER).ok();
-            let interface_scale = instance.get_typed_func(&store, INTERFACE_SCALE).ok();
-            let paste_mask = instance.get_typed_func(&store, PASTE_MASK).ok();
-            let row_buffer = instance.get_typed_func(&store, ROW_BUFFER).ok();
-            let paste_row = instance.get_typed_func(&store, PASTE_ROW).ok();
+            let position = instance.get_typed_func(&mut store, POSITION).ok();
+            let pick_layer = instance.get_typed_func(&mut store, PICK_LAYER).ok();
+            let interface_scale = instance.get_typed_func(&mut store, INTERFACE_SCALE).ok();
+            let paste_mask = instance.get_typed_func(&mut store, PASTE_MASK).ok();
+            let row_buffer = instance.get_typed_func(&mut store, ROW_BUFFER).ok();
+            let paste_row = instance.get_typed_func(&mut store, PASTE_ROW).ok();
             let fill = (|| {
                 Some(FillCalls {
-                    mask: instance.get_typed_func(&store, FILL_MASK).ok()?,
-                    begin: instance.get_typed_func(&store, FILL_BEGIN).ok()?,
-                    row: instance.get_typed_func(&store, FILL_ROW).ok()?,
-                    run: instance.get_typed_func(&store, FILL_RUN).ok()?,
-                    out: instance.get_typed_func(&store, FILL_OUT).ok()?,
+                    mask: instance.get_typed_func(&mut store, FILL_MASK).ok()?,
+                    begin: instance.get_typed_func(&mut store, FILL_BEGIN).ok()?,
+                    row: instance.get_typed_func(&mut store, FILL_ROW).ok()?,
+                    run: instance.get_typed_func(&mut store, FILL_RUN).ok()?,
+                    out: instance.get_typed_func(&mut store, FILL_OUT).ok()?,
                 })
             })();
-            let fill_all_layers = instance.get_typed_func(&store, FILL_ALL_LAYERS).ok();
-            let radial_segments = instance.get_typed_func(&store, RADIAL_SEGMENTS).ok();
-            let hide_undo_notice = instance.get_typed_func(&store, HIDE_UNDO_NOTICE).ok();
-            let interface_colour = instance.get_typed_func(&store, INTERFACE_COLOUR).ok();
-            let pin_panels = instance.get_typed_func(&store, PIN_PANELS).ok();
-            let keep_clear = instance.get_typed_func(&store, KEEP_CLEAR).ok();
-            let opacity_together = instance.get_typed_func(&store, OPACITY_TOGETHER).ok();
-            let randomise = instance.get_typed_func(&store, RANDOMISE).ok();
-            let colour_triangle = instance.get_typed_func(&store, COLOUR_TRIANGLE).ok();
-            let picker_pick = instance.get_typed_func(&store, PICKER_PICK).ok();
-            let picker_point = instance.get_typed_func(&store, PICKER_POINT).ok();
-            let picker_on = instance.get_typed_func(&store, PICKER_ON).ok();
-            let picker_hue = instance.get_typed_func(&store, PICKER_HUE).ok();
-            let picker_hue_point = instance.get_typed_func(&store, PICKER_HUE_POINT).ok();
-            let interface_part_scale = instance.get_typed_func(&store, INTERFACE_PART_SCALE).ok();
-            let floating_picker_only = instance.get_typed_func(&store, FLOATING_PICKER_ONLY).ok();
-            let hide_notice = instance.get_typed_func(&store, HIDE_NOTICE).ok();
-            let floating_panel = instance.get_typed_func(&store, FLOATING_PANEL).ok();
-            let gesture_lock = instance.get_typed_func(&store, GESTURE_LOCK).ok();
-            let view_look = instance.get_typed_func(&store, VIEW_LOOK).ok();
+            let fill_all_layers = instance.get_typed_func(&mut store, FILL_ALL_LAYERS).ok();
+            let radial_segments = instance.get_typed_func(&mut store, RADIAL_SEGMENTS).ok();
+            let hide_undo_notice = instance.get_typed_func(&mut store, HIDE_UNDO_NOTICE).ok();
+            let interface_colour = instance.get_typed_func(&mut store, INTERFACE_COLOUR).ok();
+            let pin_panels = instance.get_typed_func(&mut store, PIN_PANELS).ok();
+            let keep_clear = instance.get_typed_func(&mut store, KEEP_CLEAR).ok();
+            let opacity_together = instance.get_typed_func(&mut store, OPACITY_TOGETHER).ok();
+            let randomise = instance.get_typed_func(&mut store, RANDOMISE).ok();
+            let colour_triangle = instance.get_typed_func(&mut store, COLOUR_TRIANGLE).ok();
+            let picker_pick = instance.get_typed_func(&mut store, PICKER_PICK).ok();
+            let picker_point = instance.get_typed_func(&mut store, PICKER_POINT).ok();
+            let picker_on = instance.get_typed_func(&mut store, PICKER_ON).ok();
+            let picker_hue = instance.get_typed_func(&mut store, PICKER_HUE).ok();
+            let picker_hue_point = instance.get_typed_func(&mut store, PICKER_HUE_POINT).ok();
+            let interface_part_scale = instance.get_typed_func(&mut store, INTERFACE_PART_SCALE).ok();
+            let floating_picker_only = instance.get_typed_func(&mut store, FLOATING_PICKER_ONLY).ok();
+            let hide_notice = instance.get_typed_func(&mut store, HIDE_NOTICE).ok();
+            let floating_panel = instance.get_typed_func(&mut store, FLOATING_PANEL).ok();
+            let gesture_lock = instance.get_typed_func(&mut store, GESTURE_LOCK).ok();
+            let view_look = instance.get_typed_func(&mut store, VIEW_LOOK).ok();
             let paper = (|| {
                 Some(PaperCalls {
-                    tile: instance.get_typed_func(&store, PAPER).ok()?,
-                    look: instance.get_typed_func(&store, PAPER_LOOK).ok()?,
-                    colour: instance.get_typed_func(&store, PAPER_COLOUR).ok()?,
-                    picture: instance.get_typed_func(&store, PAPER_PICTURE).ok(),
-                    grain: instance.get_typed_func(&store, PAPER_GRAIN).ok(),
+                    tile: instance.get_typed_func(&mut store, PAPER).ok()?,
+                    look: instance.get_typed_func(&mut store, PAPER_LOOK).ok()?,
+                    colour: instance.get_typed_func(&mut store, PAPER_COLOUR).ok()?,
+                    picture: instance.get_typed_func(&mut store, PAPER_PICTURE).ok(),
+                    grain: instance.get_typed_func(&mut store, PAPER_GRAIN).ok(),
                 })
             })();
-            let reference_windows = instance.get_typed_func(&store, REFERENCE_WINDOWS).ok();
-            let pressure = instance.get_typed_func(&store, PRESSURE).ok();
-            let pressure_taper = instance.get_typed_func(&store, PRESSURE_TAPER).ok();
-            let brush_preview_colour = instance.get_typed_func(&store, BRUSH_PREVIEW_COLOUR).ok();
-            let layer_label = instance.get_typed_func(&store, LAYER_LABEL).ok();
-            let surround_picture = instance.get_typed_func(&store, SURROUND_PICTURE).ok();
-            let slider_look = instance.get_typed_func(&store, SLIDER_LOOK).ok();
-            let stroke_fill = instance.get_typed_func(&store, STROKE_FILL).ok();
-            let colour_panel = instance.get_typed_func(&store, COLOUR_PANEL).ok();
-            let view_dim_others = instance.get_typed_func(&store, VIEW_DIM_OTHERS).ok();
-            let view_smooth = instance.get_typed_func(&store, VIEW_SMOOTH).ok();
-            let panel_layout = instance.get_typed_func(&store, PANEL_LAYOUT).ok();
-            let folders =
-                [ARTWORK_SAVED, VIDEO_EXPORTED, GALLERY_OPENED].map(|name| instance.get_typed_func(&store, name).ok());
+            let reference_windows = instance.get_typed_func(&mut store, REFERENCE_WINDOWS).ok();
+            let pressure = instance.get_typed_func(&mut store, PRESSURE).ok();
+            let pressure_taper = instance.get_typed_func(&mut store, PRESSURE_TAPER).ok();
+            let brush_preview_colour = instance.get_typed_func(&mut store, BRUSH_PREVIEW_COLOUR).ok();
+            let layer_label = instance.get_typed_func(&mut store, LAYER_LABEL).ok();
+            let surround_picture = instance.get_typed_func(&mut store, SURROUND_PICTURE).ok();
+            let slider_look = instance.get_typed_func(&mut store, SLIDER_LOOK).ok();
+            let stroke_fill = instance.get_typed_func(&mut store, STROKE_FILL).ok();
+            let colour_panel = instance.get_typed_func(&mut store, COLOUR_PANEL).ok();
+            let view_dim_others = instance.get_typed_func(&mut store, VIEW_DIM_OTHERS).ok();
+            let view_smooth = instance.get_typed_func(&mut store, VIEW_SMOOTH).ok();
+            let panel_layout = instance.get_typed_func(&mut store, PANEL_LAYOUT).ok();
+            let folders = [ARTWORK_SAVED, VIDEO_EXPORTED, GALLERY_OPENED]
+                .map(|name| instance.get_typed_func(&mut store, name).ok());
             let curve = (|| {
                 Some(CurveCalls {
-                    begin: instance.get_typed_func(&store, CURVE_BEGIN).ok()?,
-                    run: instance.get_typed_func(&store, CURVE_RUN).ok()?,
-                    nodes: instance.get_typed_func(&store, CURVE_NODES).ok()?,
+                    begin: instance.get_typed_func(&mut store, CURVE_BEGIN).ok()?,
+                    run: instance.get_typed_func(&mut store, CURVE_RUN).ok()?,
+                    nodes: instance.get_typed_func(&mut store, CURVE_NODES).ok()?,
                 })
             })();
-            let stroke_sound = instance.get_typed_func(&store, STROKE_SOUND).ok();
-            let sound_prepare = instance.get_typed_func(&store, SOUND_PREPARE).ok();
-            let text_buffer = instance.get_typed_func(&store, TEXT_BUFFER).ok();
-            let brush = instance.get_typed_func(&store, BRUSH).ok();
-            let brush_control = instance.get_typed_func(&store, BRUSH_CONTROL).ok();
-            let file_buffer = instance.get_typed_func(&store, FILE_BUFFER).ok();
-            let file = instance.get_typed_func(&store, FILE).ok();
+            let stroke_sound = instance.get_typed_func(&mut store, STROKE_SOUND).ok();
+            let sound_prepare = instance.get_typed_func(&mut store, SOUND_PREPARE).ok();
+            let text_buffer = instance.get_typed_func(&mut store, TEXT_BUFFER).ok();
+            let brush = instance.get_typed_func(&mut store, BRUSH).ok();
+            let brush_control = instance.get_typed_func(&mut store, BRUSH_CONTROL).ok();
+            let file_buffer = instance.get_typed_func(&mut store, FILE_BUFFER).ok();
+            let file = instance.get_typed_func(&mut store, FILE).ok();
             let between = (|| {
                 Some(BetweenCalls {
-                    begin: instance.get_typed_func(&store, BETWEEN_BEGIN).ok()?,
-                    row: instance.get_typed_func(&store, BETWEEN_ROW).ok()?,
-                    run: instance.get_typed_func(&store, BETWEEN_RUN).ok()?,
-                    out: instance.get_typed_func(&store, BETWEEN_OUT).ok()?,
+                    begin: instance.get_typed_func(&mut store, BETWEEN_BEGIN).ok()?,
+                    row: instance.get_typed_func(&mut store, BETWEEN_ROW).ok()?,
+                    run: instance.get_typed_func(&mut store, BETWEEN_RUN).ok()?,
+                    out: instance.get_typed_func(&mut store, BETWEEN_OUT).ok()?,
                 })
             })();
-            let memory = instance.get_memory(&store, MEMORY);
-            let control = instance.get_typed_func(&store, CONTROL).ok();
-            let action = instance.get_typed_func(&store, ACTION).ok();
-            let panel_event = instance.get_typed_func(&store, PANEL_EVENT).ok();
-            let event = instance.get_typed_func(&store, EVENT).ok();
+            let memory = instance.get_memory(&mut store, MEMORY);
+            let control = instance.get_typed_func(&mut store, CONTROL).ok();
+            let action = instance.get_typed_func(&mut store, ACTION).ok();
+            let panel_event = instance.get_typed_func(&mut store, PANEL_EVENT).ok();
+            let event = instance.get_typed_func(&mut store, EVENT).ok();
             let canvas = (|| {
                 Some(CanvasCalls {
-                    new: instance.get_typed_func(&store, CANVAS_NEW).ok()?,
-                    touch: instance.get_typed_func(&store, CANVAS_TOUCH).ok()?,
-                    draw: instance.get_typed_func(&store, CANVAS_DRAW).ok()?,
-                    out: instance.get_typed_func(&store, CANVAS_OUT).ok()?,
-                    save: instance.get_typed_func(&store, CANVAS_SAVE).ok()?,
-                    input: instance.get_typed_func(&store, CANVAS_IN).ok()?,
-                    load: instance.get_typed_func(&store, CANVAS_LOAD).ok()?,
-                    tool: instance.get_typed_func(&store, CANVAS_TOOL).ok(),
+                    new: instance.get_typed_func(&mut store, CANVAS_NEW).ok()?,
+                    touch: instance.get_typed_func(&mut store, CANVAS_TOUCH).ok()?,
+                    draw: instance.get_typed_func(&mut store, CANVAS_DRAW).ok()?,
+                    out: instance.get_typed_func(&mut store, CANVAS_OUT).ok()?,
+                    save: instance.get_typed_func(&mut store, CANVAS_SAVE).ok()?,
+                    input: instance.get_typed_func(&mut store, CANVAS_IN).ok()?,
+                    load: instance.get_typed_func(&mut store, CANVAS_LOAD).ok()?,
+                    tool: instance.get_typed_func(&mut store, CANVAS_TOOL).ok(),
                 })
             })();
             let layers = (|| {
                 Some(LayerCalls {
-                    input: instance.get_typed_func(&store, LAYER_IN).ok()?,
-                    out: instance.get_typed_func(&store, LAYER_OUT).ok()?,
-                    load: instance.get_typed_func(&store, LAYER_LOAD).ok()?,
-                    add: instance.get_typed_func(&store, LAYER_ADD).ok()?,
-                    save: instance.get_typed_func(&store, LAYER_SAVE).ok()?,
-                    draw: instance.get_typed_func(&store, LAYER_DRAW).ok()?,
-                    select: instance.get_typed_func(&store, LAYER_SELECT).ok(),
-                    edit: instance.get_typed_func(&store, LAYER_EDIT).ok(),
-                    fill: instance.get_typed_func(&store, LAYER_FILL).ok(),
-                    export: instance.get_typed_func(&store, LAYER_EXPORT).ok(),
-                    hit: instance.get_typed_func(&store, LAYER_HIT).ok(),
+                    input: instance.get_typed_func(&mut store, LAYER_IN).ok()?,
+                    out: instance.get_typed_func(&mut store, LAYER_OUT).ok()?,
+                    load: instance.get_typed_func(&mut store, LAYER_LOAD).ok()?,
+                    add: instance.get_typed_func(&mut store, LAYER_ADD).ok()?,
+                    save: instance.get_typed_func(&mut store, LAYER_SAVE).ok()?,
+                    draw: instance.get_typed_func(&mut store, LAYER_DRAW).ok()?,
+                    select: instance.get_typed_func(&mut store, LAYER_SELECT).ok(),
+                    edit: instance.get_typed_func(&mut store, LAYER_EDIT).ok(),
+                    fill: instance.get_typed_func(&mut store, LAYER_FILL).ok(),
+                    export: instance.get_typed_func(&mut store, LAYER_EXPORT).ok(),
+                    hit: instance.get_typed_func(&mut store, LAYER_HIT).ok(),
                 })
             })();
             let brushes = (|| {
                 Some(BrushCalls {
-                    input: instance.get_typed_func(&store, BRUSH_IN).ok()?,
-                    out: instance.get_typed_func(&store, BRUSH_OUT).ok()?,
-                    import: instance.get_typed_func(&store, BRUSH_IMPORT).ok()?,
-                    load: instance.get_typed_func(&store, BRUSH_LOAD).ok()?,
-                    begin: instance.get_typed_func(&store, BRUSH_BEGIN).ok()?,
-                    add: instance.get_typed_func(&store, BRUSH_ADD).ok()?,
-                    end: instance.get_typed_func(&store, BRUSH_END).ok()?,
-                    under: instance.get_typed_func(&store, BRUSH_UNDER).ok(),
+                    input: instance.get_typed_func(&mut store, BRUSH_IN).ok()?,
+                    out: instance.get_typed_func(&mut store, BRUSH_OUT).ok()?,
+                    import: instance.get_typed_func(&mut store, BRUSH_IMPORT).ok()?,
+                    load: instance.get_typed_func(&mut store, BRUSH_LOAD).ok()?,
+                    begin: instance.get_typed_func(&mut store, BRUSH_BEGIN).ok()?,
+                    add: instance.get_typed_func(&mut store, BRUSH_ADD).ok()?,
+                    end: instance.get_typed_func(&mut store, BRUSH_END).ok()?,
+                    under: instance.get_typed_func(&mut store, BRUSH_UNDER).ok(),
                 })
             })();
-            let key_buffer = instance.get_typed_func(&store, KEY_BUFFER).ok();
-            let key_shortcut = instance.get_typed_func(&store, KEY_SHORTCUT).ok();
-            let key_shortcut_keys = instance.get_typed_func(&store, KEY_SHORTCUT_KEYS).ok();
-            let key_shortcuts = instance.get_typed_func(&store, KEY_SHORTCUTS).ok();
-            let panel_key = instance.get_typed_func(&store, PANEL_KEY).ok();
-            let kept_buffer = instance.get_typed_func(&store, KEPT_BUFFER).ok();
-            let kept = instance.get_typed_func(&store, KEPT).ok();
-            let keep = instance.get_typed_func(&store, KEEP).ok();
+            let key_buffer = instance.get_typed_func(&mut store, KEY_BUFFER).ok();
+            let key_shortcut = instance.get_typed_func(&mut store, KEY_SHORTCUT).ok();
+            let key_shortcut_keys = instance.get_typed_func(&mut store, KEY_SHORTCUT_KEYS).ok();
+            let key_shortcuts = instance.get_typed_func(&mut store, KEY_SHORTCUTS).ok();
+            let panel_key = instance.get_typed_func(&mut store, PANEL_KEY).ok();
+            let kept_buffer = instance.get_typed_func(&mut store, KEPT_BUFFER).ok();
+            let kept = instance.get_typed_func(&mut store, KEPT).ok();
+            let keep = instance.get_typed_func(&mut store, KEEP).ok();
             Ok(Running {
                 store,
                 position,
@@ -1616,7 +1599,7 @@ impl Running {
     /// What the key hook answers for `press` (`keys`: which presses now do what it does by default,
     /// else what it is taken as): none for as it is, else the presses.
     fn key_call(&mut self, keys: bool, press: &crate::KeyCombo) -> Result<Option<Vec<crate::KeyCombo>>, Stop> {
-        let func = if keys { self.key_shortcut_keys } else { self.key_shortcut };
+        let func = if keys { self.key_shortcut_keys.clone() } else { self.key_shortcut.clone() };
         let (Some(func), Some(memory)) = (func, self.memory) else { return Ok(None) };
         let len = self.hand_key_text(&press.text())?;
         let store = &mut self.store;
@@ -3741,8 +3724,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_long_call_is_held_to_its_fuel_by_the_fill_s_area() {
-        // about 5 a turn, so past what a small fill may spend, and well inside what a large one may
-        let body = "(local $i i32) (local.set $i (i32.const 6000000))
+        // about 5 a turn, so past what a small fill may spend on either engine (the compiler's caps
+        // let through about twice the interpreter's), and well inside what a large one may
+        let body = "(local $i i32) (local.set $i (i32.const 20000000))
             (loop (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if 0 (local.get $i)))
             (i32.const 0)";
         let bytes = fill_module(FILL_AT, body, "");

@@ -9,9 +9,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use procraft_engine::zip::ZipReader;
 use serde::Deserialize;
 use serde_json::Value;
+
+// the format's text, digests and files, shared with the other Craft apps
+pub(crate) use craft_plugin_host::digest::{Listed, content_digest, sha256};
+pub(crate) use craft_plugin_host::package::read_capped;
+pub(crate) use craft_plugin_host::text::{
+    safe_path, sha_digits, shows_plainly, valid_id, valid_version, version_is_older, version_parts,
+};
 
 use crate::plugin_run::{self, Hook, MODULE, MOST_MODULE};
 use crate::plugins::{
@@ -47,11 +53,7 @@ const MOST_PICTURE_VALUES: usize = 16;
 /// What ids of our own start with: no file may claim one.
 pub(crate) const OWN_PREFIX: &str = "procraft.";
 /// The file, its entries, one entry, all of them unpacked, and the manifest, in bytes.
-pub(crate) const MOST_FILE: usize = 32 << 20;
-pub(crate) const MOST_ENTRIES: usize = 64;
-pub(crate) const MOST_ENTRY: usize = 16 << 20;
-const MOST_UNPACKED: usize = 64 << 20;
-pub(crate) const MOST_MANIFEST: usize = 64 << 10;
+pub(crate) use craft_plugin_host::package::{MOST_ENTRIES, MOST_ENTRY, MOST_FILE, MOST_MANIFEST};
 const MOST_SHADER: usize = 64 << 10;
 /// A filter's code in its folder.
 pub(crate) const FILTER_CODE: &str = "filter.wgsl";
@@ -73,12 +75,8 @@ const MOST_GROUP: usize = 24;
 const MOST_REPLACES: usize = 16;
 /// The most features a plugin takes from others that stay.
 const MOST_TAKES: usize = 8;
-/// How far an entry may shrink in the archive, from this size on: text never gets near it.
-const MOST_RATIO: usize = 100;
-const RATIO_FROM: usize = 64 << 10;
 /// How deep a listed path goes, how long it is, and how many controls and hooks a plugin has.
 const MOST_DEPTH: usize = 8;
-const MOST_PATH: usize = 200;
 const MOST_CONTROLS: usize = 8;
 /// Controls, for code written to interface 6 or later that holds no filter (a filter has room for
 /// eight values).
@@ -148,14 +146,6 @@ impl Refusal {
             Refusal::Brushes => "This plugin's brushes can't be read.",
         }
     }
-}
-
-/// A file a manifest lists.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Listed {
-    pub(crate) path: String,
-    pub(crate) sha256: String,
-    pub(crate) size: usize,
 }
 
 /// A manifest that has held up, its controls' keys carrying the plugin's id.
@@ -954,48 +944,6 @@ struct RawControl {
     own: Option<Vec<String>>,
 }
 
-/// Whether `text`, at most `most` characters, is fit to show: nothing that hides, reorders or
-/// imitates what is around it (controls, bidi marks, zero-width and other invisible characters).
-pub(crate) fn shows_plainly(text: &str, most: usize) -> bool {
-    text.chars().count() <= most && !text.chars().any(|c| c.is_control() || invisible(c))
-}
-
-/// Characters drawn as nothing, or that move the text around them.
-fn invisible(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0xAD | 0x34F | 0x61C | 0x115F..=0x1160 | 0x17B4..=0x17B5 | 0x180B..=0x180E
-            | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0x3164
-            | 0xE000..=0xF8FF | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB
-            | 0xE0000..=0xE0FFF | 0xF0000..=0x10FFFF
-    )
-}
-
-/// A name Windows keeps for itself, with or without an extension.
-fn windows_keeps(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
-    let numbered =
-        |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()));
-    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt")
-}
-
-/// An id: lowercase, dotted, each part plain, and at least two of them. A moved setting's key has
-/// no dot, so no key of an imported plugin can be one, but for a control that says it keeps it. It
-/// can't end as a stop's note does, or one plugin's folder would be where another's stop is noted.
-pub(crate) fn valid_id(id: &str) -> bool {
-    let plain = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('-')
-            && !part.ends_with('-')
-            && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    };
-    id.len() <= 100
-        && id.split('.').count() >= 2
-        && id.split('.').all(plain)
-        && !windows_keeps(id)
-        && !id.ends_with(STOPPED_NOTE)
-}
-
 /// A control's key: it goes in a settings line, after the plugin's id, so it is one plain word.
 pub(crate) fn valid_key(key: &str) -> bool {
     let mut bytes = key.bytes();
@@ -1003,42 +951,6 @@ pub(crate) fn valid_key(key: &str) -> bool {
         && key != "on"
         && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// `MAJOR.MINOR.PATCH` in numbers, also a folder's name.
-pub(crate) fn valid_version(version: &str) -> bool {
-    version_parts(version).is_some() && !version.contains('-') && version.len() <= 24
-}
-
-/// A version's numbers, what comes after a `-` left out.
-pub(crate) fn version_parts(version: &str) -> Option<[u32; 3]> {
-    let numbers = version.split('-').next()?;
-    let mut parts = numbers
-        .split('.')
-        .map(|p| (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).then(|| p.parse::<u32>().ok()).flatten());
-    let version = [parts.next()??, parts.next()??, parts.next()??];
-    parts.next().is_none().then_some(version)
-}
-
-/// Whether `version` comes before `other` (neither being a version says nothing either way).
-pub(crate) fn version_is_older(version: &str, other: &str) -> bool {
-    version_parts(version).zip(version_parts(other)).is_some_and(|(a, b)| a < b)
-}
-
-/// A path inside a plugin: relative, plain at every step, never out of its folder.
-pub(crate) fn safe_path(path: &str) -> bool {
-    let plain = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('.')
-            && !part.ends_with('.')
-            && !windows_keeps(part)
-            && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
-    path.len() <= MOST_PATH && path.split('/').count() <= MOST_DEPTH && path.split('/').all(plain)
-}
-
-pub(crate) fn sha_digits(sha: &str) -> bool {
-    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Whether the texture controls among `controls` hold up: written to interface 15 or later, each
@@ -1846,28 +1758,7 @@ fn code_refused(manifest: &Manifest, path: &str, data: &[u8]) -> Option<Refusal>
 /// `bytes` read as a plugin file. Every entry is checked by what it claims before any is read,
 /// and what is read can't pass what it claimed, so a bomb costs nothing and nothing is written.
 pub(crate) fn read_package(bytes: &[u8]) -> Result<Package, Refusal> {
-    if bytes.len() > MOST_FILE {
-        return Err(Refusal::TooBig);
-    }
-    let zip = ZipReader::new(bytes).ok_or(Refusal::NotAPlugin)?;
-    let mut seen = HashSet::new();
-    let (mut count, mut unpacked) = (0_usize, 0_usize);
-    for entry in zip.facts() {
-        count += 1;
-        unpacked = unpacked.saturating_add(entry.size);
-        let manifest_too_big = entry.name == MANIFEST && entry.size > MOST_MANIFEST;
-        if count > MOST_ENTRIES || entry.size > MOST_ENTRY || unpacked > MOST_UNPACKED || manifest_too_big {
-            return Err(Refusal::TooBig);
-        }
-        let shrunk = entry.size >= RATIO_FROM && entry.size / entry.compressed.max(1) > MOST_RATIO;
-        let path = entry.name == MANIFEST || safe_path(entry.name);
-        if !entry.plain || entry.encrypted || shrunk || !path || !seen.insert(entry.name.to_ascii_lowercase()) {
-            return Err(Refusal::Unsafe);
-        }
-    }
-    if !zip.names_agree() {
-        return Err(Refusal::Unsafe);
-    }
+    let zip = craft_plugin_host::package::open(bytes, &[MANIFEST])?;
     // a version 2 plugin: `manifest.json`, and no list of its files
     if zip.size(MANIFEST).is_none() && zip.size(crate::plugin_v2::MANIFEST).is_some() {
         return crate::plugin_v2::read_package(&zip);
@@ -1876,7 +1767,7 @@ pub(crate) fn read_package(bytes: &[u8]) -> Result<Package, Refusal> {
     let text = zip.read(MANIFEST).ok_or(Refusal::Damaged)?;
     let manifest = read_manifest(&text)?;
     // exactly what is listed: nothing more, nothing less
-    if seen.len() != manifest.files.len() + 1 {
+    if zip.names().count() != manifest.files.len() + 1 {
         return Err(Refusal::Mismatch);
     }
     let mut files = Vec::with_capacity(manifest.files.len());
@@ -2410,15 +2301,6 @@ pub(crate) fn note_order(dir: &Path, order: &[String]) -> bool {
     written.map_err(|e| log::warn!("couldn't note the plugins' order: {e}")).is_ok()
 }
 
-/// `path`, if it is a plain file of at most `most` bytes.
-pub(crate) fn read_capped(path: &Path, most: usize) -> Option<Vec<u8>> {
-    let facts = std::fs::symlink_metadata(path).ok()?;
-    if !facts.is_file() || facts.len() > most as u64 {
-        return None;
-    }
-    std::fs::read(path).ok()
-}
-
 /// Every plugin kept in `dir` that holds up, the newest of each. What was left half done goes; a
 /// folder that doesn't hold up is passed over and left, in case the fault is ours.
 pub(crate) fn read_all(dir: &Path) -> Vec<Manifest> {
@@ -2468,152 +2350,6 @@ pub(crate) fn read_all(dir: &Path) -> Vec<Manifest> {
     }
     kept.sort_by(|a, b| a.id.cmp(&b.id));
     kept
-}
-
-/// SHA-256 of `data`, in lowercase hex.
-/// What a plugin's file holds, as one SHA-256: of its manifest's text, and for a version 2 plugin,
-/// whose manifest lists no files, of the list of its files the app makes (each path, size and
-/// SHA-256, in path order). A version 1 manifest lists its files' SHA-256 itself. The same for a
-/// file and for the plugin kept from it, so a plugin is known as the app's own by it alone.
-pub(crate) fn content_digest(manifest: &[u8], files: Option<&[Listed]>) -> String {
-    let Some(files) = files else { return sha256(manifest) };
-    let mut listed: Vec<&Listed> = files.iter().collect();
-    listed.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut all = Vec::with_capacity(manifest.len() + 80 * listed.len());
-    all.extend_from_slice(
-        format!(
-            "{}
-",
-            manifest.len()
-        )
-        .as_bytes(),
-    );
-    all.extend_from_slice(manifest);
-    for f in listed {
-        all.extend_from_slice(
-            format!(
-                "
-{}
-{}
-{}",
-                f.path, f.size, f.sha256
-            )
-            .as_bytes(),
-        );
-    }
-    sha256(&all)
-}
-
-pub(crate) fn sha256(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-    let mut h: [u32; 8] =
-        [0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19];
-    let mut message = data.to_vec();
-    message.push(0x80);
-    message.resize(message.len() + (64 + 56 - message.len() % 64) % 64, 0);
-    message.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
-    for block in message.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*bytes);
-        }
-        for i in 16..64 {
-            let at = |back: usize| w.get(i - back).copied().unwrap_or(0);
-            let (a, b) = (at(15), at(2));
-            let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
-            let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
-            let word = at(16).wrapping_add(s0).wrapping_add(at(7)).wrapping_add(s1);
-            if let Some(slot) = w.get_mut(i) {
-                *slot = word;
-            }
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut last] = h;
-        for (k, word) in K.iter().zip(&w) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let choice = (e & f) ^ (!e & g);
-            let t1 = last.wrapping_add(s1).wrapping_add(choice).wrapping_add(*k).wrapping_add(*word);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let majority = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(majority);
-            last = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (sum, add) in h.iter_mut().zip([a, b, c, d, e, f, g, last]) {
-            *sum = sum.wrapping_add(add);
-        }
-    }
-    h.iter().map(|word| format!("{word:08x}")).collect()
 }
 
 #[cfg(test)]

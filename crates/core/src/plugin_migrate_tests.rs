@@ -476,6 +476,25 @@ fn each_plugin_the_app_comes_with_answers_as_it_did_before_version_2() {
     }
 }
 
+/// The same goldens, every plugin's module run on the interpreter (as on the iPad) where the
+/// compiler runs them here: run again in a process of its own, told to.
+#[test]
+fn each_plugin_the_app_comes_with_answers_the_same_on_the_interpreter() {
+    let asked = std::env::var("CRAFT_PLUGIN_ENGINE").unwrap_or_default();
+    if !craft_plugin_host::runtime::compiler_built_in() || asked == "interpreter" {
+        return;
+    }
+    let me = std::env::current_exe().unwrap();
+    let ran = std::process::Command::new(me)
+        .args(["--exact", "plugin_migrate_tests::each_plugin_the_app_comes_with_answers_as_it_did_before_version_2"])
+        .args(["--test-threads", "1"])
+        .env("CRAFT_PLUGIN_ENGINE", "interpreter")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success() && said.contains("1 passed"), "on the interpreter: {said}");
+}
+
 // ---- on the GPU
 
 /// Whether there is a step to undo.
@@ -502,8 +521,11 @@ fn each_plugin_the_app_comes_with_answers_the_same_imported_by_hand_as_any_file(
                 settled(&plugins);
             }
         }
-        let (sum, _) = digest(&plugins);
+        let (sum, text) = digest(&plugins);
         if kept.get(&name) != Some(&sum) {
+            if let Some(out) = goldens_out() {
+                std::fs::write(out.join(format!("{}-by-hand.txt", name.replace('/', "-"))), &text).unwrap();
+            }
             differ.push(name.clone());
         }
         drop(plugins);

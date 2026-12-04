@@ -90,17 +90,17 @@ fn data_folder(store: &Path, id: &str) -> PathBuf {
 /// `bytes` written to `path` whole: beside it first (a name starting with a dot, which a start
 /// clears if it is left), then moved into place.
 pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let folder = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
-    std::fs::create_dir_all(folder)?;
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let beside = folder.join(format!(".{name}.{}-{n}.tmp", std::process::id()));
-    let written = crate::storage::write(&beside, bytes).and_then(|()| std::fs::rename(&beside, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&beside);
+    use craft_plugin_host::app::Storage as _;
+    AppStorage.write_whole(path, bytes)
+}
+
+/// Files the plugin host writes, written as the app writes its own (a full storage noted).
+pub(crate) struct AppStorage;
+
+impl craft_plugin_host::app::Storage for AppStorage {
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        crate::storage::write(path, bytes)
     }
-    written
 }
 
 impl Kept {

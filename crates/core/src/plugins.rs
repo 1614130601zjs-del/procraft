@@ -29,6 +29,7 @@ mod v2;
 mod v2_tests;
 #[cfg(test)]
 mod wasm_cost_tests;
+use craft_plugin_host::trust::Shipped;
 pub use v2::{FULL_ACCESS_WARNING, PluginHeader, PluginPlatform, PluginRequest, PluginResponse, SafeModeOffer};
 
 /// A setting the app used to have and a plugin now brings: what it was kept under, as it started
@@ -625,7 +626,7 @@ fn read_chosen(store: &std::path::Path, plugin: &mut PluginInfo) {
 
 /// The app's own file of each plugin of `files` (those it comes with), by id: what its file holds
 /// ([`plugin_file::Shape::digest`]). Restricted mode trusts a plugin by this alone.
-pub(crate) fn shipped_digests(files: &[(&str, &[u8])]) -> HashMap<String, String> {
+pub(crate) fn shipped_digests(files: &[(&str, &[u8])]) -> Shipped {
     let mut shipped = HashMap::new();
     for (name, bytes) in files {
         match plugin_file::read_package(bytes) {
@@ -635,7 +636,7 @@ pub(crate) fn shipped_digests(files: &[(&str, &[u8])]) -> HashMap<String, String
             Err(refusal) => log::warn!("{name}, which comes with the app, doesn't hold up: {refusal:?}"),
         }
     }
-    shipped
+    Shipped(shipped)
 }
 
 fn from_file(manifest: Manifest) -> (PluginInfo, Shape) {
@@ -973,7 +974,7 @@ struct Listed {
     restricted_on: HashSet<String>,
     /// The app's own file of each plugin it comes with, by id: its [`plugin_file::Shape::digest`].
     /// A plugin kept from any other file, whatever its id, is from outside the app.
-    shipped: HashMap<String, String>,
+    shipped: Shipped,
 }
 
 impl Listed {
@@ -1121,12 +1122,17 @@ impl Plugins {
     }
 
     fn kept_in(store: Option<PathBuf>) -> Arc<Plugins> {
-        Plugins::kept_shipping(store, HashMap::new())
+        Plugins::kept_shipping(store, Shipped::default())
     }
 
     /// Every file kept in `store` that holds up, for an app that comes with the files `shipped`
     /// knows (see [`shipped_digests`]).
-    fn kept_shipping(store: Option<PathBuf>, shipped: HashMap<String, String>) -> Arc<Plugins> {
+    fn kept_shipping(store: Option<PathBuf>, shipped: Shipped) -> Arc<Plugins> {
+        // plugins' compiled code, kept beside them (made once, not at every start); tests leave it
+        #[cfg(not(test))]
+        if let Some(parent) = store.as_deref().and_then(std::path::Path::parent) {
+            craft_plugin_host::runtime::set_cache_dir(parent.join("plugin-code"));
+        }
         let manifests = store.as_deref().map(plugin_file::read_all).unwrap_or_default();
         let (mut files, mut shapes) = (Vec::new(), HashMap::new());
         for manifest in manifests {

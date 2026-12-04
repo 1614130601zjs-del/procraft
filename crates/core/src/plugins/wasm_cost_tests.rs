@@ -1,13 +1,14 @@
-//! What work costs as plugin code, run by the interpreter plugins run on (wasmi, fuel counted as
-//! for every plugin), against the same work in the app's own code: per pixel, so what moving a
-//! feature's pixel work into a plugin would cost per stroke and per frame can be judged from it.
+//! What work costs as plugin code, on each engine plugins run on here (the interpreter, and the
+//! compiler where it is built in; fuel counted as for every plugin), against the same work in the
+//! app's own code: per pixel, so what moving a feature's pixel work into a plugin would cost per
+//! stroke and per frame can be judged from it.
 //!
 //! The numbers are printed (and written to `PROCRAFT_GOLDENS_OUT/wasm-costs.txt` when that is set);
 //! the bounds are loose, for a debug build on a busy machine. Run alone for numbers to compare.
 
 use std::time::{Duration, Instant};
 
-use wasmi::{Config, Engine, Linker, Module, Store};
+use craft_plugin_host::runtime::{self, Config, Engine, EngineKind, Linker, Module, Store, StoreLimits};
 
 /// Pixels a run goes over: a 512 × 512 part.
 const SIDE: usize = 512;
@@ -70,19 +71,36 @@ fn what_pixel_work_costs_as_plugin_code_against_the_app_s_own() {
             })
             .collect(),
     );
-    // a plugin's, on the interpreter as plugins are run (fuel counted)
-    let mut config = Config::default();
-    config.consume_fuel(true);
-    let engine = Engine::new(&config);
-    let module = Module::new(&engine, grey_module()).unwrap();
-    let mut store = Store::new(&engine, ());
-    store.set_fuel(u64::MAX / 2).unwrap();
-    let instance = Linker::<()>::new(&engine).instantiate_and_start(&mut store, &module).unwrap();
-    let memory = instance.get_memory(&store, "memory").unwrap();
+    // a plugin's, on each engine as plugins are run (fuel counted)
+    let mut kinds = vec![EngineKind::Interpreter];
+    if runtime::compiler_built_in() {
+        kinds.push(EngineKind::Compiler);
+    }
+    let mut said = String::new();
+    for kind in kinds {
+        let ran = on_engine(kind, &pixels, n);
+        said.push_str(&cost_words(kind, ran, native, n));
+    }
+    println!("{said}");
+    if let Some(out) = std::env::var_os("PROCRAFT_GOLDENS_OUT") {
+        let _ = std::fs::write(std::path::PathBuf::from(out).join("wasm-costs.txt"), &said);
+    }
+}
+
+/// `grey` over `pixels` as plugin code on `kind`: how long it takes (the middle of nine), its
+/// answer checked against the app's own.
+fn on_engine(kind: EngineKind, pixels: &[u32], n: usize) -> Duration {
+    let engine = Engine::new(Config::default().consume_fuel(true).engine(kind));
+    let module = Module::new(&engine, &grey_module()).unwrap();
+    assert_eq!(module.engine().kind(), kind);
+    let mut store = Store::new(module.engine(), (), StoreLimits::default());
+    store.set_fuel(u64::MAX / 4).unwrap();
+    let instance = Linker::<()>::new(module.engine()).instantiate_and_start(&mut store, &module).unwrap();
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
     let bytes: Vec<u8> = pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
     memory.write(&mut store, 0, &bytes).unwrap();
-    let grey = instance.get_typed_func::<i32, ()>(&store, "grey").unwrap();
-    let interpreted = middle(
+    let grey = instance.get_typed_func::<i32, ()>(&mut store, "grey").unwrap();
+    let ran = middle(
         (0..9)
             .map(|_| {
                 let t = Instant::now();
@@ -100,13 +118,17 @@ fn what_pixel_work_costs_as_plugin_code_against_the_app_s_own() {
     grey.call(&mut store, n as i32).unwrap();
     memory.read(&store, 0, &mut once).unwrap();
     let back: Vec<u32> = once.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-    assert_eq!(back, check);
+    assert_eq!(back, check, "{kind:?}");
+    ran
+}
 
+/// What `ran` (on `kind`) and `native` cost a pixel, in words, held to loose bounds.
+fn cost_words(kind: EngineKind, ran: Duration, native: Duration, n: usize) -> String {
     let per_pixel = |d: Duration| d.as_secs_f64() * 1e9 / n as f64;
-    let (wasm_ns, native_ns) = (per_pixel(interpreted), per_pixel(native));
+    let (wasm_ns, native_ns) = (per_pixel(ran), per_pixel(native));
     let over = |pixels: f64| Duration::from_secs_f64(wasm_ns * pixels / 1e9);
     let said = format!(
-        "a pixel's work (~15 operations), as plugin code: {wasm_ns:.2} ns; the app's own (this build): {native_ns:.2} ns; {:.0}x
+        "{kind:?}: a pixel's work (~15 operations), as plugin code: {wasm_ns:.2} ns; the app's own (this build): {native_ns:.2} ns; {:.0}x
          as plugin code, a stroke's box of 1024 x 1024: {:?}; a 2048 x 2048 layer: {:?}
          as plugin code, every frame over a 2560 x 1600 screen: {:?} (a frame at 60 Hz has 16.7 ms)
 ",
@@ -115,12 +137,9 @@ fn what_pixel_work_costs_as_plugin_code_against_the_app_s_own() {
         over(2048.0 * 2048.0),
         over(2560.0 * 1600.0),
     );
-    println!("{said}");
-    if let Some(out) = std::env::var_os("PROCRAFT_GOLDENS_OUT") {
-        let _ = std::fs::write(std::path::PathBuf::from(out).join("wasm-costs.txt"), &said);
-    }
     // loose: an interpreter on a busy machine, in a debug build (the interpreter itself is built
     // optimised, as every dependency is)
-    assert!(wasm_ns < 2_000.0, "{wasm_ns} ns a pixel");
+    assert!(wasm_ns < 2_000.0, "{kind:?}: {wasm_ns} ns a pixel");
     assert!(native_ns < 200.0, "{native_ns} ns a pixel");
+    said
 }

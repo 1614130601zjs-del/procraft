@@ -17,7 +17,10 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # each shared crate, and where its copy lives here
-CRATES = [('craft-plugin-sdk', os.path.join('sdk', 'procraft-plugin'))]
+CRATES = [
+    ('craft-plugin-sdk', os.path.join('sdk', 'procraft-plugin')),
+    ('craft-plugin-host', os.path.join('crates', 'craft-plugin-host')),
+]
 VENDORED = 'VENDORED'
 
 
@@ -57,9 +60,18 @@ def main():
                 data = f.read().replace(b'\r\n', b'\n')
             with open(os.path.join(target, path), 'wb') as f:
                 f.write(data)
-        with open(os.path.join(target, VENDORED), 'w', encoding='utf-8', newline='\n') as f:
-            f.write(f'craft-plugins {name} {commit} {digest(target)}\n')
-        print(f'{here}: {name} at {commit[:9]}, {digest(target)[:16]}')
+        # a copy whose files didn't change keeps its note (the commit it came from), so what is
+        # built from it (the app's own plugins, from the SDK) is as it was
+        made, came_from = digest(target), commit
+        noted = os.path.join(target, VENDORED)
+        if os.path.isfile(noted):
+            with open(noted, encoding='utf-8') as f:
+                kept = f.read().split()
+            if len(kept) == 4 and kept[1] == name and kept[3] == made:
+                came_from = kept[2]
+        with open(noted, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(f'craft-plugins {name} {came_from} {made}\n')
+        print(f'{here}: {name} at {came_from[:9]}, {made[:16]}')
 
 
 if __name__ == '__main__':
