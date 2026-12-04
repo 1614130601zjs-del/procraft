@@ -2668,6 +2668,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("procraft-library-tints-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let plugins = procraft_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        // the app woken as the desktop's is, each wake drawing a frame
+        let (wake, woken) = std::sync::mpsc::channel();
+        plugins.use_platform(Arc::new(Woken(wake)));
         let mut f = Finger::new();
         f.session.use_plugins(Arc::clone(&plugins));
         f.session.set_color(1.0, 0.0, 0.0);
@@ -2676,16 +2679,45 @@ mod tests {
         // as the interface draws them with the plugin off (it comes so)
         assert_ne!(f.library.tint(false), red);
         assert_eq!(f.library.tint(true), Color32::WHITE);
-        // on: each brush's in the colour painted with, the one in use's white on the accent
+        // on: each brush's in the colour painted with, the one in use's white on the accent; with
+        // the compiler, as the interface it waits for its code to compile aside, then the app is
+        // woken and the frame drawn for it shows them so (at once on the interpreter)
         assert!(plugins.set_on(ID.to_owned(), true));
         assert!(plugins.set_switch(format!("{ID}.coloured_previews"), true));
+        let (asked, due) = (std::time::Instant::now(), std::time::Instant::now() + std::time::Duration::from_secs(60));
         f.frame(Vec::new());
+        while f.library.tint(false) != red
+            && woken.recv_timeout(due.saturating_duration_since(std::time::Instant::now())).is_ok()
+        {
+            f.frame(Vec::new());
+        }
+        println!(
+            "the strokes in the plugin's colour {:.0} ms after it was turned on",
+            asked.elapsed().as_secs_f64() * 1000.0
+        );
         assert_eq!((f.library.tint(false), f.library.tint(true)), (red, Color32::WHITE));
         // the colour changed, the next frame shows it, the strokes themselves not drawn again
         f.session.set_color(0.0, 0.0, 1.0);
         f.frame(Vec::new());
         assert_eq!(f.library.tint(false), Color32::from_rgb(0, 0, 255));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A test's app as plugins wake it: each wake sent on.
+    struct Woken(std::sync::mpsc::Sender<()>);
+
+    impl procraft_core::PluginPlatform for Woken {
+        fn wake(&self) {
+            let _ = self.0.send(());
+        }
+
+        fn fetch(&self, _request: procraft_core::PluginRequest) -> procraft_core::PluginResponse {
+            procraft_core::PluginResponse { status: 0, headers: Vec::new(), body: Vec::new(), error: None }
+        }
+
+        fn pick_file(&self, _plugin: String, _request: u64, _accept: Vec<String>) -> bool {
+            false
+        }
     }
 
     #[test]

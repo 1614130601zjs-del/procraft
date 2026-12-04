@@ -382,7 +382,14 @@ impl Module {
             let (imports, exports) = (found.imports, found.exports);
             return Ok(Module { engine: engine.clone(), imports, exports, inner: ModuleInner::Compiler(found.module) });
         }
-        let checked = wasmi::Module::new(&engine.interpreter, bytes).map_err(|e| Error::of_wasmi(&e))?;
+        let checked = wasmi::Module::new(&engine.interpreter, bytes).map_err(|e| {
+            // (not a module: refused at once when asked again, never compiled)
+            #[cfg(craft_jit)]
+            if let Some(compiler) = &engine.compiler {
+                compiler.refuse(bytes);
+            }
+            Error::of_wasmi(&e)
+        })?;
         let imports = checked
             .imports()
             .map(|i| ImportType {
@@ -397,7 +404,7 @@ impl Module {
             .collect();
         let (imports, exports) = (Arc::new(imports), Arc::new(exports));
         #[cfg(craft_jit)]
-        if let Some(compiler) = &engine.compiler {
+        if let Some(compiler) = engine.compiler.as_ref().filter(|c| !c.refuses(bytes)) {
             match compiler.module(bytes) {
                 Ok(module) => {
                     compiler.keep(compiler::Compiled {
@@ -413,10 +420,27 @@ impl Module {
                         inner: ModuleInner::Compiler(module),
                     });
                 }
-                Err(e) => log::warn!("a plugin's module runs on the interpreter: the compiler took it not ({e})"),
+                Err(e) => {
+                    log::warn!("a plugin's module runs on the interpreter: the compiler took it not ({e})");
+                    compiler.refuse(bytes);
+                }
             }
         }
         Ok(Module { engine: engine.interpreting(), imports, exports, inner: ModuleInner::Interpreter(checked) })
+    }
+
+    /// Whether `bytes` is made a module on `engine` at once, nothing compiled: on the interpreter
+    /// (which translates a function as it first runs), compiled lately, or found before not to
+    /// compile. One that isn't takes from a tenth of a second to a second to compile (less from
+    /// the disk's copy): [`warm`] it on a thread of its own first, never where the app's interface
+    /// waits on it.
+    pub fn ready(engine: &Engine, bytes: &[u8]) -> bool {
+        #[cfg(craft_jit)]
+        if let Some(compiler) = &engine.compiler {
+            return compiler.knows(bytes);
+        }
+        let _ = (engine, bytes);
+        true
     }
 
     /// The engine it runs on: the one its store and linker are made from.
@@ -431,6 +455,110 @@ impl Module {
     pub fn exports(&self) -> impl Iterator<Item = &ExportType> {
         self.exports.iter()
     }
+}
+
+/// What waits to be made a module off the app's threads: each module's engine and bytes, and what
+/// is done once it is made. One module at a time, in the order asked.
+struct Warming {
+    waiting: std::collections::VecDeque<Waiting>,
+    /// Whether the thread they are made on is running.
+    working: bool,
+}
+
+/// A module waiting to be made: its engine and bytes, and what is done once it is.
+struct Waiting {
+    engine: Engine,
+    bytes: Arc<[u8]>,
+    then: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+static WARMING: std::sync::Mutex<Warming> =
+    std::sync::Mutex::new(Warming { waiting: std::collections::VecDeque::new(), working: false });
+
+std::thread_local! {
+    /// Whether this is the thread [`warm`] makes modules on.
+    // (already const: clippy 1.99 asks for it again when built for Android)
+    #[allow(clippy::missing_const_for_thread_local)]
+    static WARMING_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `bytes` made a module on `engine` on a thread of its own, so that [`Module::new`] takes it at
+/// once after ([`Module::ready`]); then `done` called on that thread, whatever came of it (a module
+/// the compiler refuses, or that is none, is made at once after too). Modules are made one at a
+/// time, in the order asked; bytes asked for again while they wait are made once. False if that
+/// thread couldn't start: nothing is made or done.
+pub fn warm(engine: &Engine, bytes: Arc<[u8]>, done: impl FnOnce() + Send + 'static) -> bool {
+    let mut warming = WARMING.lock().unwrap_or_else(|e| e.into_inner());
+    let done: Box<dyn FnOnce() + Send> = Box::new(done);
+    let same =
+        |w: &&mut Waiting| w.engine.config == engine.config && w.engine.kind() == engine.kind() && *w.bytes == *bytes;
+    if let Some(waiting) = warming.waiting.iter_mut().find(same) {
+        waiting.then.push(done);
+        return true;
+    }
+    warming.waiting.push_back(Waiting { engine: engine.clone(), bytes, then: vec![done] });
+    if warming.working {
+        return true;
+    }
+    let spawned = std::thread::Builder::new().name("plugin-compiler".into()).spawn(warm_each);
+    match spawned {
+        Ok(_) => {
+            warming.working = true;
+            true
+        }
+        Err(e) => {
+            log::warn!("plugins' code can't be compiled aside: {e}");
+            warming.waiting.clear();
+            false
+        }
+    }
+}
+
+/// Whether this is the thread [`warm`] makes modules on, where compiling holds nobody up.
+pub fn warming_here() -> bool {
+    WARMING_HERE.with(std::cell::Cell::get)
+}
+
+/// What [`warm`]'s thread does: each module waiting made, and what waits on it done, until none
+/// waits.
+fn warm_each() {
+    WARMING_HERE.with(|here| here.set(true));
+    loop {
+        let next = {
+            let mut warming = WARMING.lock().unwrap_or_else(|e| e.into_inner());
+            match warming.waiting.pop_front() {
+                Some(next) => next,
+                None => {
+                    warming.working = false;
+                    return;
+                }
+            }
+        };
+        let Waiting { engine, bytes, then } = next;
+        // (a panic in an engine is the module's: it is refused when made again)
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Module::new(&engine, &bytes)));
+        #[cfg(craft_jit)]
+        if !matches!(made, Ok(Ok(_)))
+            && let Some(compiler) = &engine.compiler
+        {
+            compiler.refuse(&bytes);
+        }
+        drop(made);
+        for done in then {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(done)).is_err() {
+                log::warn!("what waited on a plugin's code being compiled panicked");
+            }
+        }
+    }
+}
+
+/// What was compiled of `bytes`, or found not to compile, forgotten in memory (the disk's copy
+/// stays): compiled again when next made, as at the first run after the app is installed. For
+/// tests of what that first run holds up.
+pub fn forget_compiled(bytes: &[u8]) {
+    #[cfg(craft_jit)]
+    compiler::forget(bytes);
+    let _ = bytes;
 }
 
 /// What a store may let its module have.

@@ -307,3 +307,110 @@ fn a_module_made_again_is_the_same_and_fast_on_the_compiler() {
         assert_eq!(&memory.data(&store)[16..22], b"Plugin", "{kind:?}");
     }
 }
+
+/// A module made aside ([`warm`]) is made at once after, on either engine: what waits on it is
+/// told on the thread it was made on, a module forgotten is compiled again, and what is no module
+/// is refused at once after it was tried once.
+#[test]
+fn a_module_warmed_aside_is_made_at_once_after() {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    for kind in engines() {
+        let engine = engine(kind, 256);
+        // bytes made nowhere before: a data segment of their own
+        let own = format!(r#"(data (i32.const 16) "plugin") (data (i32.const 64) "{}-{kind:?}")"#, since.as_nanos());
+        let text = MODULE.replace(r#"(data (i32.const 16) "plugin")"#, &own);
+        let bytes: Arc<[u8]> = Arc::from(wat::parse_str(&text).unwrap());
+        assert_eq!(Module::ready(&engine, &bytes), kind == EngineKind::Interpreter, "{kind:?}: ready before");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let again = tx.clone();
+        let t = Instant::now();
+        assert!(warm(&engine, Arc::clone(&bytes), move || tx.send(warming_here()).unwrap()));
+        // asked again meanwhile: told too
+        assert!(warm(&engine, Arc::clone(&bytes), move || again.send(warming_here()).unwrap()));
+        for _ in 0..2 {
+            assert!(rx.recv_timeout(Duration::from_secs(60)).unwrap(), "{kind:?}: told where it was made");
+        }
+        eprintln!("{kind:?}: made aside in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        assert!(!warming_here());
+        assert!(Module::ready(&engine, &bytes), "{kind:?}: not ready after");
+        let t = Instant::now();
+        let module = Module::new(&engine, &bytes).unwrap();
+        let took = t.elapsed();
+        assert_eq!(module.engine().kind(), kind);
+        assert!(took < Duration::from_millis(20), "{kind:?}: {took:?}, compiled again");
+        // forgotten, it is compiled again, as at the first run after the app is installed
+        forget_compiled(&bytes);
+        assert_eq!(Module::ready(&engine, &bytes), kind == EngineKind::Interpreter, "{kind:?}: ready forgotten");
+        // no module: refused at once once tried
+        let junk: Arc<[u8]> = Arc::from(format!("no module {}", since.as_nanos()).into_bytes());
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(warm(&engine, Arc::clone(&junk), move || tx.send(()).unwrap()));
+        rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(Module::ready(&engine, &junk), "{kind:?}");
+        assert!(Module::new(&engine, &junk).is_err());
+    }
+}
+
+/// A module compiled is kept on the disk, whole, and read back rather than compiled again (as at
+/// the app's next start); one kept damaged, cut short or of another module is compiled again and
+/// kept again; and what is read back runs as compiled.
+#[cfg(craft_jit)]
+#[test]
+fn a_module_compiled_is_kept_whole_on_the_disk_and_one_that_doesn_t_hold_up_is_compiled_again() {
+    set_cache_dir(std::env::temp_dir().join(format!("craft-plugin-host-cache-{}", std::process::id())));
+    let Some(dir) = cache_dir() else { return };
+    let engine = engine(EngineKind::Compiler, 256);
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let own = format!(r#"(data (i32.const 16) "plugin") (data (i32.const 64) "kept-{}")"#, since.as_nanos());
+    let bytes = wat::parse_str(MODULE.replace(r#"(data (i32.const 16) "plugin")"#, &own)).unwrap();
+    let hash = crate::digest::sha256(&bytes);
+    let kept = || -> Vec<std::path::PathBuf> {
+        let files = std::fs::read_dir(dir.join("modules")).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>());
+        files.unwrap_or_default().into_iter().filter(|p| p.to_string_lossy().contains(&hash)).collect()
+    };
+    let adds = |module: &Module| {
+        let mut store = Store::new(module.engine(), App::default(), plain());
+        let mut linker = Linker::<App>::new(module.engine());
+        linker.func_wrap("app", "tell", |_: Caller<'_, App>, n: i32| -> i32 { n }).unwrap();
+        linker.func_wrap("app", "read", |_: Caller<'_, App>, _: i32, _: i32| -> i32 { 0 }).unwrap();
+        store.set_fuel(10_000).unwrap();
+        let instance = linker.instantiate_and_start(&mut store, module).unwrap();
+        instance.get_typed_func::<(i32, i32), i32>(&mut store, "add").unwrap().call(&mut store, (2, 3)).unwrap()
+    };
+    let compiled = Module::new(&engine, &bytes).unwrap();
+    assert_eq!(adds(&compiled), 5);
+    let files = kept();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let path = files.first().unwrap().clone();
+    // as at the next start: read back, not compiled
+    forget_compiled(&bytes);
+    let read = read_back(&hash);
+    let again = Module::new(&engine, &bytes).unwrap();
+    assert_eq!(read_back(&hash), read + 1, "compiled again");
+    assert_eq!(adds(&again), 5);
+    // damaged, cut short, or another module's under its name: compiled again, and kept again whole
+    let whole = std::fs::read(&path).unwrap();
+    let mut damaged = whole.clone();
+    if let Some(last) = damaged.last_mut() {
+        *last ^= 0x5a;
+    }
+    let short = whole.get(..whole.len() / 2).unwrap().to_vec();
+    let mut other = whole.clone();
+    other.get_mut(8..72).unwrap().copy_from_slice(crate::digest::sha256(b"another").as_bytes());
+    for bad in [damaged, short, other, b"CRAFTCW1".to_vec(), Vec::new()] {
+        std::fs::write(&path, &bad).unwrap();
+        forget_compiled(&bytes);
+        let read = read_back(&hash);
+        let module = Module::new(&engine, &bytes).unwrap();
+        assert_eq!(read_back(&hash), read, "read back what didn't hold up");
+        assert_eq!(adds(&module), 5);
+        assert_eq!(std::fs::read(&path).unwrap().len(), whole.len(), "not kept again whole");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// How many times the module of SHA-256 `hash` was read back from the disk.
+#[cfg(craft_jit)]
+fn read_back(hash: &str) -> usize {
+    super::compiler::READ_BACK.lock().unwrap().iter().filter(|h| *h == hash).count()
+}

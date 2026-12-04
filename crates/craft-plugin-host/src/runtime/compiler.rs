@@ -1,6 +1,11 @@
 //! The compiler: wasmtime with Cranelift, set up to give what the interpreter gives (the same
 //! features, NaNs canonical, fuel in the interpreter's steps), its compiled modules kept on disk.
 //! A long call's time and cancelling are looked at on a clock that ticks only while one runs.
+//!
+//! What is kept on disk (in [`super::set_cache_dir`]'s folder, `modules/`) is ours alone: each
+//! compiled module written whole (beside, then renamed), named by the module's SHA-256 and the
+//! engine's compatibility (wasmtime's version, its settings, the machine), with the module's hash
+//! and a checksum of what follows inside. One that doesn't hold up in any way is compiled again.
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,6 +36,9 @@ pub(crate) struct Compiler {
     /// The modules compiled lately, by their bytes: a plugin started again, or a second instance
     /// of its code (a door's, an import's), isn't checked or compiled again.
     compiled: Mutex<Vec<Compiled>>,
+    /// The modules found not to compile (or not to be modules), by their bytes' length and hash:
+    /// made on the interpreter, or refused, at once, never tried again.
+    refused: Mutex<Vec<(usize, u64)>>,
 }
 
 /// A module compiled: its bytes, what it imports and exports (as the interpreter read them), and
@@ -45,6 +53,101 @@ pub(crate) struct Compiled {
 
 /// How many compiled modules are kept in memory (the most recently used).
 const MOST_COMPILED: usize = 32;
+
+/// The folder compiled modules are kept in, under the cache folder.
+const KEPT: &str = "modules";
+
+/// The modules (by their SHA-256) read back from the disk, in a test's run.
+#[cfg(test)]
+pub(crate) static READ_BACK: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What a kept compiled module starts with.
+const MARK: &[u8; 8] = b"CRAFTCW1";
+
+/// How long the head of a kept compiled module is: its mark, the module's SHA-256 (hex), the
+/// length and the checksum of what follows.
+const HEAD: usize = 8 + 64 + 8 + 8;
+
+/// FNV-1a, 64 bits: the checksum of a kept compiled module, and its engine's compatibility as a
+/// number (the same in every build, unlike the standard library's hasher).
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Fnv {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for Fnv {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+fn checksum(bytes: &[u8]) -> u64 {
+    let mut fnv = Fnv::default();
+    std::hash::Hasher::write(&mut fnv, bytes);
+    std::hash::Hasher::finish(&fnv)
+}
+
+/// `compiled`, a module of SHA-256 `hash` compiled, kept at `path`: its head, then it, written
+/// beside and renamed, so a file there is always whole.
+fn keep(path: &std::path::Path, hash: &str, compiled: &[u8]) {
+    let mut file = Vec::with_capacity(HEAD + compiled.len());
+    file.extend_from_slice(MARK);
+    file.extend_from_slice(hash.as_bytes());
+    file.extend_from_slice(&(compiled.len() as u64).to_le_bytes());
+    file.extend_from_slice(&checksum(compiled).to_le_bytes());
+    file.extend_from_slice(compiled);
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let beside = path.with_extension(format!("{}-{n}.part", std::process::id()));
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&beside, &file))
+        .and_then(|()| std::fs::rename(&beside, path));
+    if let Err(e) = written {
+        log::warn!("a plugin's compiled code isn't kept: {e}");
+        let _ = std::fs::remove_file(&beside);
+    }
+}
+
+/// What follows the head of `file`, a kept compiled module, if the head says it is one of the
+/// module of SHA-256 `hash` and it is whole.
+fn held_up<'a>(file: &'a [u8], hash: &str) -> Option<&'a [u8]> {
+    let (head, compiled) = file.split_at_checked(HEAD)?;
+    let (mark, rest) = head.split_at_checked(MARK.len())?;
+    let (written, rest) = rest.split_at_checked(64)?;
+    let (len, sum) = rest.split_at_checked(8)?;
+    let len = u64::from_le_bytes(len.try_into().ok()?);
+    let sum = u64::from_le_bytes(sum.try_into().ok()?);
+    (mark == MARK && written == hash.as_bytes() && len == compiled.len() as u64 && sum == checksum(compiled))
+        .then_some(compiled)
+}
+
+/// What `bytes` are known by among those refused: their length and hash.
+fn marked(bytes: &[u8]) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    (bytes.len(), hasher.finish())
+}
+
+/// What every compiler made compiled of `bytes`, or refused, forgotten.
+pub(crate) fn forget(bytes: &[u8]) {
+    let Some(made) = MADE.get() else { return };
+    let made = made.lock().unwrap_or_else(|e| e.into_inner());
+    for compiler in made.iter().filter_map(|(_, c)| c.as_ref()) {
+        compiler.forget(bytes);
+    }
+}
 
 /// The compilers made, by their config (none where one couldn't start).
 type Made = OnceLock<Mutex<Vec<(Config, Option<Arc<Compiler>>)>>>;
@@ -80,16 +183,6 @@ impl Compiler {
             // the app's runtime has signal handlers of its own: bounds are checked in the code
             c.signals_based_traps(false).memory_reservation(0).memory_guard_size(0);
         }
-        if let Some(dir) = super::cache_dir() {
-            let mut cache = wasmtime::CacheConfig::new();
-            cache.with_directory(dir.join("compiled"));
-            match wasmtime::Cache::new(cache) {
-                Ok(cache) => {
-                    c.cache(Some(cache));
-                }
-                Err(e) => log::warn!("plugins' compiled code isn't kept: {e}"),
-            }
-        }
         let engine = match wasmtime::Engine::new(&c) {
             Ok(engine) => engine,
             Err(e) => {
@@ -103,11 +196,70 @@ impl Compiler {
             wake: Condvar::new(),
             thread: OnceLock::new(),
         });
-        Some(Arc::new(Compiler { engine, ticker, compiled: Mutex::new(Vec::new()) }))
+        Some(Arc::new(Compiler { engine, ticker, compiled: Mutex::new(Vec::new()), refused: Mutex::new(Vec::new()) }))
     }
 
+    /// `bytes` compiled: read back from the disk if it was kept there, else compiled and kept.
     pub(crate) fn module(&self, bytes: &[u8]) -> Result<wasmtime::Module, Error> {
-        wasmtime::Module::new(&self.engine, bytes).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))
+        let kept = super::cache_dir().map(|dir| self.kept_at(dir, bytes));
+        if let Some((path, hash)) = &kept
+            && let Some(module) = self.read_kept(path, hash)
+        {
+            return Ok(module);
+        }
+        let module =
+            wasmtime::Module::new(&self.engine, bytes).map_err(|e| Error::new(ErrorKind::Invalid, e.to_string()))?;
+        if let Some((path, hash)) = &kept {
+            match module.serialize() {
+                Ok(compiled) => keep(path, hash, &compiled),
+                Err(e) => log::warn!("a plugin's compiled code isn't kept: {e}"),
+            }
+        }
+        Ok(module)
+    }
+
+    /// Where `bytes` compiled by this engine is kept under `dir`, and the module's hash.
+    fn kept_at(&self, dir: &std::path::Path, bytes: &[u8]) -> (std::path::PathBuf, String) {
+        use std::hash::Hash;
+        let hash = crate::digest::sha256(bytes);
+        let mut fnv = Fnv::default();
+        self.engine.precompile_compatibility_hash().hash(&mut fnv);
+        let name = format!("{hash}-{:016x}.cwasm", std::hash::Hasher::finish(&fnv));
+        (dir.join(KEPT).join(name), hash)
+    }
+
+    /// The module kept at `path` for the module of SHA-256 `hash`, if it is there and holds up:
+    /// written by [`keep`] (its mark, the module's hash, its length and checksum), and taken by
+    /// this engine. One that doesn't hold up goes.
+    fn read_kept(&self, path: &std::path::Path, hash: &str) -> Option<wasmtime::Module> {
+        let file = std::fs::read(path).ok()?;
+        let compiled = match held_up(&file, hash) {
+            Some(compiled) => compiled,
+            None => {
+                log::warn!("a plugin's kept compiled code didn't hold up: compiled again");
+                let _ = std::fs::remove_file(path);
+                return None;
+            }
+        };
+        // SAFETY: wasmtime runs what it is given here as machine code, so it must be what it
+        // compiled itself. It is: a file only this app writes ([`keep`], whole), in the app's own
+        // folder, named by the module's hash and this engine's compatibility, and just checked
+        // whole (its mark, the module's hash, its length and its checksum); and wasmtime checks
+        // its own header and that it was made by this version with these settings.
+        #[allow(unsafe_code)]
+        let module = unsafe { wasmtime::Module::deserialize(&self.engine, compiled) };
+        match module {
+            Ok(module) => {
+                #[cfg(test)]
+                READ_BACK.lock().unwrap_or_else(|e| e.into_inner()).push(hash.to_owned());
+                Some(module)
+            }
+            Err(e) => {
+                log::warn!("a plugin's kept compiled code wasn't taken ({e}): compiled again");
+                let _ = std::fs::remove_file(path);
+                None
+            }
+        }
     }
 
     /// The module of exactly `bytes`, if it was compiled lately.
@@ -126,6 +278,38 @@ impl Compiler {
             list.remove(0);
         }
         list.push(compiled);
+    }
+
+    /// Whether `bytes` was compiled lately, or found not to compile: made at once, either way.
+    pub(crate) fn knows(&self, bytes: &[u8]) -> bool {
+        let compiled = self.compiled.lock().unwrap_or_else(|e| e.into_inner());
+        compiled.iter().any(|c| *c.bytes == *bytes) || self.refuses(bytes)
+    }
+
+    /// Whether `bytes` was found not to compile.
+    pub(crate) fn refuses(&self, bytes: &[u8]) -> bool {
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused.contains(&marked(bytes))
+    }
+
+    /// `bytes` found not to compile (or not to be a module): never tried again.
+    pub(crate) fn refuse(&self, bytes: &[u8]) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        let mark = marked(bytes);
+        if !refused.contains(&mark) {
+            if refused.len() >= MOST_COMPILED {
+                refused.remove(0);
+            }
+            refused.push(mark);
+        }
+    }
+
+    /// `bytes` forgotten, compiled or refused: compiled again when next made (what the disk keeps
+    /// stays).
+    fn forget(&self, bytes: &[u8]) {
+        self.compiled.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| *c.bytes != *bytes);
+        let mark = marked(bytes);
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|m| *m != mark);
     }
 
     pub(crate) fn store<T: Send + 'static>(&self, data: T, limits: StoreLimits) -> wasmtime::Store<Held<T>> {

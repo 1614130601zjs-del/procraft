@@ -199,6 +199,94 @@ fn an_update_keeps_a_plugin_s_folders_and_their_notes() {
     let _ = std::fs::remove_dir_all(&store);
 }
 
+/// A platform whose folder picker shows (or not), noting what it was asked.
+struct Picker {
+    shows: bool,
+    asked: std::sync::Mutex<Vec<(String, u64)>>,
+}
+
+impl crate::app::PluginPlatform for Picker {
+    fn wake(&self) {}
+
+    fn fetch(&self, _: crate::app::Request) -> crate::app::Response {
+        crate::app::Response::default()
+    }
+
+    fn pick_file(&self, _: &str, _: u64, _: &[String]) -> bool {
+        false
+    }
+
+    fn pick_folder(&self, plugin: &str, request: u64) -> bool {
+        self.asked.lock().unwrap().push((plugin.to_owned(), request));
+        self.shows
+    }
+
+    fn say(&self, _: &str) {}
+}
+
+#[test]
+fn a_folder_picked_for_a_plugin_is_granted_to_it_kept_and_can_be_taken_back() {
+    let (store, folder) = (dir("pick-store"), dir("pick-folder"));
+    let picker = Picker { shows: true, asked: std::sync::Mutex::new(Vec::new()) };
+    assert_eq!(pick_folder(Some(&picker), "jane.sync", 7), Ok(json!({ "request": 7 })));
+    assert_eq!(*picker.asked.lock().unwrap(), [("jane.sync".to_owned(), 7)]);
+    // picked: granted, kept, told by its handle
+    let location = folder.to_string_lossy().into_owned();
+    let told = picked(&Files, &store, "jane.sync", 7, Some((&location, "Sync")));
+    assert_eq!(told, json!({ "type": "folder_picked", "request": 7, "folder": "f1", "label": "Sync" }));
+    let grants = Grants::read(&store, "jane.sync");
+    assert_eq!(grants.get("f1").map(|g| g.location.as_str()), Some(location.as_str()));
+    // picked again: the same handle; cancelled: none
+    let again = picked(&Files, &store, "jane.sync", 8, Some((&location, "Sync")));
+    assert_eq!(again["folder"], "f1");
+    assert_eq!(
+        picked(&Files, &store, "jane.sync", 9, None),
+        json!({ "type": "folder_picked", "request": 9, "folder": null })
+    );
+    assert_eq!(picked(&Files, &store, "jane.sync", 9, Some(("", "Nothing")))["folder"], Value::Null);
+    // its files reached by the handle, and its notes kept
+    let scratch = store.join("jane.sync").join("scratch");
+    let at = FolderCall {
+        grants: &grants,
+        access: Some(&PlainFolderAccess),
+        scratch: &scratch,
+        data: None,
+        storage: &Files,
+    };
+    assert_eq!(call("files.list", &json!({ "folder": "f1" }), &at), Ok(json!([])));
+    call("files.set_note", &json!({ "folder": "f1", "note": [1] }), &at).unwrap();
+    let notes = grants.notes_path("f1").unwrap();
+    assert!(notes.is_file());
+    // picked again on the card, the same folder: its handle and notes kept
+    assert!(regrant(&Files, &store, "jane.sync", "f1", &location, "Sync again"));
+    assert!(notes.is_file());
+    assert_eq!(Grants::read(&store, "jane.sync").get("f1").map(|g| g.label.as_str()), Some("Sync again"));
+    // another folder in its place: the handle reaches it, the old folder's notes gone
+    let other = dir("pick-other");
+    let elsewhere = other.to_string_lossy().into_owned();
+    assert!(regrant(&Files, &store, "jane.sync", "f1", &elsewhere, "Other"));
+    assert!(!notes.exists());
+    let grants = Grants::read(&store, "jane.sync");
+    assert_eq!(grants.get("f1").map(|g| g.location.as_str()), Some(elsewhere.as_str()));
+    // nothing granted under a handle, or nowhere: nothing changes
+    assert!(!regrant(&Files, &store, "jane.sync", "f9", &location, "None"));
+    assert!(!regrant(&Files, &store, "jane.sync", "f1", "", "Nowhere"));
+    assert_eq!(Grants::read(&store, "jane.sync"), grants);
+    call("files.set_note", &json!({ "folder": "f1", "note": [2] }), &at).unwrap();
+    let notes = grants.notes_path("f1").unwrap();
+    // taken back: gone, with its notes; taking it back again does nothing
+    assert!(revoke(&Files, &store, "jane.sync", "f1"));
+    assert!(Grants::read(&store, "jane.sync").get("f1").is_none() && !notes.exists());
+    assert!(!revoke(&Files, &store, "jane.sync", "f1"));
+    // an app that can't show a picker says so
+    let none = Picker { shows: false, asked: std::sync::Mutex::new(Vec::new()) };
+    assert_eq!(pick_folder(Some(&none), "jane.sync", 1).map_err(|e| e.code), Err("unsupported"));
+    assert_eq!(pick_folder(None, "jane.sync", 1).map_err(|e| e.code), Err("unsupported"));
+    let _ = std::fs::remove_dir_all(&store);
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
 #[test]
 fn file_names_in_a_folder_reach_nothing_else() {
     for name in ["Cat.procraft", "a b (2).png", "émoji ✓.txt"] {

@@ -29,15 +29,17 @@ miniz_oxide = "0.8"
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "stable", "portable-dispatch"] }
 
 [target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios"), not(all(windows, target_arch = "aarch64"))))'.dependencies]
-# The compiler, its compiled modules kept on disk by the module's hash and the engine's version.
-wasmtime = { version = "51", optional = true, default-features = false, features = ["cranelift", "runtime", "std", "cache"] }
+# The compiler. Its compiled modules are kept on disk by this crate (runtime/compiler.rs), not by
+# wasmtime's `cache` feature, which brings zstd's C code into every build.
+wasmtime = { version = "51", optional = true, default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [dev-dependencies]
 # modules written out in the tests
 wat = "1"
 
 [lints.rust]
-unsafe_code = "forbid"
+# denied, allowed in one place: a compiled module read back from the disk (runtime/compiler.rs)
+unsafe_code = "deny"
 
 [lints.clippy]
 # Never crash on input: no unwrap/expect/panics/indexing outside tests (see clippy.toml).

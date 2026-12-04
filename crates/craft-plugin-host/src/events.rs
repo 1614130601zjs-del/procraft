@@ -33,11 +33,24 @@ pub enum Event {
     GalleryOpen,
     /// The document open was left (closed), saved: `document`.
     DocumentClose,
+    /// A stroke started: `tool`.
+    StrokeStart,
+    /// A layer was deleted (also by undo): `id`.
+    LayerDelete,
+    /// Another layer became the one painting goes to: `id`. At most one waits.
+    LayerSelect,
+    /// The selection changed: `empty`. At most one waits.
+    SelectionChange,
+    /// The brush changed: `name`, `tool`. At most one waits.
+    BrushChange,
+    /// The view of the document changed (zoomed, turned, moved): `zoom`, `rotation` (degrees),
+    /// `x`, `y`. At most one waits, so a plugin is told it at most once a frame.
+    ViewChange,
 }
 
 impl Event {
     /// Every event, in the order of their bits.
-    pub const ALL: [Event; 11] = [
+    pub const ALL: [Event; 17] = [
         Event::StrokeEnd,
         Event::LayerAdd,
         Event::LayerChange,
@@ -49,6 +62,12 @@ impl Event {
         Event::ExportDone,
         Event::GalleryOpen,
         Event::DocumentClose,
+        Event::StrokeStart,
+        Event::LayerDelete,
+        Event::LayerSelect,
+        Event::SelectionChange,
+        Event::BrushChange,
+        Event::ViewChange,
     ];
 
     /// Its name, as a plugin subscribes to it and is told it. Never changed.
@@ -65,6 +84,12 @@ impl Event {
             Event::ExportDone => "export.done",
             Event::GalleryOpen => "gallery.open",
             Event::DocumentClose => "document.close",
+            Event::StrokeStart => "stroke.start",
+            Event::LayerDelete => "layer.delete",
+            Event::LayerSelect => "layer.select",
+            Event::SelectionChange => "selection.change",
+            Event::BrushChange => "brush.change",
+            Event::ViewChange => "view.change",
         }
     }
 
@@ -80,7 +105,16 @@ impl Event {
 
     /// Whether only the latest of it matters: one waiting is replaced, not added to.
     pub fn coalesces(self) -> bool {
-        matches!(self, Event::LayerChange | Event::ColourChange | Event::FrameChange)
+        matches!(
+            self,
+            Event::LayerChange
+                | Event::ColourChange
+                | Event::FrameChange
+                | Event::LayerSelect
+                | Event::SelectionChange
+                | Event::BrushChange
+                | Event::ViewChange
+        )
     }
 
     /// The message a plugin is told it as: `{"type": "event", "event": <name>, …fields}`.
@@ -125,6 +159,10 @@ mod tests {
         assert_eq!(Event::DocumentSave.bit(), 1 << 4);
         assert_eq!(Event::FrameChange.bit(), 1 << 7);
         assert_eq!(Event::DocumentClose.bit(), 1 << 10);
+        // and those added after, each after the last
+        assert_eq!(Event::StrokeStart.bit(), 1 << 11);
+        assert_eq!(Event::ViewChange.bit(), 1 << 16);
+        assert!(Event::ViewChange.coalesces() && !Event::StrokeStart.coalesces() && !Event::LayerDelete.coalesces());
     }
 
     #[test]

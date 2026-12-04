@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::app::{Answer, ApiError, Storage};
+use crate::app::{Answer, ApiError, PluginPlatform, Storage};
 
 /// A file in a folder: its name, size in bytes, and when it was last changed (milliseconds since
 /// 1970).
@@ -455,6 +455,69 @@ fn note(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
     }
     at.storage.write_whole(&path, &bytes).map_err(|e| ApiError::refused(format!("it couldn't be kept: {e}")))?;
     Ok(json!({}))
+}
+
+/// `files.pick_folder`: the platform's folder picker shown for plugin `plugin`'s request `request`
+/// (its number, answered at once as `{ request }`); the folder picked comes back to the plugin later
+/// as a `folder_picked` message ([`picked`]). `unsupported` where the app can't show one.
+pub fn pick_folder(platform: Option<&dyn PluginPlatform>, plugin: &str, request: u64) -> Answer {
+    if !platform.is_some_and(|p| p.pick_folder(plugin, request)) {
+        return Err(ApiError::unsupported("this app can't show a folder picker to plugins yet"));
+    }
+    Ok(json!({ "request": request }))
+}
+
+/// The folder at `location` (called `label`) picked for plugin `id`'s request `request`, or none if
+/// the picker was cancelled (or the grant couldn't be kept): granted to the plugin, kept in its
+/// folder under `store`, and the message the app tells it, `{ "type": "folder_picked", "request",
+/// "folder": <handle or null>, "label" }`. A folder granted before keeps its handle.
+pub fn picked(storage: &dyn Storage, store: &Path, id: &str, request: u64, picked: Option<(&str, &str)>) -> Value {
+    let granted = picked.filter(|(location, _)| !location.is_empty()).and_then(|(location, label)| {
+        let mut grants = Grants::read(store, id);
+        let handle = grants.grant(location, label)?;
+        grants.write(storage, store, id).ok()?;
+        Some((handle, label.to_owned()))
+    });
+    match granted {
+        Some((folder, label)) => {
+            json!({ "type": "folder_picked", "request": request, "folder": folder, "label": label })
+        }
+        None => json!({ "type": "folder_picked", "request": request, "folder": null }),
+    }
+}
+
+/// Folder `handle` taken back from plugin `id` (on its card), with its notes; whether it was
+/// granted. The grants left are kept whole.
+pub fn revoke(storage: &dyn Storage, store: &Path, id: &str, handle: &str) -> bool {
+    let mut grants = Grants::read(store, id);
+    let notes = grants.notes_path(handle);
+    if !grants.revoke(handle) || grants.write(storage, store, id).is_err() {
+        return false;
+    }
+    if let Some(notes) = notes {
+        let _ = std::fs::remove_file(notes);
+    }
+    true
+}
+
+/// Folder `handle` of plugin `id` picked again on its card, at `location` (called `label`): the
+/// plugin keeps its handle, now reaching that folder (its permission given again, or another folder
+/// in its place). What it noted of another folder goes. Whether it was granted and is kept.
+pub fn regrant(storage: &dyn Storage, store: &Path, id: &str, handle: &str, location: &str, label: &str) -> bool {
+    let mut grants = Grants::read(store, id);
+    let Some(before) = grants.get(handle).cloned() else { return false };
+    if location.is_empty() {
+        return false;
+    }
+    let notes = grants.notes_path(handle).filter(|_| before.location != location);
+    grants.insert(handle, Grant { location: location.to_owned(), label: label.to_owned() });
+    if grants.write(storage, store, id).is_err() {
+        return false;
+    }
+    if let Some(notes) = notes {
+        let _ = std::fs::remove_file(notes);
+    }
+    true
 }
 
 /// Method `method` (`files.list`, `files.read`, `files.write`, `files.rename`, `files.note`,

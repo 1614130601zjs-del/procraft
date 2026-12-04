@@ -384,6 +384,8 @@ fn main() {
     finder::watch();
     // the colour profiles imported before
     procraft_core::set_profile_folder(files::app_dir().join("profiles").to_string_lossy().into_owned());
+    // what a plugin changes from its own thread is drawn at once, the window waiting or not
+    plugin_platform::wake_window_with(event_loop.create_proxy());
     let mut app = App {
         wake: event_loop.create_proxy(),
         started: Instant::now(),
@@ -828,10 +830,16 @@ impl ApplicationHandler for App {
         }
     }
 
-    /// A pen read by the app itself moved: its touches and hovering, as winit's would come.
+    /// A pen read by the app itself moved: its touches and hovering, as winit's would come. Or a
+    /// plugin changed what the window shows: it is drawn again.
     fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
         // (the start's watch asks too)
         startup::answered();
+        if plugin_platform::take_woken()
+            && let Some(screen) = &self.screen
+        {
+            screen.window.request_redraw();
+        }
         let Some(window) = self.screen.as_ref().map(|s| (s.window.id(), s.window.scale_factor())) else { return };
         for event in pen::take_events(window.1) {
             self.window_event(event_loop, window.0, event);

@@ -1407,6 +1407,49 @@ impl Hooks {
     }
 }
 
+/// How long each part of telling a canvas the plugins took ([`CanvasSession::use_plugins`]): kept
+/// in a test's run, for the tests of how long the interface is held to print; nothing elsewhere.
+pub(crate) struct Lap {
+    #[cfg(test)]
+    at: std::time::Instant,
+    #[cfg(test)]
+    parts: Vec<(&'static str, f64)>,
+}
+
+impl Lap {
+    fn start() -> Lap {
+        Lap {
+            #[cfg(test)]
+            at: std::time::Instant::now(),
+            #[cfg(test)]
+            parts: Vec::new(),
+        }
+    }
+
+    /// The part called `what` done.
+    fn mark(&mut self, what: &'static str) {
+        #[cfg(test)]
+        {
+            let now = std::time::Instant::now();
+            self.parts.push((what, (now - self.at).as_secs_f64() * 1000.0));
+            self.at = now;
+        }
+        #[cfg(not(test))]
+        let _ = what;
+    }
+
+    fn keep(self) {
+        #[cfg(test)]
+        {
+            *TOLD_PARTS.lock().unwrap_or_else(|e| e.into_inner()) = self.parts;
+        }
+    }
+}
+
+/// The parts of the last telling of the plugins and how long each took, milliseconds.
+#[cfg(test)]
+pub(crate) static TOLD_PARTS: Mutex<Vec<(&'static str, f64)>> = Mutex::new(Vec::new());
+
 /// The version 2 event a version 1 event hook is.
 fn v2_event(hook: Hook) -> Option<crate::plugin_host::PluginEvent> {
     match hook {
@@ -1440,26 +1483,32 @@ impl CanvasSession {
 impl CanvasSession {
     /// Strokes go through the plugins on in `plugins`, as they come and go, from here on.
     pub fn use_plugins(&self, plugins: Arc<Plugins>) {
+        let mut lap = Lap::start();
         // the controls kept with this artwork, as it keeps them, the first time it comes
         if let Some(me) = self.me.upgrade() {
             plugins.take_up_artwork(&me);
         }
         let hooks = plugins.hooks();
+        lap.mark("hooks");
         // where the brush cursor shows goes through them too, as a stroke's samples do
         *self.shared.cursor.hooks.lock() = Some(Arc::clone(&hooks));
         // the filter layers they offer, their code read now rather than as it is drawn
         let layer_filters = plugins.layer_filter_defs();
+        lap.mark("filter layers");
         // how the plugins have the window show the canvas, and the paper they give, asked now
         // rather than as it is drawn
         let look = hooks.view_look();
         let dim = hooks.view_dim_others();
         let smooth = hooks.view_smooth();
+        lap.mark("view");
         let sets = plugins.brush_sets();
+        lap.mark("brush sets");
         // the colour round the canvas and the picture there, read again only as it changes
         let surround =
             hooks.interface_colour(SURROUND_ROLE).map(|rgb| [16, 8, 0].map(|s| ((rgb >> s) & 0xFF) as f32 / 255.0));
         let kept = self.shared.lock().surround_picture.clone();
         let picture = crate::surround::picture_now(plugins.surround_picture_file(), kept);
+        lap.mark("surround");
         // a paper's picture made its tile, again only as the file changes
         let kept_paper = self.shared.lock().paper_picture.clone();
         let mut paper_picture = None;
@@ -1482,6 +1531,7 @@ impl CanvasSession {
                 colour: p.colour.map(|rgb| [16, 8, 0].map(|shift| ((rgb >> shift) & 0xFF) as f32 / 255.0)),
             })
         });
+        lap.mark("paper");
         // each save told to the folders the plugins name (interface 22)
         *self.shared.folders.lock().unwrap_or_else(|e| e.into_inner()) = Some(plugins.folders());
         let mut st = self.shared.lock();
@@ -1522,8 +1572,11 @@ impl CanvasSession {
             self.shared.frame(&mut st);
         }
         drop(st);
+        lap.mark("canvas");
         // the brushes they come with, into the library once it is open
         self.give_plugin_sets();
+        lap.mark("library");
+        lap.keep();
     }
 
     /// The picker plugin's picture for `hue` (0..1), `side` pixels square: premultiplied RGBA rows,

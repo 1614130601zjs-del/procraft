@@ -888,13 +888,14 @@ pub(crate) struct Following {
 
 /// `run`, a panic in the interpreter counting as a crash of the plugin: a file must not take the
 /// app down with it.
-fn engine() -> Engine {
+pub(crate) fn engine() -> Engine {
     Engine::new(Config::default().consume_fuel(true).set_max_recursion_depth(MOST_CALLS_DEEP))
 }
 
 /// The engine a module is only checked on, nothing in it run: the interpreter, which checks every
-/// module whichever engine runs it, so nothing is compiled just to be looked at.
-fn checker() -> Engine {
+/// module whichever engine runs it, so nothing is compiled just to be looked at. A copy for one
+/// action runs on it while its code compiles aside (see `Plugins::start_code`).
+pub(crate) fn checker() -> Engine {
     Engine::new(
         Config::default()
             .consume_fuel(true)
@@ -1277,7 +1278,17 @@ impl Running {
         most_memory: usize,
         permissions: &[PluginPermission],
     ) -> Result<Running, Stop> {
-        Running::start_linked(bytes, controls, most_memory, Linkage::Version1(permissions))
+        Running::start_within_on(&engine(), bytes, controls, most_memory, permissions)
+    }
+
+    fn start_within_on(
+        engine: &Engine,
+        bytes: &[u8],
+        controls: &[f32],
+        most_memory: usize,
+        permissions: &[PluginPermission],
+    ) -> Result<Running, Stop> {
+        Running::start_linked_on(engine, bytes, controls, most_memory, Linkage::Version1(permissions))
     }
 
     /// A version 2 plugin's code started as the copy of its own its doors go through
@@ -1298,13 +1309,23 @@ impl Running {
     }
 
     fn start_linked(bytes: &[u8], controls: &[f32], most_memory: usize, linkage: Linkage<'_>) -> Result<Running, Stop> {
+        Running::start_linked_on(&engine(), bytes, controls, most_memory, linkage)
+    }
+
+    fn start_linked_on(
+        engine: &Engine,
+        bytes: &[u8],
+        controls: &[f32],
+        most_memory: usize,
+        linkage: Linkage<'_>,
+    ) -> Result<Running, Stop> {
         // a door copy's exports carry its module's prefix; version 1's are `procraft_…`
         let family = match linkage {
             Linkage::Door => craft_plugin_host::abi::can_load(bytes).map_or("procraft", |n| n.family),
             Linkage::Version1(_) => "procraft",
         };
         let mut running = guarded(|| {
-            let module = Module::new(&engine(), bytes).map_err(|_| Stop::Damaged)?;
+            let module = Module::new(engine, bytes).map_err(|_| Stop::Damaged)?;
             let engine = module.engine();
             let limits = StoreLimitsBuilder::new()
                 .memory_size(most_memory)
@@ -1538,6 +1559,7 @@ impl Running {
 
     /// `bytes` started as [`Running::start_on`] does, told `controls`, what it `kept` (if it keeps
     /// anything), and on the key hook the app's shortcuts.
+    #[cfg(test)]
     pub(crate) fn start_told(
         bytes: &[u8],
         controls: &[f32],
@@ -1545,7 +1567,21 @@ impl Running {
         permissions: &[PluginPermission],
         kept: Option<&[u8]>,
     ) -> Result<Running, Stop> {
-        Running::start_told_within(bytes, controls, hooks, permissions, kept, memory_on(hooks))
+        Running::start_told_on(&engine(), bytes, controls, hooks, permissions, kept)
+    }
+
+    /// The same, on `engine`.
+    pub(crate) fn start_told_on(
+        engine: &Engine,
+        bytes: &[u8],
+        controls: &[f32],
+        hooks: &[Hook],
+        permissions: &[PluginPermission],
+        kept: Option<&[u8]>,
+    ) -> Result<Running, Stop> {
+        let mut running = Running::start_within_on(engine, bytes, controls, memory_on(hooks), permissions)?;
+        running.told(hooks, kept)?;
+        Ok(running)
     }
 
     /// The same, with `most_memory` bytes of memory at most rather than what its hooks give: a copy
@@ -1559,13 +1595,19 @@ impl Running {
         most_memory: usize,
     ) -> Result<Running, Stop> {
         let mut running = Running::start_within(bytes, controls, most_memory, permissions)?;
+        running.told(hooks, kept)?;
+        Ok(running)
+    }
+
+    /// Told what it `kept` (if it keeps anything), and on the key hook the app's shortcuts.
+    fn told(&mut self, hooks: &[Hook], kept: Option<&[u8]>) -> Result<(), Stop> {
         if let Some(kept) = kept {
-            running.give_kept(kept)?;
+            self.give_kept(kept)?;
         }
         if hooks.contains(&Hook::KeyShortcut) {
-            running.tell_shortcuts(&crate::keys::shortcuts_told(crate::keys::DESKTOP, crate::keys::MAC))?;
+            self.tell_shortcuts(&crate::keys::shortcuts_told(crate::keys::DESKTOP, crate::keys::MAC))?;
         }
-        Ok(running)
+        Ok(())
     }
 
     /// It is the plugin `id`'s code: what only that plugin's own may reach goes by it.
