@@ -82,9 +82,13 @@ mkdir -p "$STAGE"
 ditto "$APP" "$STAGE/ProCraft.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
+# hdiutil's own guess at the image's size can fall short of a large app (no space left on the
+# device while copying), so it is given one: the stage's size and a fifth more, plus 20 MB
+STAGE_MB=$(du -sm "$STAGE" | cut -f1)
+DMG_MB=$((STAGE_MB + STAGE_MB / 5 + 20))
 # hdiutil now and then finds its disk busy: tried again
 for try in 1 2 3; do
-  if hdiutil create -volname ProCraft -srcfolder "$STAGE" -ov -format UDZO "$DMG"; then break; fi
+  if hdiutil create -size "${DMG_MB}m" -volname ProCraft -srcfolder "$STAGE" -ov -format UDZO "$DMG"; then break; fi
   [ "$try" = 3 ] && { echo "error: hdiutil failed" >&2; exit 1; }
   sleep 5
 done
