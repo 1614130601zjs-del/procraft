@@ -26,9 +26,9 @@ import java.util.concurrent.Executors
  * was copied, and a turn of the screen meanwhile left it there for good).
  */
 class SaveToGalleryActivity : ComponentActivity() {
-    private val asked by lazy { intent.getStringArrayExtra(EXTRA_PATHS).orEmpty() }
+    private val asked by lazy { askedPaths(this, intent, EXTRA_PATHS) }
     private val files by lazy { asked.map(::File).filter { it.isFile } }
-    private val mime by lazy { intent.getStringExtra(EXTRA_MIME) ?: "image/png" }
+    private val mime by lazy { intent.getStringExtra(EXTRA_MIME) ?: intent.type ?: "image/png" }
 
     // Android 8 and 9 let an app into the shared folders only with leave to write there
     private val askToWrite = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -46,7 +46,7 @@ class SaveToGalleryActivity : ComponentActivity() {
         when {
             files.isEmpty() -> {
                 // (gone from the cache since they were shared): said, not a window that closes on nothing
-                AppLog.w("ProCraft", "none of the ${asked.size} files to save to the gallery is there any more")
+                AppLog.w("ProCraft", "none of the ${asked.size} files to save to the gallery is there any more (${describeAsk(intent)})")
                 Toast.makeText(applicationContext, gallerySavedNote(0, asked.size.coerceAtLeast(1)), Toast.LENGTH_LONG).show()
                 finish()
             }
@@ -153,6 +153,48 @@ class SaveToGalleryActivity : ComponentActivity() {
                 .putExtra(EXTRA_MIME, mime)
     }
 }
+
+/**
+ * The exported files' paths [intent] asks the share sheet's Save to Gallery or Save to device to
+ * save: the list its own choice carries (in [extra]), else the files behind this app's links the
+ * intent shares. Some phones' share sheets (a Xiaomi's, #507) start the extra choices with the
+ * shared intent itself, their own extras dropped: nothing was saved, every time.
+ */
+internal fun askedPaths(context: Context, intent: Intent, extra: String): Array<String> {
+    intent.getStringArrayExtra(extra)?.let { return it }
+    val links = buildList {
+        runCatching { androidx.core.content.IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) }
+            .getOrNull()?.let { add(it) }
+        runCatching { androidx.core.content.IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) }
+            .getOrNull()?.let { addAll(it) }
+        intent.clipData?.let { clip -> (0 until clip.itemCount).mapNotNullTo(this) { clip.getItemAt(it).uri } }
+    }
+    val ours = context.packageName + ".files"
+    val exports = File(context.cacheDir, "exports")
+    return links.asSequence()
+        .filter { it.scheme == "content" && it.authority == ours }
+        .mapNotNull { exportedFile(exports, it.path)?.absolutePath }
+        .distinct()
+        .toList()
+        .toTypedArray()
+}
+
+/**
+ * The exported file in [exports] a link of this app's file provider names by its [path] (decoded,
+ * as `Uri.getPath` gives it: `/exports/…`); none for any other path, or one leading out of it.
+ */
+internal fun exportedFile(exports: File, path: String?): File? {
+    val rest = path?.removePrefix("/")?.takeIf { it.startsWith("exports/") }?.removePrefix("exports/")
+    if (rest.isNullOrEmpty()) return null
+    val file = File(exports, rest)
+    val inside = runCatching { file.canonicalFile.toPath().startsWith(exports.canonicalFile.toPath()) }.getOrDefault(false)
+    return file.takeIf { inside && it.canonicalFile != exports.canonicalFile }
+}
+
+/** What [intent] carried, for the log when it named nothing to save: its action, type and extras' keys. */
+internal fun describeAsk(intent: Intent): String =
+    "action ${intent.action}, type ${intent.type}, extras ${runCatching { intent.extras?.keySet()?.sorted() }.getOrNull()}, " +
+        "clip items ${intent.clipData?.itemCount ?: 0}"
 
 /** What is said once [saved] of [of] files have gone to the gallery. */
 internal fun gallerySavedNote(saved: Int, of: Int): String = when {

@@ -21,9 +21,9 @@ import java.util.concurrent.Executors
  * meanwhile left it there for good, the app seeming frozen).
  */
 class SaveToDeviceActivity : ComponentActivity() {
-    private val asked by lazy { intent.getStringArrayExtra(EXTRA_PATHS).orEmpty() }
+    private val asked by lazy { askedPaths(this, intent, EXTRA_PATHS) }
     private val files by lazy { asked.map(::File).filter { it.isFile } }
-    private val mime by lazy { intent.getStringExtra(EXTRA_MIME) ?: "application/octet-stream" }
+    private val mime by lazy { intent.getStringExtra(EXTRA_MIME) ?: intent.type ?: "application/octet-stream" }
 
     // (the type is only known once the intent is: the picker's own intent made at launch)
     private val saveOne = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -52,7 +52,7 @@ class SaveToDeviceActivity : ComponentActivity() {
         when {
             files.isEmpty() -> {
                 // (gone from the cache since they were shared): said, not a window that closes on nothing
-                AppLog.w("ProCraft", "none of the ${asked.size} files to save to the device is there any more")
+                AppLog.w("ProCraft", "none of the ${asked.size} files to save to the device is there any more (${describeAsk(intent)})")
                 Toast.makeText(applicationContext, "Couldn't save the file", Toast.LENGTH_LONG).show()
                 finish()
             }

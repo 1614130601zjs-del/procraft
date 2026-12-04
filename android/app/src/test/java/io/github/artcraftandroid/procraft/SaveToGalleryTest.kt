@@ -42,6 +42,26 @@ class SaveToGalleryTest {
         assertEquals("Couldn't save to Gallery", gallerySavedNote(0, 2))
     }
 
+    /**
+     * A share sheet that starts Save to Gallery or Save to device with the shared intent itself, our
+     * list of files dropped (a Xiaomi's, #507), still saves: the files behind the app's own links,
+     * found in its exports, and nothing outside them.
+     */
+    @Test
+    fun theAppsOwnLinksNameTheExportedFilesAndNothingElse() {
+        val cache = Files.createTempDirectory("cache").toFile()
+        val exports = java.io.File(cache, "exports").apply { mkdirs() }
+        try {
+            assertEquals(java.io.File(exports, "Untitled Artwork.jpg").canonicalFile, exportedFile(exports, "/exports/Untitled Artwork.jpg")?.canonicalFile)
+            assertEquals(java.io.File(exports, "layers/Layer 1.png").canonicalFile, exportedFile(exports, "/exports/layers/Layer 1.png")?.canonicalFile)
+            for (path in listOf(null, "", "/exports", "/exports/", "/exports/..", "/exports/../shared_prefs/prefs.xml", "/files/a.png", "/exportsx/a.png", "exports/../../a")) {
+                assertEquals(path, null, exportedFile(exports, path))
+            }
+        } finally {
+            cache.deleteRecursively()
+        }
+    }
+
     @Test
     fun aNameTakenGetsTheNextNumberBeforeItsExtension() {
         val dir = Files.createTempDirectory("gallery").toFile()
