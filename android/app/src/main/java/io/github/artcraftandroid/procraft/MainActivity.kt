@@ -164,6 +164,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        // what waits to be told, with the run's worst moments so far
+        runCatching { io.github.artcraftandroid.procraft.core.logAppInBackground() }
         MainThreadWatch.stop()
         DeviceWatch.stop()
         vm.appInFront(false)

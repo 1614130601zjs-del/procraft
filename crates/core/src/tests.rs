@@ -9428,7 +9428,7 @@ fn panels_opened_while_recording_add_no_frame() {
 /// The graphics device lost as a frame is read back (or before): no frame, and nothing panics,
 /// whether the read was started before the loss or after it.
 /// A window `side` pixels square to draw frames into, as the apps draw them.
-fn window_view(s: &CanvasSession, side: u32) -> procraft_gpu::wgpu::TextureView {
+pub(crate) fn window_view(s: &CanvasSession, side: u32) -> procraft_gpu::wgpu::TextureView {
     use procraft_gpu::wgpu;
     let gpu = s.shared.lock().gpu.clone().unwrap();
     gpu.device

@@ -327,7 +327,53 @@ pub fn last_runs_said(before: Option<&str>) -> Vec<String> {
             .map_or_else(|| "a run whose log doesn't say its process".to_owned(), |p| format!("process {p}"));
         format!("{who}: {}", run.ended.words())
     }));
+    // what the run before did last, where it didn't end as it should: its actions trail as its
+    // log wrote it (a crash nothing could log leaves no text of its own)
+    if let (Some(log), Some(last)) = (before, runs.last())
+        && !matches!(last.ended, Ended::AsItShould | Ended::StartedAgain)
+    {
+        let done = actions_in(last_part(log));
+        if !done.is_empty() {
+            said.push(format!("the last {} actions the run before's log wrote, the oldest first:", done.len()));
+            said.extend(done.into_iter().map(|action| format!("    {action}")));
+        }
+    }
     said
+}
+
+/// The most of the run before's last actions its section says.
+pub const ACTIONS_BEFORE: usize = 30;
+
+/// The part of `log` of its last run: from its process's line on (all of it if none says one).
+fn last_part(log: &str) -> &str {
+    let mut at = 0;
+    let mut from = 0;
+    for line in log.split_inclusive('\n') {
+        if process_in(line.trim_end()).is_some() {
+            from = at;
+        }
+        at += line.len();
+    }
+    log.get(from..).unwrap_or(log)
+}
+
+/// The last [`ACTIONS_BEFORE`] actions the actions trail wrote into `part` of a log, oldest first,
+/// each as the trail said it (without how long before its writing it was).
+fn actions_in(part: &str) -> Vec<String> {
+    let mut in_trail = false;
+    let mut found = Vec::new();
+    for line in part.lines() {
+        if message_of(line).is_some() {
+            in_trail = line.contains(" trail] ");
+            continue;
+        }
+        if in_trail && let Some(rest) = line.strip_prefix("    -") {
+            // `-12.0 s  tool: Brush`
+            found.push(rest.split_once("  ").map_or(rest, |(_, action)| action).to_owned());
+        }
+    }
+    let from = found.len().saturating_sub(ACTIONS_BEFORE);
+    found.split_off(from)
 }
 
 /// [`last_runs_said`] from the log of the run before in the app's folder `dir`.
@@ -500,6 +546,68 @@ mod tests {
 
     /// What this run's log says of the run before: its crash and frames, newest first; and those
     /// lines, in this run's log, aren't taken for this run's own crash by the start after it.
+    #[test]
+    fn a_run_that_didn_t_end_as_it_should_says_its_last_actions() {
+        let trail = |n: usize, from: usize| {
+            let mut text =
+                format!("the last {n} actions ({n} in this run so far), oldest first, some have waited a while:");
+            for i in from..from + n {
+                text.push_str(&format!("\n    -{}.0 s  tool: Brush {i}", n - (i - from)));
+            }
+            logged("INFO", "trail", &text)
+        };
+        let before = [
+            "process 41\n".to_owned(),
+            trail(2, 0),
+            logged("INFO", "procraft::startup", RUN_ENDING),
+            "process 42\n".to_owned(),
+            trail(20, 100),
+            logged("INFO", "procraft", "another line"),
+            trail(15, 200),
+            record("signal 11 (SIGSEGV, a bad memory access) at address 0x10, code 1"),
+        ]
+        .concat();
+        let said = last_runs_said(Some(&before));
+        let at = said.iter().position(|l| l.starts_with("the last ")).unwrap();
+        assert_eq!(said[at], "the last 30 actions the run before's log wrote, the oldest first:");
+        assert_eq!(said[at + 1], "    tool: Brush 105", "the last 30 of process 42's alone");
+        assert_eq!(said.last().unwrap(), "    tool: Brush 214");
+        assert_eq!(said.len(), at + 31);
+        // a run that ended as it should says none
+        let fine = ["process 43\n".to_owned(), trail(3, 0), logged("INFO", "procraft::startup", RUN_ENDING)].concat();
+        assert!(!last_runs_said(Some(&fine)).iter().any(|l| l.contains("actions")));
+    }
+
+    /// A crash's part of the log says the last actions, written before or not, and all those not
+    /// yet written.
+    #[test]
+    fn a_crash_says_the_last_actions_written_or_not() {
+        use crate::trail::{Act, Name, Trail};
+        let t0 = std::time::Instant::now();
+        let mut t = Trail::new();
+        for i in 0..3 {
+            t.note(t0, Act::Tool, Name::of(&format!("tool {i}")), [0; 3]);
+        }
+        assert_eq!(t.take_unwritten().0.len(), 3);
+        t.note(t0, Act::Undo, Name::of(""), [1, 0, 1]);
+        assert_eq!(t.take_recent(2).0.len(), 2);
+        t.note(t0, Act::Redo, Name::of(""), [1, 0, 1]);
+        let (recent, noted) = t.take_recent(crate::log_notes::CRASH_ACTIONS);
+        assert_eq!((recent.len(), noted), (5, 5));
+        let said = crate::trail::said(&recent, noted, "as the app crashed", t0).unwrap();
+        assert!(
+            said.starts_with("the last 5 actions (5 in this run so far), oldest first, as the app crashed:"),
+            "{said}"
+        );
+        assert!(said.contains("tool: tool 0") && said.contains("redo"), "{said}");
+        assert_eq!(t.take_unwritten().0.len(), 0, "all written");
+        // more not yet written than asked for: all of them
+        for i in 0..4 {
+            t.note(t0, Act::Tool, Name::of(&format!("tool {i}")), [0; 3]);
+        }
+        assert_eq!(t.take_recent(2).0.len(), 4, "none not yet written left out");
+    }
+
     #[test]
     fn the_last_runs_are_told_newest_first_and_not_taken_for_this_run_s_end() {
         let before = [

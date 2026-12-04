@@ -230,7 +230,7 @@ impl Hooks {
             let timed = SAMPLED.fetch_add(1, Ordering::Relaxed).is_multiple_of(HOOK_SAMPLED);
             let started = timed.then(std::time::Instant::now);
             let answer = step(&plugin.id, &mut at_work(&plugin.running), at);
-            if let Some(took) = started.map(|s| s.elapsed()).filter(|t| *t >= crate::watch_notes::PLUGIN_SLOW) {
+            if let Some(took) = started.map(|s| s.elapsed()).filter(|t| *t >= crate::frame_costs::CALL_LEAST) {
                 crate::watch_notes::plugin_took(&plugin.id, &format!("its {hook:?} hook"), took);
             }
             match answer {

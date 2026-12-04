@@ -254,6 +254,8 @@ struct RootView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background {
                     OpenCanvas.shared.logActivity(front: false)
+                    // what waits to be told, with the run's worst moments so far
+                    logAppInBackground()
                     // to the background as it should: nothing for safe mode to ask on the next start
                     PluginsModel.shared.setForeground(false)
                     trimMemory()

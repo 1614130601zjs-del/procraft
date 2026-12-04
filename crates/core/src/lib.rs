@@ -68,6 +68,7 @@ mod filter_layers;
 mod floating;
 mod folders;
 mod frame;
+mod frame_costs;
 mod frame_loop;
 mod gallery;
 #[cfg(test)]
@@ -190,6 +191,7 @@ mod stock_brushes;
 mod stock_images;
 mod stock_library;
 mod storage;
+mod stroke_lag;
 mod stroke_sound;
 mod studio;
 mod surround;
@@ -216,6 +218,7 @@ mod view_look;
 mod watch_notes;
 #[cfg(target_os = "android")]
 mod window;
+mod worst;
 // the iPad app's window is its layer: taken and drawn into as Android's is
 #[cfg(target_os = "ios")]
 use layer as window;
@@ -324,7 +327,7 @@ pub use layout::{
 };
 pub use liquify::liquify_reach;
 pub use list_slider::{ListSliderTouch, list_slider_touch};
-pub use log_notes::{log_action_trail, log_memory_warning};
+pub use log_notes::{log_action_trail, log_app_in_background, log_crash_trail, log_memory_warning};
 pub use modes::{ModeButton, ModeSwitch, Modes, mode_switch, mode_switch_deselects};
 pub use named_layouts::{NamedLayouts, named_layouts_key};
 pub use open_marks::{
@@ -2033,6 +2036,9 @@ pub(crate) struct Shared {
     /// [`CanvasSession::stroke_add`]).
     queued: parking_lot::Mutex<QueuedInput>,
     input_queued: std::sync::atomic::AtomicBool,
+    /// The lag of the stroke being drawn, told in its line of the log as it ends (see
+    /// `stroke_lag.rs`). Taken after `state` where both are held, never before it.
+    pub(crate) stroke_lag: parking_lot::Mutex<stroke_lag::StrokeLag>,
     /// A render thread of the session's own draws its frames (the tablets', see
     /// [`CanvasSession::attach_window`]), and a stroke is open (begun, not yet ended or called
     /// off): together, the stroke's pen input waits for the frames (see
@@ -2452,6 +2458,11 @@ impl Shared {
             self.turn_queued.store(false, Ordering::Release);
             std::mem::take(&mut *queued)
         };
+        let waiting = samples.len()
+            + steps.iter().map(|step| if let Step::Samples(s) = step { s.len() } else { 0 }).sum::<usize>();
+        if waiting > 0 {
+            self.stroke_lag.lock().queued(waiting);
+        }
         if let Some(at) = clone_at {
             st.clone_stroke_held(at, false);
         }
@@ -3233,6 +3244,7 @@ impl CanvasSession {
                 nudge: Arc::new(activity::Nudge::default()),
                 queued: parking_lot::Mutex::new(QueuedInput::default()),
                 input_queued: std::sync::atomic::AtomicBool::new(false),
+                stroke_lag: parking_lot::Mutex::new(stroke_lag::StrokeLag::default()),
                 frames_take_pen: std::sync::atomic::AtomicBool::new(false),
                 stroke_open: std::sync::atomic::AtomicBool::new(false),
                 turn_queued: std::sync::atomic::AtomicBool::new(false),
@@ -3357,9 +3369,12 @@ impl CanvasSession {
     /// A stroke starts: `samples` are its first input.
     pub fn stroke_begin(&self, pointer: PointerKind, samples: Vec<PenSample>) {
         log_notes::ink_arrived();
+        let arrived = std::time::Instant::now();
         self.brush_pictures_ahead(pointer);
         let mut guard = self.shared.lock();
+        let n = samples.len();
         self.stroke_begin_held(&mut guard, pointer, samples);
+        self.shared.watch_lag(&guard, n, arrived);
     }
 
     /// More input for the stroke (including the samples batched in between). While the session's
@@ -3370,6 +3385,7 @@ impl CanvasSession {
     /// behind it (see [`Shared::pen_waits_for_frames`]).
     pub fn stroke_add(&self, samples: Vec<PenSample>) {
         log_notes::ink_arrived();
+        self.shared.stroke_lag.lock().arrived(samples.len(), std::time::Instant::now());
         if self.shared.pen_waits_for_frames() {
             self.shared.queue_input(samples, false);
             return;
@@ -3417,6 +3433,7 @@ impl CanvasSession {
     /// the brush (`at`, window pixels) for a clone source following it.
     pub(crate) fn stroke_move_for_frames(&self, at: (f32, f32), samples: Vec<PenSample>) {
         log_notes::ink_arrived();
+        self.shared.stroke_lag.lock().arrived(samples.len(), std::time::Instant::now());
         self.shared.queue(samples, false, Some(at));
     }
 
@@ -3699,14 +3716,35 @@ impl CanvasSession {
             return true;
         }
         log_notes::ink_arrived();
+        self.shared.stroke_lag.lock().arrived(samples.len(), std::time::Instant::now());
         self.shared.queue_end(samples);
         false
     }
 }
 
 impl Shared {
-    /// [`CanvasSession::stroke_end_held`].
+    /// [`CanvasSession::stroke_end_held`]; the stroke's line of the log, with its lag (see
+    /// `stroke_lag.rs`).
     fn end_stroke_held(&self, st: &mut State, samples: Vec<PenSample>) -> bool {
+        let told = self.end_stroke_now(st, samples);
+        if let Some(line) = self.stroke_lag.lock().ended(std::time::Instant::now()) {
+            stroke_lag::tell(line);
+        }
+        told
+    }
+
+    /// Watches the lag of the stroke `st` began with its first `n` samples, which arrived at
+    /// `arrived`: a stroke of a brush's (painting, erasing or smudging) that lays stamps.
+    fn watch_lag(&self, st: &State, n: usize, arrived: std::time::Instant) {
+        let mut lag = self.stroke_lag.lock();
+        if st.stroke.is_some() && matches!(st.tool, ToolKind::Paint | ToolKind::Erase | ToolKind::Smudge) {
+            lag.began(log_notes::BrushNote::of(st, None).to_string(), n, arrived);
+        } else {
+            lag.off();
+        }
+    }
+
+    fn end_stroke_now(&self, st: &mut State, samples: Vec<PenSample>) -> bool {
         self.forget_painted_turn();
         st.pad_touching = false;
         self.stroke_open.store(false, std::sync::atomic::Ordering::Release);
@@ -3758,6 +3796,7 @@ impl Shared {
                 return false;
             };
             let mut second = st.second.take().map(|b| *b);
+            let stamping = std::time::Instant::now();
             lift_samples(canvas, &mut builder, second.as_mut(), &canvas_samples, &st.doc.stroke_guide());
             match st.recording.take() {
                 // on a plugin's layer, handed to the plugin
@@ -3767,6 +3806,7 @@ impl Shared {
                 }
                 None => close_stroke(canvas, builder, second, &st.doc.stroke_guide()),
             }
+            self.stroke_lag.lock().stamped(stamping.elapsed());
         }
         st.redraw_painted_on();
         st.bake_painted_on();
@@ -3790,6 +3830,10 @@ impl Shared {
         self.input_queued.store(false, std::sync::atomic::Ordering::Release);
         let mut all = std::mem::take(&mut queued.samples);
         queued.predicted = None;
+        drop(queued);
+        if !all.is_empty() {
+            self.stroke_lag.lock().queued(all.len());
+        }
         all.extend(samples);
         all
     }
@@ -3800,6 +3844,7 @@ impl Shared {
     fn add_samples(&self, st: &mut State, samples: Vec<PenSample>, ahead_later: bool) {
         #[cfg(test)]
         SAMPLES_TAKEN_HERE.with(|n| n.set(n.get() + samples.len()));
+        self.stroke_lag.lock().taken(samples.len());
         let mut samples = samples;
         st.press(None, &mut samples);
         if st.plugin_touch(plugin_artwork::Phase::Moved, &samples) {
@@ -3845,7 +3890,11 @@ impl Shared {
         // follows these samples): on to the input, until a prediction comes; and a dual brush's
         // tip, or one laid in place, is laid once a frame however many pen events came
         let later = ahead_later || st.predicting || canvas.shows_dual_tip() || canvas.shows_in_place_tip();
-        if draw_samples(canvas, builder, st.second.as_deref_mut(), &canvas_samples, &st.doc.stroke_guide(), later) {
+        let stamping = std::time::Instant::now();
+        let drew =
+            draw_samples(canvas, builder, st.second.as_deref_mut(), &canvas_samples, &st.doc.stroke_guide(), later);
+        self.stroke_lag.lock().stamped(stamping.elapsed());
+        if drew {
             st.ahead = later;
             // (a prediction made before these samples no longer runs ahead of them)
             st.ahead_of.clear();
@@ -3885,6 +3934,7 @@ impl CanvasSession {
     /// The stroke ends (the pen or finger lifted) after `samples`.
     pub fn stroke_end(&self, samples: Vec<PenSample>) {
         log_notes::ink_arrived();
+        self.shared.stroke_lag.lock().arrived(samples.len(), std::time::Instant::now());
         let mut guard = self.shared.lock();
         let told = self.stroke_end_held(&mut guard, samples);
         drop(guard);

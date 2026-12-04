@@ -65,7 +65,7 @@ object AppLog {
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
             runCatching { toFile(LogLevel.ERROR, "crash", "uncaught on thread \"${thread.name}\"", error) }
             // what led up to it: the last actions, odd strokes and the drawing's pace
-            runCatching { io.github.artcraftandroid.procraft.core.logActionTrail("as the app crashed") }
+            runCatching { io.github.artcraftandroid.procraft.core.logCrashTrail() }
             before?.uncaughtException(thread, error)
         }
     }

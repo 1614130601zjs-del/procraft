@@ -23,7 +23,7 @@ enum AppLog {
             let stack = exception.callStackSymbols.joined(separator: "\n")
             AppLog.error("crash", "uncaught \(exception.name.rawValue): \(exception.reason ?? "")\n\(stack)")
             // what led up to it: the last actions, odd strokes and the drawing's pace
-            logActionTrail(why: "as the app crashed")
+            logCrashTrail()
         }
         // how the last runs ended, as the system tells it later
         RunReports.start()

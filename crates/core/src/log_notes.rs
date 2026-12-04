@@ -249,6 +249,10 @@ struct Notes {
     queued: u64,
     /// What a slow frame's line last told in full, and when.
     told: Option<(String, Instant)>,
+    /// The filters the last frame noted ran, and the time each took (see
+    /// `procraft_gpu::take_filter_times`); when the frame before it and it were noted.
+    filters: Vec<(String, Duration)>,
+    noted: [Option<Instant>; 2],
     /// When the memory the app holds was last looked at, what it was (MB), and the step it was
     /// last told past (see [`MEMORY_STEP_MB`]).
     memory_looked: Option<Instant>,
@@ -261,6 +265,8 @@ impl FrameNotes {
     /// reading the notes just then, this frame goes unnoted, its stamps counted in the next.)
     pub(crate) fn note(&self, st: &State) {
         let Some(mut notes) = self.0.try_lock() else { return };
+        notes.filters = procraft_gpu::take_filter_times();
+        notes.noted = [notes.noted[1], Some(Instant::now())];
         let queued = st.canvas.as_deref().map_or(0, procraft_gpu::Canvas::stamps_queued);
         let painting = Painting::of(st, notes.last.as_ref().map(|(p, _)| &p.brush.name));
         // (a canvas made anew counts from nought)
@@ -306,11 +312,30 @@ impl FrameNotes {
             .told
             .as_ref()
             .is_some_and(|(told, at)| *told == painting && now.saturating_duration_since(*at) < TOLD_AGAIN_AFTER);
-        let line = slow_note(&painting, stamps, again, notes.laid.as_ref(), notes.resident);
+        let mut line = slow_note(&painting, stamps, again, notes.laid.as_ref(), notes.resident);
         if !again {
             notes.told = Some((painting, now));
         }
+        // what else took its time: the filters it ran, the plugins' calls since the frame before
+        line.push_str(&crate::frame_costs::filters_said(&notes.filters));
+        let from = notes.noted[0].unwrap_or_else(|| now.checked_sub(Duration::from_secs(1)).unwrap_or(now));
+        line.push_str(&crate::frame_costs::calls_during(from, now));
+        // and how hot the device is
+        line.push_str(&crate::watch_notes::heat_said());
         line
+    }
+}
+
+impl FrameNotes {
+    /// What the app was drawing with as the last frame noted was drawn, in full (never "as
+    /// before"), for the worst moments (see `worst.rs`); nothing before a frame is noted.
+    pub(crate) fn about(&self) -> String {
+        let Some(notes) = self.0.try_lock() else { return String::new() };
+        let Some((painting, stamps)) = notes.last.as_ref() else { return String::new() };
+        let mut said = slow_note(&painting.to_string(), *stamps, false, notes.laid.as_ref(), notes.resident);
+        said.push_str(&crate::frame_costs::filters_said(&notes.filters));
+        said.push_str(&crate::watch_notes::heat_said());
+        said
     }
 }
 
@@ -484,7 +509,33 @@ pub(crate) fn tell_what_waits(why: &str) {
     crate::watch_notes::tell_waits_now();
     crate::odd_strokes::tell_now();
     tell_pace(true);
+    crate::worst::tell(why);
     crate::trail::write_unwritten(why);
+}
+
+/// How many of the last actions a crash's part of the log says, written before or not (with any
+/// older not yet written).
+pub(crate) const CRASH_ACTIONS: usize = 30;
+
+/// Writes into the log what waits to be told as the app crashes, with the last [`CRASH_ACTIONS`]
+/// actions whether or not they were written before, and any older not yet written: the crash's
+/// part of the log says what led up to it on its own. Never waits on what it reads (the platforms' crash handlers call it).
+#[uniffi::export]
+pub fn log_crash_trail() {
+    let why = "as the app crashed";
+    crate::watch_notes::tell_states_now();
+    crate::watch_notes::tell_waits_now();
+    crate::odd_strokes::tell_now();
+    tell_pace(true);
+    crate::worst::tell(why);
+    crate::trail::write_recent(why, CRASH_ACTIONS);
+}
+
+/// Writes into the log what waits to be told as the app goes to the background (see
+/// [`log_action_trail`]), with the worst moments of the run so far (see `worst.rs`).
+#[uniffi::export]
+pub fn log_app_in_background() {
+    tell_what_waits("as the app went to the background");
 }
 
 /// How the drawing keeps pace, from the input to the frame that shows it, and from one frame to

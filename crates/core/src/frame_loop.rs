@@ -313,6 +313,8 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         let view = screen.view(&image);
         // when the input the frame being drawn shows came (see `log_notes::ink_taken`)
         let inked;
+        // how long the frame waited for the GPU, for the stroke's lag (see `stroke_lag.rs`)
+        let gpu_waited;
         {
             let mut guard = shared.lock();
             // frames held since the image was asked for (the brush studio's pad being drawn again
@@ -357,6 +359,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             }
             // the input this frame shows, timed to its being shown (see `log_notes::Pace`)
             inked = crate::log_notes::ink_taken();
+            shared.stroke_lag.lock().gathered(Instant::now());
             let waited = procraft_gpu::gpu_waited_here();
             #[cfg(test)]
             let draw_began = Instant::now();
@@ -366,6 +369,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             #[cfg(test)]
             holds::shown(st.stroke.is_some().then_some(st.drawn_at));
             let waited = procraft_gpu::gpu_waited_here().saturating_sub(waited);
+            gpu_waited = waited;
             shared.lands_on.note(st);
             shared.frame_notes.note(st);
             let now = Instant::now();
@@ -386,6 +390,10 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
                 let note = shared.frame_notes.said(Instant::now());
                 log::warn!("{}{note}", slow_frame_line(took, waited));
             }
+            // among the run's worst moments, if it is one (see `worst.rs`)
+            crate::worst::offer(took, "a canvas frame", || {
+                format!("; {}{}", slow_frame_line(took, waited), shared.frame_notes.about())
+            });
             // a second display showing the canvas draws it again now
             shared.wake.notify_all();
             // whoever waited on the lock meanwhile (a touch) has it next, before this thread's
@@ -394,6 +402,7 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
         }
         screen.present(image);
         crate::log_notes::frame_shown(inked);
+        shared.stroke_lag.lock().shown(Instant::now(), gpu_waited);
         // timed from when it was to begin (a wait for the canvas or a late wake counts in it); its
         // GPU work, which the compositor waits for before it takes the frame, is looked at while
         // the next frame is waited for

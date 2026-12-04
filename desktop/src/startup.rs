@@ -124,7 +124,7 @@ pub fn init() {
     std::panic::set_hook(Box::new(move |info| {
         log::error!("panicked: {info}\n{}", std::backtrace::Backtrace::force_capture());
         // what led up to it: the last actions, odd strokes and the drawing's pace
-        procraft_core::log_action_trail("as the app crashed".to_owned());
+        procraft_core::log_crash_trail();
         before(info);
     }));
     let again = if tried > 0 { format!(", started again with {tried} graphics backends tried") } else { String::new() };
@@ -1307,7 +1307,7 @@ mod native {
             log::error!(target: CRASH_TARGET, "{}", frame_line(&mut line, first + index, pc));
         }
         // what led up to it (never waiting on what another thread holds)
-        procraft_core::log_action_trail("as the app crashed".to_owned());
+        procraft_core::log_crash_trail();
         let tablet = super::wintab_crashed(&file);
         super::stop_with(&format!("it crashed in {file} (exception {code:#010X})"), tablet);
     }

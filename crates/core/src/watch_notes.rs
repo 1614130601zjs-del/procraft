@@ -87,12 +87,73 @@ impl State {
 
 static STATES: Mutex<Option<States>> = Mutex::new(None);
 
+/// The device's heat as the platforms last told it (see [`log_state`]): its thermal state and
+/// since when, and whether the battery saver is on; said beside a slow frame (a hot tablet slows
+/// its GPU and processor).
+#[derive(Clone, Default)]
+pub(crate) struct Heat {
+    thermal: Option<(String, Instant)>,
+    saver: bool,
+}
+
+impl Heat {
+    /// The state `kind` told as `value` at `now`.
+    fn told(&mut self, kind: &str, value: &str, now: Instant) {
+        match kind {
+            "thermal" if self.thermal.as_ref().is_none_or(|(was, _)| was != value) => {
+                self.thermal = Some((value.to_owned(), now));
+            }
+            "battery saver" => self.saver = value == "on",
+            _ => {}
+        }
+    }
+
+    /// `; device: thermal moderate (2) for 95 s, the battery saver on` at `now`; nothing where no
+    /// platform told it (the desktop).
+    pub(crate) fn said(&self, now: Instant) -> String {
+        let thermal = self
+            .thermal
+            .as_ref()
+            .map(|(state, since)| format!("thermal {state} for {} s", now.saturating_duration_since(*since).as_secs()));
+        let parts: Vec<String> =
+            thermal.into_iter().chain(self.saver.then(|| "the battery saver on".to_owned())).collect();
+        if parts.is_empty() { String::new() } else { format!("; device: {}", parts.join(", ")) }
+    }
+}
+
+#[cfg(not(test))]
+static HEAT: Mutex<Heat> = Mutex::new(Heat { thermal: None, saver: false });
+
+// (in the tests, each thread's own: one test's heat never reaches another's lines)
+#[cfg(test)]
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
+    static HEAT: std::cell::RefCell<Heat> = const { std::cell::RefCell::new(Heat { thermal: None, saver: false }) };
+}
+
+pub(crate) fn with_heat<T>(f: impl FnOnce(&mut Heat) -> T) -> T {
+    #[cfg(not(test))]
+    {
+        f(&mut HEAT.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+    #[cfg(test)]
+    {
+        HEAT.with(|heat| f(&mut heat.borrow_mut()))
+    }
+}
+
+/// What a slow frame's line says of the device's heat now (see [`Heat::said`]).
+pub(crate) fn heat_said() -> String {
+    with_heat(|heat| heat.said(Instant::now()))
+}
+
 /// Tells the log a state of the device or the app (`kind`: what, `value`: as it is now), if it
 /// changed since last told; at most once each [`STATE_EVERY`] a kind. The platforms call it as the
 /// app starts and as each changes: the thermal state, battery saver, each input device, the
 /// display, the window, the settings changed from their defaults.
 #[uniffi::export]
 pub fn log_state(kind: String, value: String) {
+    with_heat(|heat| heat.told(&kind, &value, Instant::now()));
     let line = {
         let mut states = STATES.lock().unwrap_or_else(PoisonError::into_inner);
         states.get_or_insert_with(States::default).tell(&kind, &value, Instant::now())
@@ -184,6 +245,10 @@ pub fn log_main_thread_wait(ms: u64, doing: String) {
     } else {
         doing
     };
+    // among the run's worst moments, if it is one (see `worst.rs`)
+    crate::worst::offer(Duration::from_millis(ms), "the app's thread kept from input", || {
+        if doing.is_empty() { String::new() } else { format!("; {doing}") }
+    });
     let line = {
         let mut waits = WAITS.lock().unwrap_or_else(PoisonError::into_inner);
         waits.get_or_insert_with(Waits::default).waited(ms, &doing, Instant::now())
@@ -239,6 +304,8 @@ static SLOW_PLUGINS: Mutex<SlowPlugins> = Mutex::new(SlowPlugins { told: None, h
 /// Plugin `id`'s `what` (starting its code, a hook) took `took`: told if slow (see
 /// [`PLUGIN_SLOW`]).
 pub(crate) fn plugin_took(id: &str, what: &str, took: Duration) {
+    // (kept for a slow frame's line, if it took a while at all)
+    crate::frame_costs::plugin_called(id, what, took);
     if took < PLUGIN_SLOW {
         return;
     }
@@ -282,6 +349,39 @@ mod tests {
         assert_eq!(states.tell("battery saver", "off", at(11_100)), None);
         assert_eq!(states.tell("battery saver", "on", at(11_200)), None);
         assert_eq!(states.due(at(11_300)), ["battery saver: on (changed 2 times in between)"]);
+    }
+
+    /// The heat told last is said beside a slow frame: the thermal state and how long it has been
+    /// so, and the battery saver while it is on; nothing before any is told. Saying it costs next
+    /// to nothing (a slow frame's line).
+    #[test]
+    fn a_slow_frame_says_the_device_s_heat() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut heat = Heat::default();
+        assert_eq!(heat.said(t0), "");
+        heat.told("thermal", "none (0)", t0);
+        heat.told("display", "60 Hz", t0);
+        assert_eq!(heat.said(at(5000)), "; device: thermal none (0) for 5 s");
+        heat.told("thermal", "moderate (2)", at(6000));
+        heat.told("thermal", "moderate (2)", at(9000));
+        heat.told("battery saver", "on", at(9000));
+        assert_eq!(heat.said(at(101_000)), "; device: thermal moderate (2) for 95 s, the battery saver on");
+        heat.told("battery saver", "off", at(102_000));
+        assert_eq!(heat.said(at(102_000)), "; device: thermal moderate (2) for 96 s");
+        // told through the log's states, said on a frame's line (this thread's)
+        with_heat(|h| *h = Heat::default());
+        log_state("thermal".into(), "severe (3)".into());
+        log_state("battery saver".into(), "on".into());
+        assert_eq!(heat_said(), "; device: thermal severe (3) for 0 s, the battery saver on");
+        let began = Instant::now();
+        for _ in 0..10_000 {
+            std::hint::black_box(heat_said());
+        }
+        let each = began.elapsed().as_secs_f64() * 1e6 / 10_000.0;
+        println!("the heat said: {each:.3} µs");
+        assert!(each < 10.0, "{each:.3} µs");
+        with_heat(|h| *h = Heat::default());
     }
 
     /// However many kinds come (an input device each), the states kept stay bounded.

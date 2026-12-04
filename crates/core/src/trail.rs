@@ -206,6 +206,21 @@ impl Trail {
         (taken, self.noted)
     }
 
+    /// The last `most` entries (or fewer), written or not (a crash's part of the log then says what
+    /// led up to it on its own), and any older not yet written (those the ring has lost since left
+    /// out), oldest first; and how many were noted in all. All marked written.
+    pub(crate) fn take_recent(&mut self, most: usize) -> (Vec<Entry>, u64) {
+        let recent = self.noted.saturating_sub(most as u64);
+        let from = self.written.min(recent).max(self.noted.saturating_sub(KEPT as u64));
+        let taken = (from..self.noted)
+            .filter_map(|i| usize::try_from(i % KEPT as u64).ok())
+            .filter_map(|i| self.entries.get(i).copied().flatten())
+            .collect();
+        self.written = self.noted;
+        self.waiting_since = None;
+        (taken, self.noted)
+    }
+
     /// The last [`KEPT`] entries (or fewer), oldest first, written or not.
     #[cfg(test)]
     pub(crate) fn kept(&self) -> Vec<Entry> {
@@ -246,6 +261,23 @@ pub(crate) fn write_unwritten(why: &str) {
         Err(TryLockError::WouldBlock) => return,
     };
     let (entries, noted) = kept.take_unwritten();
+    drop(kept);
+    if let Some(text) = said(&entries, noted, why, Instant::now()) {
+        #[cfg(test)]
+        TOLD.lock().unwrap_or_else(PoisonError::into_inner).push(text.clone());
+        log::info!(target: "trail", "{text}");
+    }
+}
+
+/// Writes the last `most` entries into the log (`why`: what for), written before or not (see
+/// [`Trail::take_recent`]); never waits for the ring.
+pub(crate) fn write_recent(why: &str, most: usize) {
+    let mut kept = match TRAIL.try_lock() {
+        Ok(kept) => kept,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    let (entries, noted) = kept.take_recent(most);
     drop(kept);
     if let Some(text) = said(&entries, noted, why, Instant::now()) {
         #[cfg(test)]

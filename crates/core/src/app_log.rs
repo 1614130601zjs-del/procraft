@@ -364,6 +364,11 @@ impl log::Log for Both {
     fn flush(&self) {}
 }
 
+/// How long after the log began it is now (ms), as its lines say it.
+pub(crate) fn log_ms() -> u64 {
+    u64::try_from(BEGAN.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// A line of the log: how long after it began, how serious, where from, and what.
 fn line(level: log::Level, target: &str, message: &str) -> String {
     let ms = BEGAN.get_or_init(Instant::now).elapsed().as_millis();

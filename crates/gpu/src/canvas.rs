@@ -3222,6 +3222,20 @@ struct Transforming {
     pyramid: OnceLock<Option<wgpu::TextureView>>,
 }
 
+/// What a slow frame's line calls a filter layer composited: its filter's name (`<plugin id>.<key>`).
+fn filter_layer_said(layer: &Layer) -> String {
+    format!("filter layer {}", layer.filter.as_ref().map_or("", |f| f.filter.as_str()))
+}
+
+impl Filter {
+    /// Its kind's name, for the log (`Blur`, `Hsb`).
+    pub fn said(&self) -> String {
+        let named = format!("{self:?}");
+        let end = named.find([' ', '{', '(']).unwrap_or(named.len());
+        named.get(..end).unwrap_or_default().to_owned()
+    }
+}
+
 /// An adjustment drawn into the layer being edited (begun as a transform is), from its copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Filter {
@@ -9823,10 +9837,16 @@ impl Canvas {
                     }
                 }
                 Op::FilterSet(filter, divisor) => {
-                    self.filter(gpu, &mut encoder, &mut uniforms, filter, divisor);
+                    crate::filter_times::timed(
+                        || format!("adjustment {}", filter.said()),
+                        || self.filter(gpu, &mut encoder, &mut uniforms, filter, divisor),
+                    );
                 }
                 Op::PluginFilter(filter) => {
-                    self.plugin_filter(gpu, &mut encoder, &mut uniforms, &filter);
+                    crate::filter_times::timed(
+                        || "a plugin's filter".to_owned(),
+                        || self.plugin_filter(gpu, &mut encoder, &mut uniforms, &filter),
+                    );
                 }
                 Op::LiquifyBegin => {
                     // in floats, or in integers holding their bits where the GPU can't draw into floats
@@ -9889,7 +9909,10 @@ impl Canvas {
                 Op::PencilUndo => self.mask_history(gpu, &mut encoder, true),
                 Op::PencilRedo => self.mask_history(gpu, &mut encoder, false),
                 Op::PencilTakeBack => self.take_back_mask(gpu, &mut encoder),
-                Op::LiquifyStamps(stamps) => self.liquify_step(gpu, &mut encoder, &mut uniforms, &stamps, 1.0),
+                Op::LiquifyStamps(stamps) => crate::filter_times::timed(
+                    || "liquify".to_owned(),
+                    || self.liquify_step(gpu, &mut encoder, &mut uniforms, &stamps, 1.0),
+                ),
                 Op::LiquifyScale(amount) => self.liquify_step(gpu, &mut encoder, &mut uniforms, &[], amount),
                 Op::LiquifyClear => {
                     if let Some(field) = &mut self.liquify {
@@ -13642,8 +13665,14 @@ impl Canvas {
             match layer.kind {
                 LayerKind::Mask => {}
                 // what is below it through its filter (it is no base: it has no paint)
-                LayerKind::Paint if layer.filter.is_some() => self
-                    .composite_filter_layer(gpu, doc, encoder, uniforms, rect, layer, look, CLIP_NONE, stack, current),
+                LayerKind::Paint if layer.filter.is_some() => crate::filter_times::timed(
+                    || filter_layer_said(layer),
+                    || {
+                        self.composite_filter_layer(
+                            gpu, doc, encoder, uniforms, rect, layer, look, CLIP_NONE, stack, current,
+                        )
+                    },
+                ),
                 LayerKind::Paint => {
                     // with the layers clipped to it just above, a clipping group (a layer clipped
                     // to one not shown goes through that one's alpha on its own)
@@ -13750,7 +13779,14 @@ impl Canvas {
             }
             let Some(look) = looks(id) else { continue };
             if layer.filter.is_some() {
-                self.composite_filter_layer(gpu, doc, encoder, uniforms, rect, layer, look, CLIP_ATOP, &inner, &mut at);
+                crate::filter_times::timed(
+                    || filter_layer_said(layer),
+                    || {
+                        self.composite_filter_layer(
+                            gpu, doc, encoder, uniforms, rect, layer, look, CLIP_ATOP, &inner, &mut at,
+                        )
+                    },
+                );
                 continue;
             }
             self.composite_layer(gpu, doc, encoder, uniforms, rect, layer, look, CLIP_ATOP, &inner, &mut at);
