@@ -4295,6 +4295,9 @@ pub struct Canvas {
     dirty: IRect,
     /// Whether the composite is made around pictures of what isn't being worked on, and them.
     cache_composites: bool,
+    /// The ways of making the composite said in the log so far (see `tell_composite_path`): 1
+    /// from every layer, 2 around the cached pictures.
+    composite_told: u8,
     /// A layer whose settings are being dragged (see [`Canvas::settings_dragged`]).
     dragged: Option<LayerId>,
     caches: Option<Caches>,
@@ -4773,6 +4776,7 @@ impl Canvas {
             stroke_step: None,
             ops: Vec::new(),
             cache_composites: false,
+            composite_told: 0,
             dragged: None,
             caches: None,
             remake: None,
@@ -10302,6 +10306,7 @@ impl Canvas {
         // as it was, what changed kept for after
         if self.remake.is_none() && !self.relaying {
             if !dirty.is_empty() {
+                self.tell_composite_path(gpu);
                 self.composite(gpu, doc, &mut encoder, &mut uniforms, dirty);
                 self.composites = self.composites.wrapping_add(1);
                 self.last_composited = dirty;
@@ -12556,6 +12561,20 @@ impl Canvas {
     /// A kept texture the canvas's size, if there is one (its pixels whatever they were).
     fn take_spare(&self) -> Option<wgpu::Texture> {
         self.spares.lock().unwrap_or_else(PoisonError::into_inner).pop()
+    }
+
+    /// Says in the log how the composite is made on this GPU, once a canvas for each way it is
+    /// made (from every layer, or around the cached pictures), as it is first made that way.
+    fn tell_composite_path(&mut self, gpu: &Gpu) {
+        let cached = self.caches.is_some();
+        let way = if cached { 2 } else { 1 };
+        if self.composite_told & way != 0 {
+            return;
+        }
+        self.composite_told |= way;
+        let info = gpu.adapter.get_info();
+        let size = (self.width, self.height);
+        log::info!("{}", composite_note(info.backend, &info.name, gpu.copies_drawn(), cached, size));
     }
 
     /// Composites the visible layers over the background inside `rect`, into `composite[0]`.
@@ -21126,5 +21145,77 @@ mod tests {
     #[test]
     fn a_tip_laid_in_place_held_still_isnt_laid_again() {
         dual_tips_held_still_stay(true);
+    }
+}
+
+/// The log's line on how a canvas's composite is made (see `Canvas::tell_composite_path`): the
+/// GPU and its API, from every layer or around the cached pictures, where the background is
+/// drawn, and whether texture copies are the GPU's own or drawn. A canvas showing its background
+/// only round new strokes points at the copy of the picture below, so the line names it.
+fn composite_note(backend: wgpu::Backend, gpu: &str, copies_drawn: bool, cached: bool, size: (u32, u32)) -> String {
+    let api = match backend {
+        wgpu::Backend::Vulkan => "Vulkan",
+        wgpu::Backend::Gl if cfg!(any(target_os = "android", target_os = "ios")) => "OpenGL ES",
+        wgpu::Backend::Gl => "OpenGL",
+        wgpu::Backend::Metal => "Metal",
+        wgpu::Backend::Dx12 => "DirectX 12",
+        _ => "another API",
+    };
+    let way = if cached {
+        "around cached pictures of the layers below and above those worked on, the background drawn into the \
+         picture below and that copied in"
+    } else {
+        "from every layer, the background drawn straight into it"
+    };
+    let copies = if copies_drawn { "drawn" } else { "the GPU's own" };
+    let (w, h) = size;
+    let each = "each change within its rectangle";
+    format!("canvas {w}x{h} composited on {api} ({gpu}) {way}, {each}; texture copies {copies}")
+}
+
+#[cfg(test)]
+mod composite_note_tests {
+    use super::*;
+
+    /// The line names the API, the GPU, the way the composite is made with where the background is
+    /// drawn, and the copies.
+    #[test]
+    fn the_composite_note_names_the_api_the_way_the_background_and_the_copies() {
+        let cached = composite_note(wgpu::Backend::Gl, "PowerVR Rogue GE8320", true, true, (2048, 1536));
+        assert!(cached.starts_with("canvas 2048x1536 composited on OpenGL"), "{cached}");
+        assert!(cached.contains("(PowerVR Rogue GE8320)"), "{cached}");
+        assert!(cached.contains("cached pictures"), "{cached}");
+        assert!(cached.contains("background drawn into the picture below and that copied in"), "{cached}");
+        assert!(cached.ends_with("texture copies drawn"), "{cached}");
+        let every = composite_note(wgpu::Backend::Vulkan, "Mali-G52", false, false, (100, 80));
+        assert!(every.starts_with("canvas 100x80 composited on Vulkan (Mali-G52) from every layer"), "{every}");
+        assert!(every.contains("background drawn straight into it"), "{every}");
+        assert!(every.ends_with("texture copies the GPU's own"), "{every}");
+        assert!(!every.contains('\n') && every.len() < 240, "one short line: {every}");
+    }
+
+    /// Said once a canvas for each way it is made, as it is first made that way: not for each
+    /// render, nor for each change composited.
+    #[test]
+    fn the_composite_path_is_told_once_for_each_way() {
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
+        let mut doc = Document::new(64, 48);
+        let bottom = doc.current();
+        let top = doc.add_layer();
+        assert!(doc.set_current(bottom));
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        assert_eq!(canvas.composite_told, 0, "nothing composited yet");
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.composite_told, 1, "made from every layer");
+        canvas.set_resident_budget(64 << 20);
+        canvas.begin_stroke(bottom, StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0));
+        canvas.add_stamps(&[Stamp::round(procraft_engine::geom::Vec2::new(10.0, 10.0), 3.0, 1.0)]);
+        canvas.end_stroke();
+        canvas.render(&gpu, &mut doc, None);
+        assert!(canvas.composites_cached(), "made around the picture above ({top:?})");
+        assert_eq!(canvas.composite_told, 3, "and around its caches");
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.composite_told, 3);
+        assert_eq!(gpu.errors(), 0);
     }
 }
