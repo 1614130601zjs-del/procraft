@@ -28058,6 +28058,185 @@ fn strokes_on_the_pad_as_it_is_drawn_again_are_kept_as_drawn() {
     assert_eq!(kept, want, "every stroke kept as drawn");
 }
 
+/// #515: the brush studio open on a brush, its pad made and shown as the app makes and shows it
+/// (painting like the studio's brush, then its sample scribble); a setting changes (StreamLine),
+/// the pad drawn again with it: a stroke of one's own on the pad still lays ink. (Once a setting
+/// had changed, the pad drew nothing more until the studio was opened again.)
+#[test]
+fn a_stroke_on_the_pad_after_a_studio_setting_changes_lays_ink() {
+    let Some(pad) = session(200, 200) else { return };
+    let studio = CanvasSession::new(64, 64);
+    studio.studio_begin();
+    let synced = |pad: &std::sync::Arc<CanvasSession>| {
+        std::sync::Arc::clone(pad).sync_pad(std::sync::Arc::clone(&studio), 1.0, 0.0, 0.0);
+        for _ in 0..500 {
+            if !pad.pad_syncing() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    // made: keeping its strokes, painting like the studio's brush
+    pad.keep_strokes();
+    synced(&pad);
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    // its first frame: the sample scribble
+    pad.draw_sample_scribble();
+    settled(&pad);
+    // a setting moves, a step at a time, the pad drawn again with each
+    for k in 0..6 {
+        studio.set_studio_setting("streamline".to_owned(), 0.27 + 0.05 * k as f32);
+        synced(&pad);
+    }
+    settled(&pad);
+    // a stroke of one's own across the pad, below the scribble
+    let along = |k: u32| sample(10.0 + 9.0 * k as f32, 185.0, f64::from(k) * 8.0);
+    pad.begin_own_stroke();
+    pad.stroke_begin(PointerKind::Stylus, vec![along(0)]);
+    for k in 1..20 {
+        pad.stroke_add(vec![along(k)]);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    pad.stroke_end(vec![along(20)]);
+    settled(&pad);
+    drop(running);
+    let along_line: Vec<[u8; 4]> = [40, 100, 160].iter().map(|&x| pixel(&pad, x, 185)).collect();
+    let kept = pad.shared.lock().pad_strokes.clone().unwrap_or_default();
+    eprintln!("along the stroke {along_line:?}; kept {:?}", kept.iter().map(|(_, s)| s.len()).collect::<Vec<_>>());
+    for (x, px) in [40, 100, 160].iter().zip(&along_line) {
+        assert_eq!(px[..3], [255, 0, 0], "the stroke laid ink at {x}");
+    }
+    studio.studio_end(false);
+}
+
+/// #515: the pad's sample scribble asked for late (its first frame slow to come, or its window
+/// given again), after strokes of one's own: they stay, the one being drawn goes on whole, and no
+/// scribble is drawn over them. (The scribble took their place, and cut the stroke being drawn.)
+#[test]
+fn a_late_sample_scribble_leaves_strokes_of_ones_own() {
+    let Some(pad) = session(200, 200) else { return };
+    let studio = CanvasSession::new(64, 64);
+    pad.keep_strokes();
+    std::sync::Arc::clone(&pad).sync_pad(std::sync::Arc::clone(&studio), 1.0, 0.0, 0.0);
+    for _ in 0..500 {
+        if !pad.pad_syncing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    let line = |y: f32| move |k: u32| sample(10.0 + 9.0 * k as f32, y, f64::from(k) * 8.0);
+    // a stroke of one's own before the pad was told it is ready
+    let first = line(185.0);
+    pad.begin_own_stroke();
+    pad.stroke_begin(PointerKind::Stylus, vec![first(0)]);
+    for k in 1..20 {
+        pad.stroke_add(vec![first(k)]);
+    }
+    pad.stroke_end(vec![first(20)]);
+    settled(&pad);
+    // a second, the scribble asked for halfway along it
+    let second = line(150.0);
+    pad.begin_own_stroke();
+    pad.stroke_begin(PointerKind::Stylus, vec![second(0)]);
+    for k in 1..20 {
+        if k == 10 {
+            pad.draw_sample_scribble();
+        }
+        pad.stroke_add(vec![second(k)]);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    pad.stroke_end(vec![second(20)]);
+    settled(&pad);
+    // and once more, the pad still
+    pad.draw_sample_scribble();
+    settled(&pad);
+    drop(running);
+    let (kept, sample_shown) = {
+        let st = pad.shared.lock();
+        (st.pad_strokes.clone().unwrap_or_default(), st.pad_sample)
+    };
+    let lens: Vec<usize> = kept.iter().map(|(_, s)| s.len()).collect();
+    let inked: Vec<[u8; 4]> =
+        [(40, 185), (160, 185), (40, 150), (160, 150)].iter().map(|&(x, y)| pixel(&pad, x, y)).collect();
+    eprintln!("kept {lens:?}, sample {sample_shown}, inked {inked:?}");
+    assert!(!sample_shown, "no scribble taken for the pad's strokes");
+    assert_eq!(lens, [21, 21], "both strokes kept whole");
+    for (at, px) in [(40, 185), (160, 185), (40, 150), (160, 150)].iter().zip(&inked) {
+        assert_eq!(px[..3], [255, 0, 0], "ink at {at:?}");
+    }
+}
+
+/// #515: the pad's window changes size (the tablet turned, the studio laid out side by side or
+/// stacked): its canvas follows, so a stroke below where it ended before lays ink, and the stroke
+/// on it before is drawn again on the new canvas; its sample scribble, when that is what it shows,
+/// is drawn across the new size. (It kept its first size, and a stroke past that laid nothing.)
+#[test]
+fn a_pad_whose_window_changes_size_draws_all_over_it_and_its_strokes_again() {
+    let Some(pad) = session(200, 200) else { return };
+    let studio = CanvasSession::new(64, 64);
+    pad.keep_strokes();
+    std::sync::Arc::clone(&pad).sync_pad(std::sync::Arc::clone(&studio), 1.0, 0.0, 0.0);
+    for _ in 0..500 {
+        if !pad.pad_syncing() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let running = run_loop(&pad, READY);
+    settled(&pad);
+    let size = |pad: &CanvasSession| {
+        let st = pad.shared.lock();
+        (st.doc.width(), st.doc.height(), st.pad_sample, st.pad_strokes.clone().unwrap_or_default())
+    };
+    // its sample scribble, then the window wider than it is tall: the scribble in the new middle
+    pad.draw_sample_scribble();
+    settled(&pad);
+    let start = |kept: &[(PointerKind, Vec<PenSample>)]| kept.first().and_then(|(_, s)| s.first()).map(|p| (p.x, p.y));
+    let before = start(&size(&pad).3);
+    pad.resize_window(320, 160);
+    settled(&pad);
+    let (w, h, sample_shown, kept) = size(&pad);
+    let after = start(&kept);
+    eprintln!("wide: {w}x{h}, sample {sample_shown}, scribble from {before:?} to {after:?}");
+    assert_eq!((w, h), (320, 160), "the pad's canvas as big as its wider window");
+    let moved = before.zip(after).map(|((x0, y0), (x1, y1))| (x1 - x0, y1 - y0));
+    assert!(sample_shown, "the scribble still shown");
+    let centred = moved.is_some_and(|(dx, dy)| (dx - 60.0).abs() < 0.5 && (dy + 20.0).abs() < 0.5);
+    assert!(centred, "the scribble drawn about the new middle: moved {moved:?}");
+    // a stroke of one's own, then turned: narrower and taller than at first
+    let line = |y: f32| move |k: u32| sample(10.0 + 7.0 * k as f32, y, f64::from(k) * 8.0);
+    let draw = |y: f32| {
+        let at = line(y);
+        pad.begin_own_stroke();
+        pad.stroke_begin(PointerKind::Stylus, vec![at(0)]);
+        for k in 1..20 {
+            pad.stroke_add(vec![at(k)]);
+        }
+        pad.stroke_end(vec![at(20)]);
+        settled(&pad);
+    };
+    draw(60.0);
+    pad.resize_window(160, 320);
+    settled(&pad);
+    // below where the canvas ended at first
+    draw(280.0);
+    drop(running);
+    let (w, h, sample_shown, kept) = size(&pad);
+    let lens: Vec<usize> = kept.iter().map(|(_, s)| s.len()).collect();
+    let spots = [(40, 60), (140, 60), (40, 280), (140, 280)];
+    assert_eq!((w, h), (160, 320), "the pad's canvas as big as its taller window");
+    let inked: Vec<[u8; 4]> = spots.iter().map(|&(x, y)| pixel(&pad, x, y)).collect();
+    eprintln!("tall: {w}x{h}, sample {sample_shown}, kept {lens:?}, inked {inked:?}");
+    assert!(!sample_shown, "the strokes of one's own kept, no scribble");
+    assert_eq!(lens, [21, 21], "both strokes kept whole");
+    for (at, px) in spots.iter().zip(&inked) {
+        assert_eq!(px[..3], [255, 0, 0], "ink at {at:?}");
+    }
+}
+
 /// The other image the render loop lets go unshown, on any canvas: one given as the window changed
 /// size (the tablet turned). The surface is configured again, which alone gives a Vulkan swapchain
 /// that image back, and frames go on.

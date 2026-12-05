@@ -3274,13 +3274,19 @@ impl CanvasSession {
         {
             let native =
                 window::take(window).ok_or_else(|| MobileError::Window { reason: format!("no window {window}") })?;
-            {
+            let told = {
                 let mut st = self.shared.lock();
                 st.window_size = (width.max(1), height.max(1));
                 st.place_view();
+                // the brush studio's pad given another window, of another size: its canvas as big
+                let told = self.pad_follows_window(&mut st);
                 st.stop = false;
                 st.reconfigure = true;
                 self.shared.frame(&mut st);
+                told
+            };
+            if told {
+                self.tell_plugins(plugin_run::Hook::StrokeKept);
             }
             let shared = Arc::clone(&self.shared);
             // the open stroke's pen input waits for its frames from now on, until the thread ends
@@ -3322,6 +3328,12 @@ impl CanvasSession {
             st.window_size = size;
             st.reconfigure = true;
             self.shared.frame(&mut st);
+        }
+        // the brush studio's pad: its canvas as big as the window
+        let told = self.pad_follows_window(&mut st);
+        drop(st);
+        if told {
+            self.tell_plugins(plugin_run::Hook::StrokeKept);
         }
     }
 

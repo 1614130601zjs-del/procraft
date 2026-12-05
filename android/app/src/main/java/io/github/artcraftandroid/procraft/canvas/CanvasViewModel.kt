@@ -2499,6 +2499,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The studio's drawing pad, the colour it paints in (an index into [PAD_COLORS]), and its settings popover. */
     var pad: CanvasSession? = null
         private set
+    /** Which pad view's surface the pad draws into (see [io.github.artcraftandroid.procraft.canvas.padToDetach]). */
+    var padHolder: Any? = null
     var padColor by mutableStateOf(PAD_WHITE)
         private set
     var padMenuOpen by mutableStateOf(false)
@@ -7854,6 +7856,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // the pad's canvas goes with the studio
         val p = pad
         pad = null
+        padHolder = null
         p?.detachWindow()
         p?.destroy()
         studioPreview = null

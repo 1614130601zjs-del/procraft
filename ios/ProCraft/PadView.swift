@@ -12,7 +12,8 @@ final class PadView: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
 
     private let studio: StudioModel
-    private var attached = false
+    /// The pad this view gave its layer to, while it has it.
+    private weak var attachedTo: CanvasSession?
     /// The touch painting, while one is.
     private var stroke: ObjectIdentifier?
     /// The Pencil's samples, each held until its true force is known.
@@ -75,7 +76,7 @@ final class PadView: UIView {
             pad = CanvasSession(width: width, height: height)
             studio.startPad(pad)
         }
-        if attached {
+        if attachedTo === pad, studio.padHolder === self {
             pad.resizeWindow(width: width, height: height)
         } else {
             attach(pad, width: width, height: height)
@@ -95,7 +96,8 @@ final class PadView: UIView {
         do {
             try pad.attachWindow(window: id, width: width, height: height)
             pad.setDisplayScale(pixelsPerPoint: Float(scale))
-            attached = true
+            attachedTo = pad
+            studio.padHolder = self
             // uncovered once it has drawn a frame of its own
             uncoverWhenDrawn(pad, waited: 0)
         } catch {
@@ -121,10 +123,14 @@ final class PadView: UIView {
         }
     }
 
+    /// Lets the pad's window go, only if this view still has it: a closed studio's pad let its
+    /// own go, and a view leaving after another took the pad over took that one's window, the pad
+    /// frozen on its last frame (#515).
     private func detach() {
-        guard attached else { return }
-        studio.pad?.detachWindow()
-        attached = false
+        defer { attachedTo = nil }
+        guard let pad = attachedTo, studio.pad === pad, studio.padHolder === self else { return }
+        pad.detachWindow()
+        studio.padHolder = nil
     }
 
     // MARK: touches

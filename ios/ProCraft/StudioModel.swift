@@ -75,6 +75,8 @@ final class StudioModel {
 
     /// The drawing pad's canvas, while the studio is open and the pad has been laid out.
     @ObservationIgnored private(set) var pad: CanvasSession?
+    /// The pad view whose layer the pad draws into: only it lets the pad's window go.
+    @ObservationIgnored weak var padHolder: AnyObject?
     /// The pad is shown as a sphere with the brush's materials.
     @ObservationIgnored private var padSphere = false
     /// The studio is open on a brush just made: cancelling throws it away.
@@ -163,6 +165,7 @@ final class StudioModel {
         // the pad's canvas goes with the studio
         pad?.detachWindow()
         pad = nil
+        padHolder = nil
         preview = nil
         model.libraryChanged()
         // brushes read while the studio was open join the library now

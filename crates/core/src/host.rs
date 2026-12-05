@@ -21,6 +21,12 @@ impl CanvasSession {
         st.window_size = (width.max(1), height.max(1));
         st.place_view();
         st.needs_frame = true;
+        // the brush studio's pad: its canvas as big as the window
+        let told = self.pad_follows_window(&mut st);
+        drop(st);
+        if told {
+            self.tell_plugins(crate::plugin_run::Hook::StrokeKept);
+        }
     }
 
     /// Draws a frame into `view` (`format`, `size` window pixels, its colours shown in `screen`),

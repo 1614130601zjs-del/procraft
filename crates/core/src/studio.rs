@@ -799,14 +799,16 @@ impl CanvasSession {
     }
 
     /// Draws the pad's sample scribble across it (wrapped round the sphere when it is one), kept
-    /// like a stroke until one's own replaces it.
+    /// like a stroke until one's own replaces it. Never over strokes of one's own: asked for late
+    /// (the pad's first frame slow to come, or its window given again), it wiped them, and cut a
+    /// stroke being drawn (#515).
     pub fn draw_sample_scribble(&self) {
         {
             let mut st = self.shared.lock();
-            let (w, h) = (st.doc.width() as f32, st.doc.height() as f32);
-            let scale = st.display_scale;
-            let scribble = if st.sphere.is_some() { sphere_scribble(w, h, scale) } else { pad_scribble(w, h, scale) };
-            st.pad_strokes = Some(vec![(crate::PointerKind::Stylus, scribble)]);
+            if !st.pad_sample && st.pad_strokes.as_ref().is_some_and(|kept| !kept.is_empty()) {
+                return;
+            }
+            st.pad_strokes = Some(vec![(crate::PointerKind::Stylus, sample_scribble(&st))]);
             st.pad_sample = true;
         }
         self.replay_strokes();
@@ -941,6 +943,41 @@ impl CanvasSession {
         told
     }
 
+    /// The brush studio's pad (a canvas keeping its strokes) made as big as its window, which is
+    /// `st`'s size now (the tablet turned, the studio laid out side by side or stacked, the window
+    /// split): a canvas of that size takes the old one's place, and the pad's strokes are drawn
+    /// again on it, its sample scribble across it anew. (It kept the first window's size, and a
+    /// stroke past that laid no ink: the pad seemed to stop answering, #515.) Whether plugins are
+    /// to be told a stroke was kept; nothing done for another canvas, or a pad that size already.
+    pub(crate) fn pad_follows_window(&self, st: &mut State) -> bool {
+        if st.pad_strokes.is_none() {
+            return false;
+        }
+        let most = procraft_engine::document::canvas_edge_most();
+        let (w, h) = (st.window_size.0.min(most), st.window_size.1.min(most));
+        if (st.doc.width(), st.doc.height()) == (w, h) {
+            return false;
+        }
+        st.finish_stroke();
+        st.settle();
+        st.doc = st.doc.resized(w, h);
+        // the old canvas let go before the new one is made (two at once may not fit a small GPU)
+        st.canvas = None;
+        st.ensure_canvas();
+        st.view = Some(st.fitted_view());
+        st.reconfigure = true;
+        st.revision += 1;
+        if st.canvas.is_none() {
+            // (no device yet: the canvas is made with the first frame, and drawn on as the pad is)
+            self.shared.frame(st);
+            return false;
+        }
+        if st.pad_sample {
+            st.pad_strokes = Some(vec![(PointerKind::Stylus, sample_scribble(st))]);
+        }
+        self.replay_strokes_held(st)
+    }
+
     fn wipe_pad_held(&self, st: &mut State) {
         st.finish_stroke();
         st.settle();
@@ -964,6 +1001,13 @@ impl CanvasSession {
             std::thread::sleep(std::time::Duration::from_millis(4));
         }
     }
+}
+
+/// The pad's sample scribble across it as it is now, wrapped round the sphere when it is one.
+fn sample_scribble(st: &State) -> Vec<PenSample> {
+    let (w, h) = (st.doc.width() as f32, st.doc.height() as f32);
+    let scale = st.display_scale;
+    if st.sphere.is_some() { sphere_scribble(w, h, scale) } else { pad_scribble(w, h, scale) }
 }
 
 /// How long the pad's redraw waits for a pen or finger on it to lift, at most.

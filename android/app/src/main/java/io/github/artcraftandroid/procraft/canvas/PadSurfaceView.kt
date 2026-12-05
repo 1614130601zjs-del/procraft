@@ -32,12 +32,23 @@ internal fun padLanding(drawing: Boolean, byPen: Boolean, pen: Boolean): PadLand
 }
 
 /**
+ * The pad a pad view's surface going away lets go of: the one it gave its surface to ([attachedTo]),
+ * while that is still the studio's pad ([current]) and its window is still this view's ([holder] is
+ * [view]); none otherwise. (A closed studio's pad let its window go itself, and a view going after
+ * another took the pad over let that one's window go, the pad frozen on its last frame: #515.)
+ */
+internal fun <T : Any> padToDetach(attachedTo: T?, current: T?, holder: Any?, view: Any): T? =
+    attachedTo?.takeIf { it === current && holder === view }
+
+/**
  * The brush studio's drawing pad: a small canvas of its own, as big as the view, painted with the
  * brush being edited. Pen and finger both paint, one stroke at a time; there are no gestures. A
  * palm never paints, and one the system takes back is undone.
  */
 class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : SurfaceView(context), SurfaceHolder.Callback {
-    private var attached = false
+    /** The pad this view gave its surface to, while it has it; [token] stands for this view in [CanvasViewModel.padHolder]. */
+    private var attachedTo: CanvasSession? = null
+    private val token = Any()
 
     /** The pointer drawing the pad's stroke (-1: none), and whether it is a pen. */
     private var strokePointer = -1
@@ -59,7 +70,7 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         val pad = vm.pad ?: CanvasSession(width.toUInt(), height.toUInt()).also { vm.startPad(it) }
-        if (attached) {
+        if (attachedTo === pad && vm.padHolder === token) {
             pad.resizeWindow(width.toUInt(), height.toUInt())
             return
         }
@@ -68,7 +79,8 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
         try {
             pad.attachWindow(id.toULong(), width.toUInt(), height.toUInt())
             pad.setDisplayScale(resources.displayMetrics.density * vm.interfaceShown)
-            attached = true
+            attachedTo = pad
+            vm.padHolder = token
             // uncovered once it has drawn a frame of its own
             uncoverWhenDrawn(pad)
         } catch (e: MobileException) {
@@ -96,8 +108,14 @@ class PadSurfaceView(context: Context, private val vm: CanvasViewModel) : Surfac
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        vm.pad?.detachWindow()
-        attached = false
+        val pad = padToDetach(attachedTo, vm.pad, vm.padHolder, token)
+        if (pad != null) {
+            pad.detachWindow()
+            vm.padHolder = null
+        } else if (attachedTo != null && attachedTo === vm.pad) {
+            AppLog.i("ProCraft", "pad surface gone after another view took the pad: its window kept")
+        }
+        attachedTo = null
     }
 
     @SuppressLint("ClickableViewAccessibility")
