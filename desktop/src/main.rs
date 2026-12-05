@@ -1826,6 +1826,12 @@ impl App {
     /// windows go, and the app says so and starts again.
     fn gpu_lost(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(session) = self.session.take() {
+            // what the GPU was last given: a driver that stopped it for running too long is told
+            // from one that failed otherwise by the work it had
+            let note = session.last_frame_note();
+            if !note.is_empty() {
+                log::warn!("the graphics device was lost after the last frame drawn{note}");
+            }
             session.stop_autosave();
         }
         // nothing they show can be drawn (and with the screen gone this happens once)

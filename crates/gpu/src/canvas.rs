@@ -183,9 +183,10 @@ const DRY_LEAST: u64 = 16 << 20;
 /// What a render that showed the canvas laid of strokes' stamps, as work (see [`stamp_work`]): paint
 /// laid in place, and the rest (stamps in a stroke's textures, a second's, a stroke laid again);
 /// the submissions it sent the GPU; how fast the GPU was last seen to get through each kind (work a
-/// millisecond); and whether it left work for the renders after (a stroke catching up, or laid
-/// again over frames). Said beside a slow frame in the log, so that a shared log tells which work a
-/// slow frame was.
+/// millisecond); whether it left work for the renders after (a stroke catching up, or laid again
+/// over frames); and the most work the tips were given in it (see [`TIP_WORK_FIRST`]: none on a
+/// note made elsewhere). Said beside a slow frame in the log, so that a shared log tells which work
+/// a slow frame was, and as the GPU is lost, what it was last given.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RenderNote {
     pub in_place: u64,
@@ -194,11 +195,12 @@ pub struct RenderNote {
     pub in_place_rate: Option<f64>,
     pub dry_rate: Option<f64>,
     pub left: bool,
+    pub tips: u64,
 }
 
 impl std::fmt::Display for RenderNote {
-    /// `laid 53M work in place and 1.2M in the stroke's textures in 3 submissions, more left; the GPU
-    /// seen at 12k a ms in place, 450k`.
+    /// `laid 53M work in place and 1.2M in the stroke's textures in 3 submissions, more left; the
+    /// tips given up to 24M; the GPU seen at 12k a ms in place, 450k`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fn amount(work: f64) -> String {
             match work {
@@ -217,6 +219,9 @@ impl std::fmt::Display for RenderNote {
         )?;
         if self.left {
             f.write_str(", more left")?;
+        }
+        if self.tips > 0 {
+            write!(f, "; the tips given up to {}", amount(self.tips as f64))?;
         }
         let rate = |r: Option<f64>| r.map_or_else(|| "unseen".to_owned(), |r| format!("{} a ms", amount(r)));
         write!(f, "; the GPU seen at {} in place, {}", rate(self.in_place_rate), rate(self.dry_rate))
@@ -8705,6 +8710,7 @@ impl Canvas {
                 in_place_rate: self.in_place_rate_set.or(self.in_place_rate),
                 dry_rate: self.dry_rate_set.or(self.dry_rate),
                 left: self.relaying || self.catching_up,
+                tips: self.tip_work,
             };
         }
     }

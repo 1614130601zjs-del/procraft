@@ -347,6 +347,13 @@ impl CanvasSession {
     pub fn slow_frame_note(&self) -> String {
         self.shared.frame_notes.said(Instant::now())
     }
+
+    /// What the last frame drawn was drawn with, and what its render gave the GPU, in full (`;
+    /// brush … ; laid … in 3 submissions; the tips given up to 24M; …`): for the log as the GPU is
+    /// lost. Read as [`CanvasSession::slow_frame_note`] is; nothing before a frame is drawn.
+    pub fn last_frame_note(&self) -> String {
+        self.shared.frame_notes.about()
+    }
 }
 
 /// The canvas made last (its size and layers; none once its artwork is left), and what it held
@@ -782,11 +789,20 @@ mod tests {
             in_place_rate: Some(10_000.0),
             dry_rate: None,
             left: true,
+            tips: 0,
         };
         assert_eq!(
             slow_note("brush x", 197, true, Some(&laid), Some(812)),
             "; brush and canvas as before; 197 new stamps; laid 53.5M work in place and 1k in the stroke's \
              textures in 3 submissions, more left; the GPU seen at 10k a ms in place, unseen; 812 MB resident"
+        );
+        // the tips' work, where the canvas gave it: tips given more than the GPU can take show
+        let tips = RenderNote { tips: 3 << 30, ..laid };
+        assert_eq!(
+            slow_note("brush x", 197, true, Some(&tips), None),
+            "; brush and canvas as before; 197 new stamps; laid 53.5M work in place and 1k in the stroke's \
+             textures in 3 submissions, more left; the tips given up to 3.2G; the GPU seen at 10k a ms in place, \
+             unseen"
         );
         // a render that laid none of a stroke's work and left none says nothing of it
         assert_eq!(
