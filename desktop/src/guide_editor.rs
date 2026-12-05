@@ -67,15 +67,6 @@ const KINDS: [(GuideType, &str, f32, &icons::Icon); 4] = [
     (GuideType::Symmetry, "Symmetry", 129.0, &icons::GUIDE_SYMMETRY),
 ];
 
-/// A grid size slider's place for a size, and back (canvas pixels, 10 to 500).
-fn size_to_slider(px: f32) -> f32 {
-    ((px - 10.0) / 490.0).clamp(0.0, 1.0).sqrt()
-}
-
-fn slider_to_size(v: f32) -> f32 {
-    10.0 + v * v * 490.0
-}
-
 #[derive(Default)]
 pub struct GuideEditor {
     pub open: bool,
@@ -428,12 +419,12 @@ impl GuideEditor {
                         pos2(third, third_top),
                         slider_w,
                         "Grid size",
-                        size_to_slider(g.size),
+                        g.size_slider,
                         "",
                         false,
                         LABEL,
                     ) {
-                        set_look(g.opacity, g.thickness, slider_to_size(v));
+                        session.set_guide_size_slider(v);
                     }
                     if size_chip(ui, pos2(third, third_top), slider_w, &g.size_label) {
                         self.keypad = Some(SizeKeypad { typed: g.size_text.clone(), unit: g.unit });

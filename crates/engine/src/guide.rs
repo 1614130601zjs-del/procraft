@@ -314,7 +314,8 @@ impl Guide {
         let (w, h) = (width as f32, height as f32);
         let reach = w.hypot(h);
         let c = self.centre();
-        let size = self.look().size.max(4.0);
+        // (a pixel apart at the least, as the app keeps it)
+        let size = self.look().size.max(1.0);
         let family = |dir: f32| -> Vec<(Vec2, Vec2)> {
             // parallel lines `size` apart through the centre, long enough to cross the canvas
             let along = Vec2::new(dir.cos(), dir.sin());
@@ -703,6 +704,29 @@ mod tests {
             rays.iter()
                 .all(|(a, b)| [a, b].iter().all(|q| q.x >= -1e-3 && q.x <= 200.001 && q.y >= -1e-3 && q.y <= 100.001))
         );
+    }
+
+    /// A grid a pixel apart (#501) has a line on every pixel's edge across the canvas each way, and
+    /// one given smaller (an artwork's file can say so) is drawn a pixel apart too.
+    #[test]
+    fn a_grid_a_pixel_apart_lines_every_pixel() {
+        for size in [1.0, 0.25] {
+            let mut g = on(GuideKind::Grid);
+            g.looks[0].size = size;
+            let lines = g.lines(200, 100);
+            // the lines straight down (x) and straight across (y), each kept to its whole length
+            let mut xs: Vec<f32> = lines.iter().filter(|(a, b)| (a.x - b.x).abs() < 1e-3).map(|(a, _)| a.x).collect();
+            let mut ys: Vec<f32> = lines.iter().filter(|(a, b)| (a.y - b.y).abs() < 1e-3).map(|(a, _)| a.y).collect();
+            assert_eq!(xs.len() + ys.len(), lines.len(), "only straight lines");
+            for (at, side) in [(&mut xs, 200.0f32), (&mut ys, 100.0)] {
+                at.sort_by(f32::total_cmp);
+                // every inner pixel edge, and nothing past the canvas
+                let inner: Vec<f32> = at.iter().copied().filter(|v| *v > 0.5 && *v < side - 0.5).collect();
+                assert_eq!(inner.len(), side as usize - 1, "size {size}: {at:?}");
+                assert!(inner.iter().enumerate().all(|(i, v)| (v - (i + 1) as f32).abs() < 1e-3), "{inner:?}");
+                assert!(at.iter().all(|v| (-1e-3..=side + 1e-3).contains(v)));
+            }
+        }
     }
 
     #[test]

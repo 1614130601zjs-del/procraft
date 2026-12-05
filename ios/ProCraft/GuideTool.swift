@@ -50,15 +50,6 @@ private let units: [(unit: GuideUnit, label: String)] = [
     (.millimeters, "Millimeters"), (.centimeters, "Centimeters"), (.inches, "Inches"), (.pixels, "Pixels"),
 ]
 
-/// A grid size slider's position for a size, and back (canvas pixels, 10 to 500).
-private func sizeToSlider(_ px: Float) -> Float {
-    (min(max((px - 10) / 490, 0), 1)).squareRoot()
-}
-
-private func sliderToSize(_ v: Float) -> Float {
-    10 + v * v * 490
-}
-
 /// A handle tapped in the guide editor, at `at` (window points): a perspective guide's point
 /// (`point`, its place) offers Delete, the centre of the others Reset.
 struct GuideNodeMenu {
@@ -160,6 +151,11 @@ final class GuideTool {
             opacity: opacity ?? info.opacity, thickness: thickness ?? info.thickness,
             size: size ?? info.size, hue: hue ?? info.hue
         )
+    }
+
+    /// The grid size's slider moved to `at` (0..1): the core makes it a size.
+    func setSizeSlider(_ at: Float) {
+        info = model.session.setGuideSizeSlider(at: at)
     }
 
     /// The shown grid's size typed on its keypad: `typed` so far, in `unit`. It changes at once.
@@ -409,8 +405,8 @@ private struct GuideToolbar: View {
     private func gridSize(_ width: CGFloat) -> some View {
         let g = tool.info
         return OptionSlider(
-            label: "Grid size", value: sizeToSlider(g.size), shown: g.sizeLabel, width: width, chip: true, onChip: onChip,
-            onChange: { tool.setLook(size: sliderToSize($0)) }
+            label: "Grid size", value: g.sizeSlider, shown: g.sizeLabel, width: width, chip: true, onChip: onChip,
+            onChange: { tool.setSizeSlider($0) }
         )
     }
 

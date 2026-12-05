@@ -50,7 +50,6 @@ import io.github.artcraftandroid.procraft.core.GuideType
 import io.github.artcraftandroid.procraft.core.GuideUnit
 import io.github.artcraftandroid.procraft.core.SymmetryType
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 private val GuideTop get() = if (Pc.light) Color(0xFFE1E1E3) else Color(0xFF1F1F1F)
 private val GuideButton get() = if (Pc.light) Color(0xFFF5F8F9) else Color(0xFF1C1C1C)
@@ -100,10 +99,6 @@ private val BAR = listOf(
     0xFF05040A, 0xFF010C2C, 0xFF001857, 0xFF083984, 0xFF128BB6, 0xFF19C6CB, 0xFF1BD0B8, 0xFF2FD083, 0xFF67C064, 0xFFBC9B4C, 0xFFCE9049,
     0xFFD97644, 0xFFDA574A, 0xFFDC414D, 0xFFE53D71, 0xFFEC36AB, 0xFFF534DE, 0xFFF55CF9, 0xFFFB92FD, 0xFFFCCAFF, 0xFFE8E1E9,
 ).map { Color(it) }
-
-/** A grid size slider's position for a size, and back (canvas pixels, 10 to 500). */
-private fun sizeToSlider(px: Float) = sqrt(((px - 10f) / 490f).coerceIn(0f, 1f))
-private fun sliderToSize(v: Float) = 10f + v * v * 490f
 
 /** The drawing guide's lines over the canvas while it is on (and its handles while editing). */
 @Composable
@@ -345,7 +340,7 @@ private fun GuideToolbar(vm: CanvasViewModel, modifier: Modifier, onChip: () -> 
                 OptionSlider("Thickness", g.thickness, shown(g.thickness, max = true), slider) { vm.setGuideLook(thickness = it) }
                 when (g.kind) {
                     GuideType.GRID, GuideType.ISOMETRIC ->
-                        OptionSlider("Grid size", sizeToSlider(g.size), g.sizeLabel, slider, chip = true, onChip = onChip) { vm.setGuideLook(size = sliderToSize(it)) }
+                        OptionSlider("Grid size", g.sizeSlider, g.sizeLabel, slider, chip = true, onChip = onChip) { vm.setGuideSizeSlider(it) }
                     GuideType.SYMMETRY -> Box(
                         Modifier.size(slider, 40.dp).clip(RoundedCornerShape(20.dp)).background(Color(0xFF303030)).tap { vm.symmetryOptionsOpen = !vm.symmetryOptionsOpen },
                         contentAlignment = Alignment.Center,
@@ -374,7 +369,7 @@ private fun GuideToolbar(vm: CanvasViewModel, modifier: Modifier, onChip: () -> 
         Row(Modifier.width(620.dp).height(54.dp), horizontalArrangement = Arrangement.spacedBy(20.dp), verticalAlignment = Alignment.CenterVertically) {
             when (g.kind) {
                 GuideType.GRID, GuideType.ISOMETRIC -> {
-                    OptionSlider("Grid size", sizeToSlider(g.size), g.sizeLabel, 300.dp, chip = true, onChip = onChip) { vm.setGuideLook(size = sliderToSize(it)) }
+                    OptionSlider("Grid size", g.sizeSlider, g.sizeLabel, 300.dp, chip = true, onChip = onChip) { vm.setGuideSizeSlider(it) }
                     AssistedSwitch(vm, g.assisted)
                 }
                 GuideType.PERSPECTIVE -> AssistedSwitch(vm, g.assisted)

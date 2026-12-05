@@ -4685,6 +4685,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         guide = session?.setGuideLook(opacity ?: g.opacity, thickness ?: g.thickness, size ?: g.size, hue ?: g.hue)
     }
 
+    /** The shown grid's size slider moved to [at] (0..1): the core makes it a size. */
+    fun setGuideSizeSlider(at: Float) {
+        guide = session?.setGuideSizeSlider(at)
+    }
+
     /** The shown grid's size typed on its keypad: [typed] so far, in [unit]. It changes at once. */
     fun setGuideLength(typed: String, unit: GuideUnit) {
         guide = session?.setGuideLength(typed, unit)

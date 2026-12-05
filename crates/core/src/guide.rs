@@ -35,9 +35,18 @@ pub enum GuideUnit {
     Pixels,
 }
 
-/// The sizes a grid can have, canvas pixels.
-const SIZE_MIN: f32 = 4.0;
-const SIZE_MAX: f32 = 1000.0;
+/// The sizes a grid can have on a canvas whose longer side is `span` canvas pixels: from a pixel to
+/// a pixel short of that side.
+fn kept_size(px: f32, span: f32) -> f32 {
+    px.clamp(1.0, (span - 1.0).max(1.0))
+}
+
+/// Where the grid size's slider sits (0..1) for a grid `px` canvas pixels apart on a canvas whose
+/// longer side is `span`: the size grows as the cube of the slider's place, as a part of that side
+/// (so the slider's first half covers the smallest eighth of the sizes).
+fn size_slider(px: f32, span: f32) -> f32 {
+    (px / span.max(1.0)).clamp(0.0, 1.0).cbrt()
+}
 
 /// The guide as the editor and the overlay show it. Points are window pixels, x and y in turn;
 /// `lines` are segments (two points each); `color` is sRGB 0..1.
@@ -53,6 +62,9 @@ pub struct GuideInfo {
     pub unit: GuideUnit,
     pub size_text: String,
     pub size_label: String,
+    /// Where the grid size's slider sits for the size, 0..1 (see
+    /// [`CanvasSession::set_guide_size_slider`]).
+    pub size_slider: f32,
     /// Where the colour sits on the colour bar (0..1), and the colour.
     pub hue: f32,
     pub color: Vec<f32>,
@@ -237,6 +249,11 @@ impl State {
         samples
     }
 
+    /// The canvas's longer side (canvas pixels), which a grid's size is kept within.
+    fn size_span(&self) -> f32 {
+        self.doc.width().max(self.doc.height()) as f32
+    }
+
     /// The canvas's dots per inch, the usual where it has none that can be used.
     fn dpi(&self) -> f32 {
         let dpi = self.doc.dpi;
@@ -267,6 +284,7 @@ impl State {
             unit: guide_unit(look.unit),
             size_text: length_text(look.size, look.unit, dpi),
             size_label: length_label(look.size, look.unit, dpi),
+            size_slider: size_slider(look.size, self.size_span()),
             hue: look.color,
             color: bar_color(look.color).to_vec(),
             symmetry: match g.symmetry {
@@ -313,6 +331,7 @@ impl CanvasSession {
     /// The shown kind's opacity and thickness (0..1), grid size (canvas pixels) and colour (0..1
     /// along the colour bar).
     pub fn set_guide_look(&self, opacity: f32, thickness: f32, size: f32, hue: f32) -> GuideInfo {
+        let span = self.shared.lock().size_span();
         self.change_guide(|g| {
             let k = g.kind as usize;
             if let Some(look) = g.looks.get_mut(k) {
@@ -321,7 +340,7 @@ impl CanvasSession {
                 look.thickness = unit(thickness, look.thickness);
                 look.color = unit(hue, look.color);
                 if size.is_finite() {
-                    look.size = size.clamp(SIZE_MIN, SIZE_MAX);
+                    look.size = kept_size(size, span);
                 }
             }
         })
@@ -331,7 +350,10 @@ impl CanvasSession {
     /// canvas pixels by the canvas's DPI and kept to the sizes a grid can have. The unit is kept
     /// for the size's pill even while nothing (or no number above nothing) is typed.
     pub fn set_guide_length(&self, typed: String, unit: GuideUnit) -> GuideInfo {
-        let dpi = self.shared.lock().dpi();
+        let (dpi, span) = {
+            let st = self.shared.lock();
+            (st.dpi(), st.size_span())
+        };
         let unit = length_unit(unit);
         let px = typed.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| unit.to_pixels(v, dpi));
         self.change_guide(|g| {
@@ -339,8 +361,24 @@ impl CanvasSession {
             if let Some(look) = g.looks.get_mut(k) {
                 look.unit = unit;
                 if let Some(px) = px.filter(|px| px.is_finite()) {
-                    look.size = px.clamp(SIZE_MIN, SIZE_MAX);
+                    look.size = kept_size(px, span);
                 }
+            }
+        })
+    }
+
+    /// The shown grid's size slider moved to `at` (0..1): the size is the cube of it, as a part of
+    /// the canvas's longer side, from a pixel to a pixel short of that side (see [`size_slider`]).
+    pub fn set_guide_size_slider(&self, at: f32) -> GuideInfo {
+        let span = self.shared.lock().size_span();
+        if !at.is_finite() {
+            return self.shared.lock().guide_info();
+        }
+        let at = at.clamp(0.0, 1.0);
+        self.change_guide(|g| {
+            let k = g.kind as usize;
+            if let Some(look) = g.looks.get_mut(k) {
+                look.size = kept_size(at.powi(3) * span, span);
             }
         })
     }
@@ -654,8 +692,8 @@ mod tests {
         // typed: the size in canvas pixels, the pill in the unit
         let g = s.set_guide_length("8".into(), GuideUnit::Millimeters);
         assert!((g.size - 41.575).abs() < 1e-3 && g.size_label == "8mm" && g.size_text == "8", "{g:?}");
-        let g = s.set_guide_length("10".into(), GuideUnit::Centimeters);
-        assert!((g.size - 519.685).abs() < 1e-2 && g.size_label == "10cm", "{g:?}");
+        let g = s.set_guide_length("5".into(), GuideUnit::Centimeters);
+        assert!((g.size - 259.843).abs() < 1e-2 && g.size_label == "5cm", "{g:?}");
         assert_eq!(s.set_guide_length("1".into(), GuideUnit::Inches).size_label, "1\u{2033}");
         // what isn't a length above nothing leaves the size as it was
         for typed in [".", "0", "0.", "1.2.3"] {
@@ -663,11 +701,14 @@ mod tests {
         }
         assert_eq!(s.set_guide_length("1.".into(), GuideUnit::Inches).size, 132.0);
         assert_eq!(s.set_guide_length("0.5".into(), GuideUnit::Inches).size_label, "0.5\u{2033}");
-        // kept to the sizes a grid can have, shown as kept
+        // kept to the sizes a grid can have (a pixel to a pixel short of the canvas's longer side),
+        // shown as kept
         let g = s.set_guide_length("100".into(), GuideUnit::Centimeters);
-        assert_eq!((g.size, g.size_label.as_str()), (SIZE_MAX, "19.24cm"));
+        assert_eq!((g.size, g.size_label.as_str()), (399.0, "7.68cm"));
+        let g = s.set_guide_length("0.5".into(), GuideUnit::Pixels);
+        assert_eq!((g.size, g.size_label.as_str()), (1.0, "1px"));
         let g = s.set_guide_length("1".into(), GuideUnit::Pixels);
-        assert_eq!((g.size, g.size_label.as_str()), (SIZE_MIN, "4px"));
+        assert_eq!((g.size, g.size_label.as_str()), (1.0, "1px"));
         // the slider keeps the unit
         assert_eq!(s.set_guide_look(g.opacity, g.thickness, 264.0, g.hue).size_label, "264px");
         s.set_guide_length("2".into(), GuideUnit::Inches);
@@ -682,6 +723,59 @@ mod tests {
         s.guide_edit_begin();
         s.set_guide_length("3".into(), GuideUnit::Centimeters);
         assert_eq!(s.guide_edit_end(true).size_label, "3cm");
+    }
+
+    /// The grid size's slider (#501, a pixel artist's grid stopped at 4 px): its size the cube of
+    /// its place, a part of the canvas's longer side, from a pixel at its start to a pixel short of
+    /// that side at its end; each size puts the slider back where it gave it. The grid then draws
+    /// its lines a pixel apart.
+    #[test]
+    fn the_grid_size_slider_goes_from_a_pixel_as_the_cube_of_its_place() {
+        let s = CanvasSession::new(400, 300);
+        s.set_guide_on(true);
+        s.guide_edit_begin();
+        let g = s.set_guide_size_slider(0.0);
+        assert_eq!((g.size, g.size_label.as_str()), (1.0, "1px"));
+        let g = s.set_guide_size_slider(1.0);
+        assert_eq!((g.size, g.size_slider), (399.0, (399.0f32 / 400.0).cbrt()));
+        let g = s.set_guide_size_slider(0.5);
+        assert_eq!((g.size, g.size_label.as_str()), (50.0, "50px"));
+        assert!((g.size_slider - 0.5).abs() < 1e-6, "{}", g.size_slider);
+        // past its ends, at its ends; nothing a number leaves the size
+        assert_eq!(s.set_guide_size_slider(-3.0).size, 1.0);
+        assert_eq!(s.set_guide_size_slider(7.0).size, 399.0);
+        assert_eq!(s.set_guide_size_slider(f32::NAN).size, 399.0);
+        // a size given by the keypad or the plain size puts the slider at its place
+        let g = s.set_guide_length("8".into(), GuideUnit::Pixels);
+        assert!((g.size_slider - 0.02f32.cbrt()).abs() < 1e-6, "{}", g.size_slider);
+        let g = s.set_guide_look(g.opacity, g.thickness, 0.25, g.hue);
+        assert_eq!((g.size, g.size_label.as_str()), (1.0, "1px"));
+        // a pixel apart: a line through every pixel of the canvas each way
+        let lines = s.shared.lock().doc.guide.lines(400, 300);
+        assert!(lines.len() >= 400 + 300, "{} lines", lines.len());
+        s.guide_edit_end(false);
+    }
+
+    /// A grid a pixel apart on the largest canvas (#501): the lines the overlay is given each
+    /// frame while the view moves, and what making them costs.
+    #[test]
+    fn a_grid_a_pixel_apart_on_the_largest_canvas_is_made_in_time() {
+        let edge = procraft_engine::document::MAX_CANVAS_EDGE;
+        let s = CanvasSession::new(edge, edge);
+        // (as large as this computer's GPU allows, if a test said so)
+        let side = s.shared.lock().doc.width();
+        s.set_guide_on(true);
+        assert_eq!(s.set_guide_size_slider(0.0).size, 1.0);
+        let mut most = 0.0f64;
+        let mut count = 0;
+        for _ in 0..3 {
+            let at = std::time::Instant::now();
+            count = s.shared.lock().guide_info().lines.len() / 4;
+            most = most.max(at.elapsed().as_secs_f64() * 1000.0);
+        }
+        eprintln!("a 1 px grid on a {side} px square canvas: {count} lines, {most:.1} ms at most");
+        assert!(count >= 2 * (side as usize - 1), "{count}");
+        assert!(most < 50.0 || cfg!(debug_assertions) && most < 200.0, "{most} ms");
     }
 
     /// A symmetry's copies of a stroke are its own stamps moved as the canvas is, pixel for pixel:
