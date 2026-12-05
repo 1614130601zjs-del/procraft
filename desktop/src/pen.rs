@@ -452,6 +452,19 @@ pub fn set_cursor(_icon: egui::CursorIcon) {
     wayland::set_cursor(_icon);
 }
 
+/// Whether a pen read by the app itself is over the window: it has a pointer of its own, apart
+/// from the mouse's.
+pub fn pen_near() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        wayland::near()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// What a pen read by the app itself did: where in the window it is in logical pixels, its
 /// pressure 0..1.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

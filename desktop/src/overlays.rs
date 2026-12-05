@@ -30,8 +30,6 @@ const CURSOR_FILL_MOST: usize = 256;
 const CURSOR_FILL_FAINTEST: u8 = 8;
 /// A hover fill drawn at least this strong (the brush's opacity) shows by itself.
 const CURSOR_FILL_SEEN: f32 = 0.1;
-/// The brush cursor's light edge, how wide (points): beside its line, outside it.
-const CURSOR_EDGE: f32 = 1.0;
 
 /// A passing message under the top bar; a warning stays longer.
 struct Notice {
@@ -83,6 +81,17 @@ pub struct Overlays {
     cursor_fill: Option<(Vec<u8>, usize, f32, f32)>,
     /// The stamp's picture, by what it was made from.
     cursor_fill_picture: Option<(u64, TextureHandle)>,
+    /// The outline is where the pointer hovers (not where a stroke paints), and a plugin moved it
+    /// off the pointer.
+    hovering: bool,
+    moved: bool,
+    /// Where the system's pointer may show the hovering outline this frame (the canvas, points)
+    /// and its picture's pixels a point: none, the frame draws it (see [`crate::brush_pointer`]).
+    pub pointer_room: Option<(Rect, f32)>,
+    /// The fine cross where the pointer hovers this frame, for the system's pointer to show.
+    pub cross: Option<Pos2>,
+    /// What the system's pointer shows after this frame, in place of the interface's.
+    pointer: Option<crate::brush_pointer::Look>,
 }
 
 impl Default for Overlays {
@@ -102,6 +111,11 @@ impl Default for Overlays {
             cursor_style: CursorStyle::Brush,
             cursor_fill: None,
             cursor_fill_picture: None,
+            hovering: false,
+            moved: false,
+            pointer_room: None,
+            cross: None,
+            pointer: None,
         }
     }
 }
@@ -142,6 +156,7 @@ impl Overlays {
     /// newest stamp once it has one), or away.
     pub fn cursor(&mut self, ctx: &egui::Context, session: &CanvasSession, at: Option<(f32, f32)>) {
         let ppp = ctx.pixels_per_point();
+        self.hovering = false;
         if self.cursor.is_none() && at.is_some() {
             self.cursor_shape = session.brush_outline();
         }
@@ -172,10 +187,13 @@ impl Overlays {
     /// as it is now (`info`); or away.
     pub fn hover(&mut self, session: &CanvasSession, info: &procraft_core::CanvasInfo, ppp: f32, at: Option<Pos2>) {
         // where a stroke's sample there lands, as a plugin may move it: the cursor stands where the stroke goes
+        let pointer = at;
         let at = at.map(|at| match session.cursor_point(at.x * ppp, at.y * ppp)[..] {
             [x, y] => pos2(x / ppp, y / ppp),
             _ => at,
         });
+        self.hovering = at.is_some();
+        self.moved = pointer.zip(at).is_some_and(|(p, at)| (p - at).length() * ppp > 0.25);
         match at {
             Some(at) => {
                 // the core keeps the brush's outline: asked again, it is handed back as it was
@@ -331,6 +349,11 @@ impl Overlays {
     /// The brush's outline where the pointer hovers (or the pen paints), and the stamp filling it
     /// as the brush's Hover fill says, in the paint colour `current`.
     fn draw_cursor(&mut self, ui: &Ui, current: Color32) {
+        // hovering, the system's pointer shows it where it can, following the pointer at once
+        // whatever the frames do; the frame draws what it can't
+        if self.give_pointer(ui.ctx(), current) {
+            return;
+        }
         // hovering, the brush's stamp in the colour, as strongly as it paints, under its
         // outline
         if let (Some((at, r, _)), Some((stamp, side, strength, size))) = (self.cursor, &self.cursor_fill)
@@ -367,10 +390,7 @@ impl Overlays {
             // it stands in for the system's pointer (none drawn over it)
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             // the light edge just outside the line, so the two read as one line on any colour
-            let (under, over) = match outline {
-                2 => (egui::Stroke::new(CURSOR_EDGE, Color32::from_white_alpha(0x99)), egui::Stroke::new(1.5, current)),
-                _ => (egui::Stroke::new(CURSOR_EDGE, Color32::WHITE), egui::Stroke::new(1.0, Color32::BLACK)),
-            };
+            let (under, over) = crate::brush_pointer::strokes(outline, current);
             let out = (over.width + under.width) / 2.0;
             let edges = procraft_core::outline_edges(self.cursor_shape.clone());
             for (stroke, by) in [(under, out), (over, 0.0)] {
@@ -394,6 +414,66 @@ impl Overlays {
                 }
             }
         }
+    }
+
+    /// What the system's pointer shows after this frame, if it stands in for the interface's.
+    pub fn pointer(&self) -> Option<&crate::brush_pointer::Look> {
+        self.pointer.as_ref()
+    }
+
+    /// The hovering outline, its fill and the fine cross as the system's pointer's picture, where
+    /// it has room: true if it shows them all (the frame draws none). Too big for it, or over the
+    /// interface, the frame draws the outline and fill, the pointer the fine cross where that has
+    /// room (else the frame's outline stands in for it, as it does while painting).
+    fn give_pointer(&mut self, ctx: &egui::Context, current: Color32) -> bool {
+        use crate::brush_pointer::{Fill, Look, clear_of_interface};
+        self.pointer = None;
+        let cross = self.cross.take();
+        let Some((canvas, scale)) = self.pointer_room.take() else { return false };
+        // the outline and fill where the pointer hovers (one a plugin moved off it stays the
+        // frame's)
+        let hover = self.cursor.filter(|_| self.hovering && !self.moved).and_then(|(at, r, _)| {
+            let lines = self.outline().map_or(0, |(_, _, lines)| lines);
+            let fill = self
+                .cursor_fill
+                .as_ref()
+                .filter(|(stamp, side, _, size)| r >= 2.0 && r * size >= 1.0 && stamp.len() >= side * side)
+                .map(|(stamp, side, strength, size)| Fill {
+                    stamp: stamp.clone(),
+                    side: *side,
+                    key: crate::chrome::stamp_key(stamp, *side),
+                    strength: *strength,
+                    size: *size,
+                });
+            let shape = if lines != 0 { self.cursor_shape.clone() } else { Vec::new() };
+            let look =
+                Look { shape, radius: r, turn: self.cursor_turn, lines, colour: current, fill, cross: false, scale };
+            (lines != 0 || look.fill.is_some()).then_some((at, look))
+        });
+        let shown = match hover {
+            Some((at, mut look)) => {
+                look.cross = cross.is_some();
+                if look.fits() && clear_of_interface(ctx, canvas, at, look.reach()) {
+                    self.pointer = Some(look);
+                    true
+                } else {
+                    // (the cross was given room where it was asked for)
+                    let cross = Look::cross(scale);
+                    if cross.fits() && (look.cross || clear_of_interface(ctx, canvas, at, cross.reach())) {
+                        self.pointer = Some(cross);
+                    }
+                    false
+                }
+            }
+            None => {
+                self.pointer = cross.map(|_| Look::cross(scale));
+                false
+            }
+        };
+        if self.pointer.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        shown
     }
 
     /// The notice band: it slides down from under the bar, stays a moment, and slides back.
@@ -787,6 +867,30 @@ mod tests {
         /// Whether a press at `at` is the interface's, as the window's events go by.
         fn interface_at(&self, at: Pos2) -> bool {
             self.ctx.layer_id_at(at).is_some_and(|l| l.order != egui::Order::Background)
+        }
+    }
+
+    impl Overlays {
+        /// A frame hovering `session`'s brush at `at` (points) over an 800 x 600 window, the
+        /// canvas all of it: what the system's pointer shows, and how many shapes the frame drew.
+        pub fn hover_frame(
+            &mut self,
+            ctx: &egui::Context,
+            session: &CanvasSession,
+            info: &procraft_core::CanvasInfo,
+            at: Pos2,
+        ) -> (Option<crate::brush_pointer::Look>, usize) {
+            let window = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+            let raw = RawInput { screen_rect: Some(window), ..RawInput::default() };
+            let mut look = Look::default();
+            let mut output = ctx.run_ui(raw, |ui| {
+                self.pointer_room = Some((window, 1.0));
+                self.hover(session, info, 1.0, Some(at));
+                self.show(ui, &mut look, Color32::WHITE, true);
+            });
+            let drawn = output.shapes.iter().filter(|s| !matches!(s.shape, egui::Shape::Noop)).count();
+            output.textures_delta.clear();
+            (self.pointer().cloned(), drawn)
         }
     }
 

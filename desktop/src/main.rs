@@ -10,6 +10,7 @@ mod adjustments;
 mod alert;
 mod animated_export;
 mod animation;
+mod brush_pointer;
 mod canvas_info;
 mod chrome;
 mod collapse;
@@ -420,6 +421,7 @@ fn main() {
         modifiers: winit::keyboard::ModifiersState::empty(),
         maximised_before_full_screen: false,
         window_watch: window_watch::WindowWatch::default(),
+        brush_pointer: brush_pointer::BrushPointer::default(),
         closed: false,
         leave_question: questions::LeaveQuestion::default(),
         left_unsaved: None,
@@ -508,6 +510,8 @@ struct App {
     maximised_before_full_screen: bool,
     /// Whether the window is full screen and counted as hidden, as last seen (for the log).
     window_watch: window_watch::WindowWatch,
+    /// The system's pointer showing the brush cursor while it hovers the canvas.
+    brush_pointer: brush_pointer::BrushPointer,
     /// The window was closed (the artwork open kept): the app's end needs nothing more.
     closed: bool,
     /// Whether to leave the artwork open without saving it, asked once it couldn't be saved; what
@@ -793,7 +797,10 @@ impl ApplicationHandler for App {
                     self.ui.place_canvas(session, interface);
                 }
             }
-            WindowEvent::RedrawRequested => self.frame(),
+            WindowEvent::RedrawRequested => {
+                self.frame();
+                self.show_pointer(event_loop);
+            }
             WindowEvent::DroppedFile(path) => {
                 self.dropped.push(path);
                 screen.window.request_redraw();
@@ -1208,6 +1215,14 @@ impl App {
         if let Some((then, leave)) = leave_answer {
             self.leave_answered(then, leave, &session);
         }
+    }
+
+    /// The system's pointer as the frame just drawn left it: the hovering brush cursor's picture,
+    /// or the interface's own.
+    fn show_pointer(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(screen) = &self.screen else { return };
+        let look = self.session.as_ref().and_then(|_| self.ui.hover_pointer());
+        self.brush_pointer.show(event_loop, &screen.window, screen.cursor_icon, look);
     }
 
     /// The leave question answered, asked to do `then`: leaving the artwork without saving it

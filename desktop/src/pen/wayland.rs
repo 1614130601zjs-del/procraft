@@ -99,6 +99,11 @@ pub fn take_events() -> Vec<PenEvent> {
     EVENTS.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default()
 }
 
+/// Whether a pen is over the window, its cursor set apart from the mouse's.
+pub fn near() -> bool {
+    CURSOR.lock().is_ok_and(|cursor| cursor.as_ref().is_some_and(|c| !c.near.is_empty()))
+}
+
 pub fn set_cursor(icon: egui::CursorIcon) {
     let Ok(mut cursor) = CURSOR.lock() else { return };
     let Some(cursor) = cursor.as_mut().filter(|c| c.icon != icon) else { return };

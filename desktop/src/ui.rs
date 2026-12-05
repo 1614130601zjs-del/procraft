@@ -1527,11 +1527,26 @@ impl Interface {
         input.hover_shown = painting;
         let ppp = ctx.pixels_per_point();
         let at = input.hovering().filter(|_| painting).map(|(x, y)| egui::pos2(x, y) / ppp).filter(|at| on_canvas(*at));
+        // the system's pointer shows them where it can, so they go with it at once however long a
+        // frame takes (a pen the app reads itself, on Wayland, has a pointer of its own)
+        let room = (!crate::pen::pen_near()).then(|| (self.canvas_rect, pointer_scale(ctx)));
+        self.overlays.pointer_room = room;
         self.overlays.hover(session, info, ppp, at.filter(|_| self.prefs.cursor_shown(true)));
         if let Some(at) = at.filter(|_| !self.overlays.outline_shown()) {
             ctx.set_cursor_icon(egui::CursorIcon::None);
-            hover_cross(ctx, at);
+            let reach = |scale| crate::brush_pointer::Look::cross(scale).reach();
+            match room
+                .filter(|&(canvas, scale)| crate::brush_pointer::clear_of_interface(ctx, canvas, at, reach(scale)))
+            {
+                Some(_) => self.overlays.cross = Some(at),
+                None => hover_cross(ctx, at),
+            }
         }
+    }
+
+    /// What the system's pointer shows after this frame in place of the interface's, if anything.
+    pub fn hover_pointer(&self) -> Option<&crate::brush_pointer::Look> {
+        self.overlays.pointer()
     }
 
     /// The modify button tapped: what Tap □ is set to do, as the Android app does it.
@@ -4178,6 +4193,11 @@ fn guide_lines(painter: &egui::Painter, session: &CanvasSession) {
 }
 
 /// The fine cross over the canvas at `at` (points), above all else.
+/// The system pointer's pictures' pixels a point: a Mac's are in its own points.
+fn pointer_scale(ctx: &egui::Context) -> f32 {
+    if cfg!(target_os = "macos") { ctx.zoom_factor() } else { ctx.pixels_per_point() }
+}
+
 fn hover_cross(ctx: &egui::Context, at: egui::Pos2) {
     egui::Area::new(egui::Id::unique("hover cross"))
         .order(egui::Order::Tooltip)

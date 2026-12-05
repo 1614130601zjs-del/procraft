@@ -39,6 +39,8 @@ pub struct Screen {
     pub last: bool,
     /// The system's on-screen keyboard, for a field focused by a finger or a pen.
     pub touch_keyboard: crate::touch_keyboard::TouchKeyboard,
+    /// The pointer the interface asked for in the frame drawn last.
+    pub cursor_icon: egui::CursorIcon,
     /// Whether the interface was told it is on a touch screen, for a tablet's pen that moves the
     /// mouse pointer.
     pen_touch_screen: crate::input::PenTouchScreen,
@@ -234,6 +236,7 @@ impl Screen {
             tried: 0,
             last,
             touch_keyboard: crate::touch_keyboard::TouchKeyboard::default(),
+            cursor_icon: egui::CursorIcon::Default,
             pen_touch_screen: crate::input::PenTouchScreen::default(),
             misses: crate::interface_pass::Misses::default(),
             after_frame: crate::interface_pass::AfterFrame::Fine,
@@ -423,6 +426,7 @@ impl Screen {
             output;
         // a pen read by the app itself (on Wayland) has its cursor set apart from the mouse's
         crate::pen::set_cursor(platform_output.cursor_icon);
+        self.cursor_icon = platform_output.cursor_icon;
         self.egui.handle_platform_output(&self.window, platform_output);
         let typing = self.egui.egui_ctx().text_edit_focused();
         self.touch_keyboard.frame(&self.window, typing);
