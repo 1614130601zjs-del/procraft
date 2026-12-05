@@ -7,7 +7,7 @@ use procraft_engine::geom::Vec2;
 use procraft_gpu::wgpu;
 
 use crate::tests::session;
-use crate::{CanvasSession, PenSample, PointerKind, TouchCommand};
+use crate::{CanvasSession, PenSample, PointerKind, QuickShapeKind, TouchCommand};
 
 /// The canvas's (and window's) side: the canvas fills the window, a canvas pixel to a window pixel.
 const SIDE: u32 = 1024;
@@ -645,4 +645,110 @@ fn a_save_that_fails_says_why_in_the_log() {
     assert!(failed.is_err(), "a save from a lost device worked");
     let said = heard_here();
     assert!(said.iter().any(|l| l.starts_with("saving the artwork: ") && l.contains("lost")), "{said:?}");
+}
+
+/// A circle drawn and held snaps; in Edit Shape each of its handles is dragged out, in, past the
+/// opposite end and almost onto it (an ellipse a few pixels thin), then it is kept and undone, with
+/// a dry brush, a wet one with a second, one built up by its rule and one laid in place (#510:
+/// adjusting a circle turned the whole canvas black until undone). At every frame: no GPU error,
+/// the device kept, under 1% of the window black (the paint is blue on white), and every value in
+/// the strokes' textures a number.
+#[test]
+fn a_circle_whose_handles_are_dragged_never_turns_the_canvas_black() {
+    use procraft_engine::brush::{Brush, Rendering};
+    type Wanted = Box<dyn Fn(&Brush) -> bool>;
+    let kinds: [(&str, Wanted); 4] = [
+        ("dry", Box::new(|b: &Brush| b.secondary.is_none() && !b.mixes_wet() && !b.laid_in_place())),
+        ("wet with a second", Box::new(|b: &Brush| b.mixes_wet() && b.secondary.is_some())),
+        (
+            "built up by its rule",
+            Box::new(|b: &Brush| {
+                !b.mixes_wet() && !b.laid_in_place() && matches!(b.rendering, Rendering::Gradual | Rendering::Capped)
+            }),
+        ),
+        ("laid in place", Box::new(|b: &Brush| b.laid_in_place())),
+    ];
+    // round (512, 512), 250 pixels out give or take 4, the pen's points 6 pixels apart, a little
+    // past where it began
+    let circle: Vec<(f32, f32)> = (0..=275)
+        .map(|k| {
+            let a = k as f32 * 0.024;
+            let r = 250.0 + 4.0 * (a * 5.0).sin();
+            (512.0 + r * a.cos(), 512.0 + r * a.sin())
+        })
+        .collect();
+    let black = |px: &[u8]| px.chunks(4).filter(|p| p.iter().take(3).all(|&c| c < 6)).count();
+    for (kind, wanted) in &kinds {
+        let Some(s) = session(SIDE, SIDE) else { return };
+        s.set_display_scale(2.0);
+        let at = {
+            let st = s.shared.lock();
+            st.library.iter().enumerate().find_map(|(set, entry)| {
+                let at = entry.brushes.iter().position(wanted)?;
+                Some((set as u32, at as u32))
+            })
+        };
+        let (set, index) = at.unwrap_or_else(|| panic!("no {kind} brush in the library"));
+        assert!(s.select_brush(set, index));
+        crate::big_pictures::wait_for_big_pictures(std::time::Duration::from_secs(60));
+        s.set_brush_size(0.3);
+        s.set_color(0.2, 0.4, 0.8);
+        let gpu = s.shared.lock().gpu.clone().unwrap();
+        let mut w = Window::new(&s);
+        let look = |w: &Window, when: &str| {
+            assert_eq!(gpu.errors(), 0, "{kind}, {when}: GPU errors");
+            assert!(!gpu.is_lost(), "{kind}, {when}: the device lost");
+            let shown = w.shown(&s);
+            let dark = black(&shown);
+            assert!(dark * 100 < shown.len() / 4, "{kind}, {when}: {dark} of the window's pixels black");
+            let floats = {
+                let st = s.shared.lock();
+                st.canvas.as_ref().unwrap().stroke_floats(&gpu).unwrap()
+            };
+            for (k, f) in floats.iter().enumerate() {
+                let bad = f.iter().filter(|v| !v.is_finite()).count();
+                assert_eq!(bad, 0, "{kind}, {when}: {bad} values not numbers or infinite in stroke texture {k}");
+            }
+        };
+        w.frame(&s);
+        let (mut t, asked) = draw(&s, &mut w, 1, &circle, 1000.0, true);
+        assert!(asked.contains(&TouchCommand::ShapeSnapped), "{kind}: the circle didn't snap ({asked:?})");
+        let info = s.quickshape_info().expect("the shape open after the lift");
+        if info.choices.contains(&QuickShapeKind::Circle) {
+            s.quickshape_choose(QuickShapeKind::Circle);
+        }
+        s.set_shape_editing(true);
+        w.settle(&s);
+        look(&w, "snapped");
+        let kept = s.quickshape_info().expect("the shape edited");
+        assert!(
+            matches!(kept.kind, QuickShapeKind::Circle | QuickShapeKind::Ellipse),
+            "{kind}: snapped to {:?}",
+            kept.kind
+        );
+        // each handle by the pen: out, in, past the opposite end, and almost onto it
+        for (index, by) in
+            [(0, (120.0, 0.0)), (1, (0.0, -150.0)), (2, (-40.0, 30.0)), (3, (0.0, -900.0)), (0, (-700.0, 0.0))]
+        {
+            let info = s.quickshape_info().expect("the shape edited");
+            let (hx, hy) = (info.handles[2 * index], info.handles[2 * index + 1]);
+            s.touch_down(8, PointerKind::Stylus, pen(hx, hy, t));
+            for k in 1..=10 {
+                let f = k as f32 / 10.0;
+                s.touch_move(8, pen(hx + by.0 * f, hy + by.1 * f, t + f64::from(k) * 16.0));
+                w.frame(&s);
+                look(&w, &format!("handle {index} dragged by {by:?}, move {k}"));
+            }
+            s.touch_up(8, pen(hx + by.0, hy + by.1, t + 180.0));
+            w.settle(&s);
+            look(&w, &format!("handle {index} let go"));
+            t += 300.0;
+        }
+        tap(&s, &mut w, 40.0, 1000.0, t);
+        w.settle(&s);
+        look(&w, "kept");
+        s.undo();
+        w.settle(&s);
+        look(&w, "undone");
+    }
 }
