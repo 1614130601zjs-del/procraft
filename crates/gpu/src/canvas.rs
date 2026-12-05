@@ -1332,10 +1332,23 @@ struct RuleBinds {
     uniforms: wgpu::Buffer,
     stamps: wgpu::Buffer,
     target: wgpu::TextureView,
-    out: wgpu::Buffer,
+    out: RulePartOut,
     /// A carried part's full floats (see [`Carried`]).
     carried: Option<wgpu::TextureView>,
 }
+
+/// Where a rule pass writes its part (see [`crate::RuleOut`]): a buffer, or a storage texture of
+/// half floats and, for a carried part, one of its full floats' bits.
+#[derive(Clone, PartialEq)]
+enum RulePartOut {
+    Buffer(wgpu::Buffer),
+    Images(wgpu::TextureView, Option<wgpu::TextureView>),
+}
+
+/// Where the rule passes write a part on a GPU they write storage textures on (see
+/// [`crate::RuleOut::Images`]): its half floats, and a carried part's full floats' bits.
+const RULE_IMAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const RULE_CARRIED_IMAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Uint;
 
 /// The most lists of the rule's tiles kept between renders (see [`RuleLists`]).
 const RULE_LISTS_KEPT: usize = 8;
@@ -3709,6 +3722,8 @@ pub(crate) struct Abilities {
     pub(crate) computes: bool,
     /// The carried rule pass laid wrong, as a test asks (see [`CarryFault::Miscompiled`]).
     pub(crate) miscompiled_carry: bool,
+    /// Where the rule passes write a part (see [`crate::RuleOut`]).
+    pub(crate) rule_out: crate::RuleOut,
 }
 
 impl Abilities {
@@ -3719,6 +3734,7 @@ impl Abilities {
             liquify_format: if floats { liquify_format(gpu) } else { None },
             computes: gpu.computes(),
             miscompiled_carry: gpu.carry_fault() == CarryFault::Miscompiled,
+            rule_out: gpu.rule_out(),
         }
     }
 }
@@ -3734,6 +3750,8 @@ pub(crate) struct ComputePipelines {
     /// rule's and the part's full floats. One for each rule, as `stamp_rule`.
     stamp_rule_carried: [wgpu::ComputePipeline; 2],
     rule_carry_layout: wgpu::BindGroupLayout,
+    /// Where the rule passes write a part: a buffer, or storage textures (see [`crate::RuleOut`]).
+    rule_out: crate::RuleOut,
     smudge_layout: wgpu::BindGroupLayout,
     smudge_carry: wgpu::ComputePipeline,
     smudge_dull: wgpu::ComputePipeline,
@@ -3873,6 +3891,12 @@ pub struct Canvas {
     stroke_view: wgpu::TextureView,
     /// Where the open stroke's tip is drawn (see [`Canvas::set_tip`]), and what it covered.
     tip: Option<IRect>,
+    /// The stamps of the tip drawn there, and of its second's (see [`Canvas::tip_stays`]).
+    tip_shown: Vec<Stamp>,
+    second_tip_shown: Vec<Stamp>,
+    /// Whether a render laid that tip only in part, past the work the tips are given (see
+    /// [`Canvas::tips_within`]): it doesn't stay, the next frame's is laid anew.
+    tip_cut: bool,
     tip_backup: Option<wgpu::Texture>,
     /// The same in a dual brush's second (see [`Canvas::set_dual_tip`]); where a stroke painting
     /// in place keeps what its tip writes (see [`Canvas::set_in_place_tip`]), and where its tip's
@@ -3895,6 +3919,11 @@ pub struct Canvas {
     /// Where stamps laid by their stroke's rule go before their part of the stroke takes them
     /// (see [`Canvas::lay_by_rule`]), made when first wanted.
     rule_out: Option<wgpu::Buffer>,
+    /// Where they go in place of `rule_out` on a GPU whose rule passes write storage textures (see
+    /// [`crate::RuleOut::Images`]): their half floats, made when first wanted; and a carried
+    /// part's full floats in place of `carry_out`'s.
+    rule_image: Option<(wgpu::Texture, wgpu::TextureView)>,
+    carry_image: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// A dual brush's parts laid by their rule, carried from lot to lot (see [`Carried`]): its
     /// stroke's and its second's.
     carried: [Carried; 2],
@@ -4553,6 +4582,9 @@ impl Canvas {
             stroke: stroke_texture,
             stroke_view,
             tip: None,
+            tip_shown: Vec::new(),
+            second_tip_shown: Vec::new(),
+            tip_cut: false,
             tip_backup: None,
             second_tip: None,
             second_tip_backup: None,
@@ -4565,6 +4597,8 @@ impl Canvas {
             waited_for_gpu: false,
             tip_stamps: (0, 0),
             rule_out: None,
+            rule_image: None,
+            carry_image: None,
             carried: Default::default(),
             carry_out: None,
             carry_refused: false,
@@ -4895,6 +4929,7 @@ impl Canvas {
             self.second_stroke.let_go();
             // and its parts' full floats (see `Carried`)
             self.carry_out = None;
+            self.carry_image = None;
             for carried in &mut self.carried {
                 carried.forget();
                 carried.texture = None;
@@ -4961,8 +4996,18 @@ impl Canvas {
         let outs = [self.rule_out.as_ref(), self.carry_out.as_ref()];
         let uploads: u64 =
             self.uploads.kept.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(b, _)| b.size()).sum();
+        // (or the storage textures written in their place)
+        let images: u64 = [&self.rule_image, &self.carry_image]
+            .into_iter()
+            .flatten()
+            .map(|(t, _)| {
+                let texel = t.format().block_copy_size(None).unwrap_or(8);
+                u64::from(t.width()) * u64::from(t.height()) * u64::from(texel)
+            })
+            .sum();
         self.rule_list_bytes()
             + buffers.into_iter().chain(outs.into_iter().flatten()).map(wgpu::Buffer::size).sum::<u64>()
+            + images
             + uploads
     }
 
@@ -5433,6 +5478,10 @@ impl Canvas {
 
     /// Draws more of the open stroke's second.
     pub fn add_second_stamps(&mut self, stamps: &[Stamp]) {
+        // (none: the tip stays, see `set_tip`)
+        if stamps.is_empty() {
+            return;
+        }
         self.untip();
         self.push_stamps_to(stamps, false, true);
         keep_laid(&mut self.laid_second, stamps);
@@ -5560,6 +5609,10 @@ impl Canvas {
 
     /// Draws more of the open stroke.
     pub fn add_stamps(&mut self, stamps: &[Stamp]) {
+        // (none: the tip stays, see `set_tip`)
+        if stamps.is_empty() {
+            return;
+        }
         self.untip();
         self.push_stamps(stamps, false);
         keep_laid(&mut self.laid, stamps);
@@ -5668,12 +5721,18 @@ impl Canvas {
     }
 
     /// The open stroke's tip, drawn over it until the next stamps or tip: its last stamps as
-    /// they'd be drawn were it to end now.
+    /// they'd be drawn were it to end now. The tip drawn already, with no stamps since, stays:
+    /// laid again (by rule, from what was under it) each frame the pen was held still, a glaze's
+    /// long tip kept a slow GPU as busy as a moving stroke did.
     pub fn set_tip(&mut self, stamps: &[Stamp]) {
+        if self.tip_stays(stamps, &[]) {
+            return;
+        }
         self.untip();
         if !self.shows_tip() || stamps.is_empty() {
             return;
         }
+        self.note_tip(stamps, &[]);
         let at = self.ops.len();
         // (measured, it counts where the stroke reaches, as drawn)
         let bounds = self.push_stamps(stamps, false);
@@ -5682,6 +5741,28 @@ impl Canvas {
         }
         self.ops.insert(at, Op::SaveTip(bounds));
         self.tip = Some(bounds);
+    }
+
+    /// Whether the tip drawn already (a dual brush's, or one laid in place, with its second's) is
+    /// `stamps` and `second`, with no stamps since: it stays (see [`Canvas::set_tip`]). Not one
+    /// laid in part (see [`Canvas::tips_within`]), nor while the stroke's own work is still laid
+    /// over the renders after: laid anew, it would be laid as far as that work then is.
+    fn tip_stays(&self, stamps: &[Stamp], second: &[Stamp]) -> bool {
+        (self.tip.is_some() || self.second_tip.is_some() || self.in_place_tip.is_some())
+            && !self.tip_cut
+            && !self.catching_up
+            && !self.relaying
+            && self.tip_shown == stamps
+            && self.second_tip_shown == second
+    }
+
+    /// Notes `stamps` and `second` as the tip about to be drawn (see [`Canvas::tip_stays`]).
+    fn note_tip(&mut self, stamps: &[Stamp], second: &[Stamp]) {
+        self.tip_cut = false;
+        self.tip_shown.clear();
+        self.tip_shown.extend_from_slice(stamps);
+        self.second_tip_shown.clear();
+        self.second_tip_shown.extend_from_slice(second);
     }
 
     /// Whether the open stroke can show a dual brush's tip (see [`Canvas::set_dual_tip`]): one with
@@ -5715,10 +5796,16 @@ impl Canvas {
     /// input back (motion filtering's 30%, 162 ms). Not where what it writes can't be kept (past
     /// the memory marks may take, or with a symmetry's copies): it shows as far as it is laid.
     pub fn set_in_place_tip(&mut self, stamps: &[Stamp], second: &[Stamp]) {
+        // (held still, it stays: see `set_tip`; not one whose layer couldn't be kept, which isn't laid)
+        let kept = self.active.is_some_and(|a| self.keeps_in_place_tip(a.layer));
+        if self.shows_in_place_tip() && kept && self.tip_stays(stamps, second) {
+            return;
+        }
         self.untip();
         if !self.shows_in_place_tip() {
             return;
         }
+        self.note_tip(stamps, second);
         let full = self.full();
         // where the stamps just queued may write, laid in place or put together with the paint
         let queued_writes = |ops: &[Op], at: usize| match ops.get(at..) {
@@ -5752,10 +5839,15 @@ impl Canvas {
     /// or tip. Without it the stroke showed only what its smoothing had settled, as far behind the
     /// pen as that holds the input back (motion filtering's 30%, 162 ms).
     pub fn set_dual_tip(&mut self, stamps: &[Stamp], second: &[Stamp]) {
+        // (held still, it stays: see `set_tip`)
+        if self.shows_dual_tip() && self.tip_stays(stamps, second) {
+            return;
+        }
         self.untip();
         if !self.shows_dual_tip() {
             return;
         }
+        self.note_tip(stamps, second);
         for (stamps, second) in [(stamps, false), (second, true)] {
             if stamps.is_empty() {
                 continue;
@@ -9162,15 +9254,8 @@ impl Canvas {
                     // so, in fragment passes (see `fragments`)
                     let in_fragments = self.pipelines.fragments.is_some();
                     let rule = by_rule(style.rendering).filter(|_| self.pipelines.compute.is_some());
-                    if rule.is_some() && count > 0 && self.rule_out.is_none() {
-                        self.rule_out = self.made_or_told(device, |device| {
-                            device.create_buffer(&wgpu::BufferDescriptor {
-                                label: Some("stamp rule"),
-                                size: u64::from(RULE_PART * RULE_PART) * 8,
-                                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                                mapped_at_creation: false,
-                            })
-                        });
+                    if rule.is_some() && count > 0 {
+                        self.rule_out_made(gpu);
                     }
                     // painting an adjustment on, the mask under them kept first, to undo the stroke
                     if pencil && !second {
@@ -12990,11 +13075,22 @@ impl Canvas {
             carried.used |= made;
             made.then_some(part)
         });
-        let out = match carry {
-            Some(_) => self.carry_out.clone(),
-            None => self.rule_out.clone(),
+        let images = compute.rule_out == crate::RuleOut::Images;
+        // (on a GPU whose rule passes write storage textures, its half floats and a carried part's
+        // full floats each in a texture of its own)
+        let out = match (carry, images) {
+            (Some(_), false) => self.carry_out.clone().map(RulePartOut::Buffer),
+            (None, false) => self.rule_out.clone().map(RulePartOut::Buffer),
+            (Some(_), true) => self
+                .rule_image
+                .as_ref()
+                .zip(self.carry_image.as_ref())
+                .map(|((_, half), (_, full))| RulePartOut::Images(half.clone(), Some(full.clone()))),
+            (None, true) => self.rule_image.as_ref().map(|(_, half)| RulePartOut::Images(half.clone(), None)),
         };
         let Some(out) = out else { return };
+        let out_textures =
+            (self.rule_image.as_ref().map(|(t, _)| t.clone()), self.carry_image.as_ref().map(|(t, _)| t.clone()));
         let carried = carry.and_then(|part| self.carried.get(part)).and_then(|c| c.texture.clone());
         let limits = gpu.device.limits();
         let room = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) / 4;
@@ -13053,10 +13149,32 @@ impl Canvas {
                     pass.dispatch_workgroups(rect.width().div_ceil(RULE_TILE), rect.height().div_ceil(RULE_TILE), 1);
                     drop(pass);
                     self.dispatched.fetch_add(1, Ordering::Relaxed);
+                    let size = extent(rect.width(), rect.height());
+                    let RulePartOut::Buffer(out) = &out else {
+                        // the part's textures copied on the GPU, its half floats and a carried
+                        // part's full floats
+                        if let (Some(half), _) = &out_textures {
+                            gpu.copy_texture_to_texture(
+                                encoder,
+                                copy_at(half, 0, 0),
+                                copy_at(texture, rect.x0, rect.y0),
+                                size,
+                            );
+                        }
+                        if let (Some((carried, _)), (_, Some(full))) = (&carried, &out_textures) {
+                            gpu.copy_texture_to_texture(
+                                encoder,
+                                copy_at(full, 0, 0),
+                                copy_at(carried, rect.x0, rect.y0),
+                                size,
+                            );
+                        }
+                        continue;
+                    };
                     gpu.copy_buffer_to_texture(
                         encoder,
                         wgpu::TexelCopyBufferInfo {
-                            buffer: &out,
+                            buffer: out,
                             layout: wgpu::TexelCopyBufferLayout {
                                 offset: 0,
                                 bytes_per_row: Some(RULE_PART * 8),
@@ -13064,13 +13182,13 @@ impl Canvas {
                             },
                         },
                         copy_at(texture, rect.x0, rect.y0),
-                        extent(rect.width(), rect.height()),
+                        size,
                     );
                     if let Some((carried, _)) = &carried {
                         gpu.copy_buffer_to_texture(
                             encoder,
                             wgpu::TexelCopyBufferInfo {
-                                buffer: &out,
+                                buffer: out,
                                 layout: wgpu::TexelCopyBufferLayout {
                                     offset: u64::from(RULE_PART * RULE_PART) * 8,
                                     bytes_per_row: Some(RULE_PART * 16),
@@ -13094,10 +13212,15 @@ impl Canvas {
         let device = &gpu.device;
         // its half floats and then its full floats, a part of the canvas at a time
         let size = u64::from(RULE_PART * RULE_PART) * 24;
-        if device.limits().max_storage_buffer_binding_size < size {
+        let images = self.rule_images();
+        if images {
+            self.rule_out_made(gpu);
+            if self.carry_image.is_none() {
+                self.carry_image = self.rule_image_made(gpu, "stamp rule carried", RULE_CARRIED_IMAGE_FORMAT);
+            }
+        } else if device.limits().max_storage_buffer_binding_size < size {
             return false;
-        }
-        if self.carry_out.is_none() {
+        } else if self.carry_out.is_none() {
             self.carry_out = self.made_or_told(device, |device| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("stamp rule carried"),
@@ -13135,7 +13258,61 @@ impl Canvas {
                 carried.begin_lot();
             }
         }
-        self.carry_out.is_some() && self.carried.get(part).is_some_and(|c| c.texture.is_some())
+        let out = match images {
+            true => self.rule_image.is_some() && self.carry_image.is_some(),
+            false => self.carry_out.is_some(),
+        };
+        out && self.carried.get(part).is_some_and(|c| c.texture.is_some())
+    }
+
+    /// Whether the rule passes write storage textures here (see [`crate::RuleOut`]).
+    fn rule_images(&self) -> bool {
+        self.pipelines.compute.as_ref().is_some_and(|c| c.rule_out == crate::RuleOut::Images)
+    }
+
+    /// Makes where the rule passes write a part, if it isn't made (see [`Canvas::lay_by_rule`]): a
+    /// buffer, or where they write storage textures, the texture of its half floats.
+    fn rule_out_made(&mut self, gpu: &Gpu) {
+        if self.rule_images() {
+            if self.rule_image.is_none() {
+                self.rule_image = self.rule_image_made(gpu, "stamp rule", RULE_IMAGE_FORMAT);
+            }
+            return;
+        }
+        if self.rule_out.is_none() {
+            self.rule_out = self.made_or_told(&gpu.device, |device| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("stamp rule"),
+                    size: u64::from(RULE_PART * RULE_PART) * 8,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                })
+            });
+        }
+    }
+
+    /// A storage texture of `format` a part a side, that the rule passes write and its parts are
+    /// copied from (see [`crate::RuleOut::Images`]); none if it couldn't be made, said once.
+    fn rule_image_made(
+        &mut self,
+        gpu: &Gpu,
+        label: &str,
+        format: wgpu::TextureFormat,
+    ) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+        self.made_or_told(&gpu.device, |_| {
+            let texture = gpu.texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent(RULE_PART, RULE_PART),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            (texture, view)
+        })
     }
 
     /// A stroke ends (into its layer, or cancelled): no full floats are its parts' own any more. What
@@ -13155,6 +13332,7 @@ impl Canvas {
         }
         if self.carried.iter().all(|c| c.texture.is_none()) {
             self.carry_out = None;
+            self.carry_image = None;
         }
         if gone {
             self.rule_lists.unbind_carried();
@@ -13172,6 +13350,7 @@ impl Canvas {
             carried.texture = None;
         }
         self.carry_out = None;
+        self.carry_image = None;
         self.rule_lists.unbind_carried();
     }
 
@@ -13233,11 +13412,23 @@ impl Canvas {
             },
             wgpu::BindGroupEntry { binding: 2, resource: list.buffer.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&binds.target) },
-            wgpu::BindGroupEntry { binding: 4, resource: binds.out.as_entire_binding() },
         ];
         // (a part carried: its full floats)
         if let Some(view) = &binds.carried {
             entries.push(wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view) });
+        }
+        // where the part goes (see `RulePartOut`)
+        match &binds.out {
+            RulePartOut::Buffer(out) => {
+                entries.push(wgpu::BindGroupEntry { binding: 4, resource: out.as_entire_binding() })
+            }
+            RulePartOut::Images(half, full) => {
+                entries.push(wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(half) });
+                if let Some(full) = full {
+                    entries
+                        .push(wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(full) });
+                }
+            }
         }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("stamp rule"),
@@ -16128,12 +16319,7 @@ impl Pipelines {
                 read_storage(1),
                 read_storage(2),
                 compute_texture(3),
-                storage(4),
             ];
-            let rule_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("stamp rule"),
-                entries: &rule_entries,
-            });
             // (a part carried: its full floats besides)
             let carried = wgpu::BindGroupLayoutEntry {
                 binding: 5,
@@ -16145,10 +16331,32 @@ impl Pipelines {
                 },
                 count: None,
             };
-            let rule_carry_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("stamp rule carried"),
-                entries: &[rule_entries.as_slice(), &[carried]].concat(),
-            });
+            // where the part goes: a buffer, or storage textures (see `crate::RuleOut`)
+            let image = |binding, format| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            };
+            let rule_layouts = |out| {
+                let (plain, carry) = match out {
+                    crate::RuleOut::Buffer => (vec![storage(4)], vec![storage(4), carried]),
+                    crate::RuleOut::Images => (
+                        vec![image(6, RULE_IMAGE_FORMAT)],
+                        vec![carried, image(6, RULE_IMAGE_FORMAT), image(7, RULE_CARRIED_IMAGE_FORMAT)],
+                    ),
+                };
+                [("stamp rule", plain), ("stamp rule carried", carry)].map(|(label, more)| {
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some(label),
+                        entries: &[rule_entries.as_slice(), &more].concat(),
+                    })
+                })
+            };
             let rule_source = concat!(
                 include_str!("shaders/blend.wgsl"),
                 include_str!("shaders/stamp.wgsl"),
@@ -16178,15 +16386,44 @@ impl Pipelines {
                     )
                 })
             };
-            let plain_groups = layout("stamp rule", &[Some(&rule_layout), Some(&brush_layout)]);
-            let stamp_rule = rule_passes("stamp rule", &plain_groups, "cs_stamp_rule");
-            let carry_groups = layout("stamp rule carried", &[Some(&rule_carry_layout), Some(&brush_layout)]);
-            let stamp_rule_carried = rule_passes("stamp rule carried", &carry_groups, "cs_stamp_rule_carried");
+            let rule_set = |out| {
+                let [rule_layout, rule_carry_layout] = rule_layouts(out);
+                let (plain_entry, carry_entry) = match out {
+                    crate::RuleOut::Buffer => ("cs_stamp_rule", "cs_stamp_rule_carried"),
+                    crate::RuleOut::Images => ("cs_stamp_rule_image", "cs_stamp_rule_carried_image"),
+                };
+                let plain_groups = layout("stamp rule", &[Some(&rule_layout), Some(&brush_layout)]);
+                let stamp_rule = rule_passes("stamp rule", &plain_groups, plain_entry);
+                let carry_groups = layout("stamp rule carried", &[Some(&rule_carry_layout), Some(&brush_layout)]);
+                let stamp_rule_carried = rule_passes("stamp rule carried", &carry_groups, carry_entry);
+                (out, rule_layout, stamp_rule, rule_carry_layout, stamp_rule_carried)
+            };
+            // storage textures where they are wanted (OpenGL), unless their passes can't be made
+            // there: then the buffer, as elsewhere
+            let rules = match abilities.rule_out {
+                crate::RuleOut::Images => {
+                    let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+                    let made = rule_set(crate::RuleOut::Images);
+                    match pollster::block_on(internal.pop()).or(pollster::block_on(invalid.pop())) {
+                        None => made,
+                        Some(e) => {
+                            log::warn!(
+                                "the rule passes writing storage textures couldn't be made on this GPU ({e}): they                                  write a buffer, copied into strokes through the driver"
+                            );
+                            rule_set(crate::RuleOut::Buffer)
+                        }
+                    }
+                }
+                crate::RuleOut::Buffer => rule_set(crate::RuleOut::Buffer),
+            };
+            let (rule_out, rule_layout, stamp_rule, rule_carry_layout, stamp_rule_carried) = rules;
             ComputePipelines {
                 stamp_rule,
                 rule_layout,
                 stamp_rule_carried,
                 rule_carry_layout,
+                rule_out,
                 smudge_layout,
                 smudge_carry,
                 smudge_dull,
@@ -16793,6 +17030,10 @@ impl Canvas {
                 op => op,
             })
             .collect();
+        // (a tip laid in part, or one laid in place not laid, doesn't stay: see `tip_stays`)
+        if cut || !in_place_on {
+            self.tip_cut = true;
+        }
         // a tip laid in place keeps what is left of it writes: its second's stamps just before it,
         // its own just after
         for k in 0..ops.len() {
@@ -20614,5 +20855,276 @@ mod tests {
         assert!(preview.windows(2).all(|w| w[0] != w[1]));
         // the next frame's input, the next pass
         assert_ne!(wet_pass(15.0, false), wet_pass(18.0, false));
+    }
+
+    /// A dry glaze's stroke (built up gradually, 39 pixels across, as on a tablet whose frames of
+    /// it held the canvas a quarter to most of a second: `per` stamps a frame for 24 frames on a
+    /// 2048 square canvas), its rule passes writing where `out` says: the median frame's time in
+    /// its render (on OpenGL the driver's work is done in it) and with the GPU waited for, the
+    /// whole stroke's with its end, ms; and the layer after.
+    fn glaze_frames(out: crate::RuleOut, per: usize) -> Option<([f64; 3], Vec<u8>)> {
+        use procraft_engine::geom::Vec2;
+        use std::time::Instant;
+        let gpu = Gpu::headless().ok()?;
+        gpu.emulate_rule_out(Some(out));
+        let side = 2048;
+        let mut doc = procraft_engine::document::Document::new(side, side);
+        let mut canvas = Canvas::new(&gpu, &doc).ok()?;
+        assert_eq!(canvas.pipelines.compute.as_ref().map(|c| c.rule_out), Some(out));
+        let id = doc.current();
+        let style =
+            StrokeStyle { rendering: Rendering::Gradual, ..StrokeStyle::new(StrokeTool::Paint, [0.2, 0.3, 0.8], 1.0) };
+        let stamp = |k: usize| {
+            let t = k as f32 * 2.0;
+            let x = 120.0 + t % 1800.0;
+            let y = 150.0 + (t / 1800.0).floor() * 160.0 + (t * 0.01).sin() * 60.0;
+            Stamp { time_ms: k as f64, distance: t, ..Stamp::round(Vec2::new(x, y), 19.5, 0.35) }
+        };
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let (mut render, mut whole) = (Vec::new(), Vec::new());
+        canvas.begin_stroke(id, style);
+        let begun = Instant::now();
+        for f in 0..24 {
+            let lot: Vec<Stamp> = (f * per..(f + 1) * per).map(stamp).collect();
+            let t = Instant::now();
+            canvas.add_stamps(&lot);
+            canvas.render(&gpu, &mut doc, None);
+            render.push(ms(t));
+            gpu.flush();
+            whole.push(ms(t));
+        }
+        canvas.end_stroke();
+        // (and what a render held back for the next)
+        for _ in 0..100 {
+            canvas.render(&gpu, &mut doc, None);
+            if canvas.ops.is_empty() {
+                break;
+            }
+        }
+        gpu.flush();
+        let all = ms(begun);
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        Some(([median(render), median(whole), all], canvas.read_layer(&gpu, id).ok()?))
+    }
+
+    /// On OpenGL (ES) the rule passes write a part into storage textures, copied into the stroke as
+    /// textures, not into a buffer copied into it through a pixel buffer: a Mali-G68's driver
+    /// made the CPU wait on that copy, and a glaze's frames held the canvas 0.2 to 0.8 s (2 s once)
+    /// there. Both ways lay the same pixels, on any GPU (and a dual brush's carried part as the
+    /// plain pass lays it); and on OpenGL the stroke through textures takes no longer than through
+    /// the buffer, and on an Android tablet's OpenGL ES at most 0.92 of its time. At 20 stamps a
+    /// frame (a fast stroke's): a Legion's Adreno 750 81 to 90 ms against 119 to 135, 0.12 ms a
+    /// render against 0.37 to 0.52 (Vulkan, which keeps the buffer, 46 to 48 either way); its
+    /// screen off, 98 to 127 against 122 to 153 (0.73 to 0.88 of it), the renders 0.16 to 0.93 of
+    /// theirs; an RTX 5060's OpenGL 4.6 (`WGPU_BACKEND=gl`), whose driver doesn't wait so, 35 to 40
+    /// against 44 to 47.
+    #[test]
+    fn a_glaze_s_parts_go_into_the_stroke_as_textures_on_opengl() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        // (an OpenGL ES without two storage textures in a stage writes the buffer still)
+        let gl = gpu.rule_out() == crate::RuleOut::Images;
+        assert!(gpu.is_gl() || !gl, "storage textures off OpenGL");
+        drop(gpu);
+        let per = std::env::var("GLAZE_STAMPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let Some((before, buffer_layer)) = glaze_frames(crate::RuleOut::Buffer, per) else { return };
+        let Some((after, image_layer)) = glaze_frames(crate::RuleOut::Images, per) else { return };
+        println!(
+            "glaze, {per} stamps a frame, gl {gl}: through a buffer {:.2} ms a frame in its render, {:.2} with the \
+             GPU, {:.0} ms the stroke; through textures {:.2}, {:.2}, {:.0}",
+            before[0], before[1], before[2], after[0], after[1], after[2]
+        );
+        let apart = buffer_layer.iter().zip(&image_layer).filter(|(a, b)| a.abs_diff(**b) > 1).count();
+        assert_eq!((buffer_layer.len(), apart), (image_layer.len(), 0));
+        assert!(image_layer.iter().skip(3).step_by(4).any(|&a| a > 0), "the glaze laid nothing");
+        // a dual brush's part carried through textures, as the plain pass lays it
+        let Ok(gpu) = Gpu::headless() else { return };
+        gpu.emulate_rule_out(Some(crate::RuleOut::Images));
+        assert!(gpu.check_carry(), "the carried pass through textures lays otherwise than the plain one");
+        if gl {
+            assert!(after[2] <= before[2], "through textures {after:?} against a buffer {before:?}");
+        }
+        if gl && cfg!(target_os = "android") {
+            assert!(after[2] <= before[2] * 0.92, "through textures {after:?} against a buffer {before:?}");
+        }
+    }
+
+    /// A dry glaze's stroke shown with its tip as a tablet draws it (`per` stamps a frame for 24
+    /// frames, a tip of `tip` stamps ahead of them; 39 pixels across on a 2048 square canvas), then
+    /// `still` frames of the pen held still (no new stamps, the same tip): the median moving frame's
+    /// time in its render and with the GPU waited for, the median still frame's, ms; the renders'
+    /// waits for the rule's lists; and the layer after.
+    fn glaze_tip_frames(per: usize, tip: usize, still: usize) -> Option<([f64; 4], u64, Vec<u8>)> {
+        use procraft_engine::geom::Vec2;
+        use std::time::Instant;
+        let gpu = Gpu::headless().ok()?;
+        let side = 2048;
+        let mut doc = procraft_engine::document::Document::new(side, side);
+        let mut canvas = Canvas::new(&gpu, &doc).ok()?;
+        let id = doc.current();
+        let style =
+            StrokeStyle { rendering: Rendering::Gradual, ..StrokeStyle::new(StrokeTool::Paint, [0.2, 0.3, 0.8], 1.0) };
+        let stamp = |k: usize| {
+            let t = k as f32 * 2.0;
+            let x = 120.0 + t % 1800.0;
+            let y = 150.0 + (t / 1800.0).floor() * 160.0 + (t * 0.01).sin() * 60.0;
+            Stamp { time_ms: k as f64, distance: t, ..Stamp::round(Vec2::new(x, y), 19.5, 0.35) }
+        };
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        let (mut render, mut whole, mut held, mut held_whole) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        canvas.begin_stroke(id, style);
+        assert!(canvas.shows_tip());
+        for f in 0..24 {
+            let kept: Vec<Stamp> = (f * per..(f + 1) * per).map(stamp).collect();
+            // (tapered to its end, as were the stroke to end there)
+            let ahead: Vec<Stamp> = ((f + 1) * per..(f + 1) * per + tip)
+                .map(|k| {
+                    let left = ((f + 1) * per + tip - k) as f32 / tip.max(1) as f32;
+                    Stamp { radius: stamp(k).radius * left.min(1.0), ..stamp(k) }
+                })
+                .collect();
+            let t = Instant::now();
+            canvas.add_stamps(&kept);
+            canvas.set_tip(&ahead);
+            canvas.render(&gpu, &mut doc, None);
+            render.push(ms(t));
+            gpu.flush();
+            whole.push(ms(t));
+            if f == 23 {
+                for _ in 0..still {
+                    let t = Instant::now();
+                    canvas.add_stamps(&[]);
+                    canvas.set_tip(&ahead);
+                    canvas.render(&gpu, &mut doc, None);
+                    held.push(ms(t));
+                    gpu.flush();
+                    held_whole.push(ms(t));
+                }
+            }
+        }
+        canvas.end_stroke();
+        for _ in 0..100 {
+            canvas.render(&gpu, &mut doc, None);
+            if canvas.ops.is_empty() {
+                break;
+            }
+        }
+        gpu.flush();
+        let waits = canvas.rule_lists_held().0;
+        let times = [median(render), median(whole), median(held), median(held_whole)];
+        Some((times, waits, canvas.read_layer(&gpu, id).ok()?))
+    }
+
+    /// A glaze's tip, the pen held still (no new stamps, the same tip), isn't laid again by rule:
+    /// it is still there. On OpenGL ES each frame laid it again from what was under it, a long tip
+    /// (as smoothing holds the pen's path back) many times a frame's new stamps, so held still a
+    /// slow GPU's frames took as long as moving ones. And the rule's lists are never waited for in
+    /// such a stroke. Held still, 20 stamps a frame and a tip of 120, with the GPU: a Legion's
+    /// Adreno 750 (screen off) on OpenGL ES 1.65 to 1.69 ms against 2.61 to 2.78 moving, now 0.11,
+    /// on Vulkan 2.90 against 2.82, now 1.03 against 2.91; an RTX 5060's OpenGL 4.6 1.13 against
+    /// 1.43, now 0.20 against 1.94 (Vulkan 0.07 against 0.57). Moving, a render's own time (the
+    /// queue's writes staged in it) was a third of a frame's on the Adreno's OpenGL ES, three
+    /// quarters on the RTX's OpenGL.
+    #[test]
+    fn a_glaze_s_tip_held_still_isnt_laid_again() {
+        let (per, tip) = (20, 120);
+        let Some((moved, waits, still_layer)) = glaze_tip_frames(per, tip, 8) else { return };
+        let Some((_, _, layer)) = glaze_tip_frames(per, tip, 0) else { return };
+        println!(
+            "glaze, {per} stamps a frame with a tip of {tip}: a moving frame {:.2} ms in its render, {:.2} with the \
+             GPU; held still {:.2}, {:.2}; {waits} waits for the rule's lists",
+            moved[0], moved[1], moved[2], moved[3]
+        );
+        let apart = layer.iter().zip(&still_layer).filter(|(a, b)| a.abs_diff(**b) > 1).count();
+        assert_eq!((layer.len(), apart), (still_layer.len(), 0), "held still, the stroke ends otherwise");
+        assert!(layer.iter().skip(3).step_by(4).any(|&a| a > 0), "the glaze laid nothing");
+        assert_eq!(waits, 0, "a glaze's renders waited for the rule's lists");
+        assert!(moved[3] <= moved[1] * 0.45 + 0.1, "held still {moved:?}");
+    }
+
+    /// A dual brush's stroke (`wet`: of wet paint, its tips laid in place) shown with its tips as a
+    /// tablet draws it (8 stamps a frame for 6 frames, tips of 24 ahead), then `still` frames of the
+    /// pen held still (no new stamps, the same tips): the picture after the last moving frame and
+    /// after the still ones, and the layer once the stroke ends; and the ops the still frames
+    /// queued. None where the stroke shows no such tips.
+    fn dual_tips_held_still(wet: bool, still: usize) -> Option<([Vec<u8>; 3], usize)> {
+        use procraft_engine::geom::Vec2;
+        let gpu = Gpu::headless().ok()?;
+        let mut doc = procraft_engine::document::Document::new(512, 160);
+        let mut canvas = Canvas::new(&gpu, &doc).ok()?;
+        let id = doc.current();
+        canvas.fill_layer(id, [176, 92, 57]);
+        canvas.render_finished(&gpu, &mut doc);
+        let paint = StrokeStyle::new(StrokeTool::Paint, [0.2, 0.4, 0.8], 1.0);
+        let style = if wet { StrokeStyle { wet_pull: Some(0.75), dilution: 0.5, ..paint } } else { paint };
+        canvas.begin_dual_stroke(id, style, SecondStroke { style: paint, mode: 0, threshold: -1.0, classic: false });
+        if !(if wet { canvas.shows_in_place_tip() } else { canvas.shows_dual_tip() }) {
+            return None;
+        }
+        let stamp = |k: usize, dy: f32| {
+            let t = k as f32 * 3.0;
+            let at = Vec2::new(40.0 + t, 80.0 + dy + (t * 0.03).sin() * 30.0);
+            Stamp { time_ms: k as f64 * 8.0, distance: t, ..Stamp::round(at, 14.0, 0.6) }
+        };
+        let run = |from: usize, n: usize, dy: f32| (from..from + n).map(|k| stamp(k, dy)).collect::<Vec<_>>();
+        let set_tips = |canvas: &mut Canvas, from: usize| {
+            let (tip, second) = (run(from, 24, 0.0), run(from, 24, 4.0));
+            if wet {
+                canvas.set_in_place_tip(&tip, &second);
+            } else {
+                canvas.set_dual_tip(&tip, &second);
+            }
+        };
+        for f in 0..6 {
+            canvas.add_second_stamps(&run(f * 8, 8, 4.0));
+            canvas.add_stamps(&run(f * 8, 8, 0.0));
+            set_tips(&mut canvas, (f + 1) * 8);
+            canvas.render_finished(&gpu, &mut doc);
+        }
+        let moved = canvas.read_composite(&gpu).ok()?;
+        let mut queued = 0;
+        for _ in 0..still {
+            canvas.add_second_stamps(&[]);
+            canvas.add_stamps(&[]);
+            set_tips(&mut canvas, 48);
+            queued += canvas.ops.len();
+            canvas.render_finished(&gpu, &mut doc);
+        }
+        let held = canvas.read_composite(&gpu).ok()?;
+        canvas.end_stroke();
+        canvas.render_finished(&gpu, &mut doc);
+        Some(([moved, held, canvas.read_layer(&gpu, id).ok()?], queued))
+    }
+
+    /// A dual brush's tips (`wet`: laid in place), the pen held still, stay as drawn: nothing is
+    /// queued for them (laid again, by rule or in place, from what was under them, each frame kept
+    /// a slow GPU as busy held still as moving), the picture shown stays, and the stroke ends as it
+    /// would have.
+    fn dual_tips_held_still_stay(wet: bool) {
+        let Some(([moved, held, layer], queued)) = dual_tips_held_still(wet, 4) else {
+            println!("no such tips on this device");
+            return;
+        };
+        let Some(([_, _, unheld], _)) = dual_tips_held_still(wet, 0) else { return };
+        assert_eq!(queued, 0, "held still, the tips were laid again");
+        assert!(moved == held, "held still, the picture changed");
+        assert!(layer == unheld, "held still, the stroke ends otherwise");
+        assert!(layer.as_chunks::<4>().0.iter().any(|p| *p != [176, 92, 57, 255]), "the stroke laid nothing");
+    }
+
+    #[test]
+    fn a_dual_brush_s_tips_held_still_arent_laid_again() {
+        dual_tips_held_still_stay(false);
+    }
+
+    #[test]
+    fn a_tip_laid_in_place_held_still_isnt_laid_again() {
+        dual_tips_held_still_stay(true);
     }
 }

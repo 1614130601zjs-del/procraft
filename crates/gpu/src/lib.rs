@@ -29,7 +29,7 @@ mod stale;
 pub use filter_times::take_filter_times;
 #[doc(hidden)]
 pub use slow_model::{SlowModel, model_slow};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub use canvas::filter_layers::{FilterReach, FilterTable, LayerFilterProgram, MOST_LAYER_FILTER_VALUES};
@@ -573,6 +573,22 @@ pub struct Gpu {
     float_reads: Arc<float_reads::FloatReads>,
     /// Whether it refuses the canvases made on it, as a test asks (see [`Gpu::refuse_canvases`]).
     refuses: Arc<AtomicBool>,
+    /// Where its rule passes write as a test asks, if it does (see [`Gpu::emulate_rule_out`]):
+    /// [`RuleOut`] as a number, 0 for none asked.
+    rule_out: Arc<AtomicU8>,
+}
+
+/// Where the compute passes laying stamps by their stroke's rule write a part of the canvas, to be
+/// copied into the stroke after (see `Canvas::lay_by_rule`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleOut {
+    /// A storage buffer: its copy into the stroke stays on the GPU in Vulkan, Direct3D and Metal.
+    Buffer = 1,
+    /// Storage textures, copied into the stroke as textures: on OpenGL (ES), whose copy from a
+    /// buffer into a texture goes through a pixel buffer, and waits on the CPU for the GPU to get
+    /// through the passes writing it (as smudge windows' did: see `WindowBack`); a Mali-G68's
+    /// frames of a glaze held the canvas 0.2 to 0.8 s.
+    Images = 2,
 }
 
 /// Work sent to the GPU, looked at for whether it is done without waiting on it (see
@@ -946,6 +962,7 @@ impl Gpu {
             carry: Arc::default(),
             float_reads: Arc::default(),
             refuses: Arc::default(),
+            rule_out: Arc::default(),
         };
         // what an old GPU can't do, and what the canvas does without it (in the shared log)
         for lack in gpu.lacks() {
@@ -1193,6 +1210,25 @@ impl Gpu {
     /// Whether the device is OpenGL (ES)'s.
     pub fn is_gl(&self) -> bool {
         self.adapter.get_info().backend == wgpu::Backend::Gl
+    }
+
+    /// Where the rule passes write a part here (see [`RuleOut`]): storage textures on OpenGL (ES)
+    /// with room for two in a stage, else a buffer; or as a test asks.
+    pub fn rule_out(&self) -> RuleOut {
+        match self.rule_out.load(Ordering::Relaxed) {
+            1 => RuleOut::Buffer,
+            2 => RuleOut::Images,
+            _ if self.is_gl() && self.device.limits().max_storage_textures_per_shader_stage >= 2 => RuleOut::Images,
+            _ => RuleOut::Buffer,
+        }
+    }
+
+    /// Makes the rule passes write a part where `out` says (None: as the device does), on this
+    /// device and its clones: its canvases' pipelines made from now on (the first canvas makes
+    /// them) write there. For tests: either way on any GPU.
+    #[doc(hidden)]
+    pub fn emulate_rule_out(&self, out: Option<RuleOut>) {
+        self.rule_out.store(out.map_or(0, |o| o as u8), Ordering::Relaxed);
     }
 
     /// Whether paint laid in place, wet or dry, can go down a run of stamps at a time, a dispatch
