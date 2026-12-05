@@ -13,6 +13,8 @@ pub struct SystemGpu {
     pub dedicated: u64,
     /// The computer's memory it may use besides, bytes.
     pub shared: u64,
+    /// Its driver's version, `31.0.21921.1000` (see [`driver_version`]); none where it can't say.
+    pub driver: Option<String>,
 }
 
 /// The GPUs the system lists (not its software one), once a run; none where it can't say.
@@ -23,12 +25,13 @@ pub fn system_gpus() -> &'static [SystemGpu] {
         let gpus = listed();
         for gpu in &gpus {
             log::info!(
-                "the system's GPU: {} (vendor {:#06x}, device {:#06x}), {} MB of its own, {} MB of the computer's",
+                "the system's GPU: {} (vendor {:#06x}, device {:#06x}), {} MB of its own, {} MB of the computer's, driver {}",
                 gpu.name,
                 gpu.vendor,
                 gpu.device,
                 gpu.dedicated >> 20,
-                gpu.shared >> 20
+                gpu.shared >> 20,
+                gpu.driver.as_deref().unwrap_or("unknown")
             );
         }
         if !gpus.is_empty() {
@@ -52,7 +55,8 @@ pub fn tell_gpu_memory() {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn listed() -> Vec<SystemGpu> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIDevice, IDXGIFactory1};
+    use windows::core::Interface;
     // SAFETY: a factory asked for by its interface, which the call fills in or fails on
     let factory = match unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
         Ok(f) => f,
@@ -73,15 +77,26 @@ fn listed() -> Vec<SystemGpu> {
         }
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(desc.Description.get(..end).unwrap_or_default()).trim().to_owned();
+        // its user-mode driver's version, as the system keeps it: no driver is loaded to say
+        // SAFETY: the adapter is a live one, and the interface's id a constant
+        let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok().map(driver_version);
         gpus.push(SystemGpu {
             name,
             vendor: desc.VendorId,
             device: desc.DeviceId,
             dedicated: desc.DedicatedVideoMemory as u64,
             shared: desc.SharedSystemMemory as u64,
+            driver,
         });
     }
     gpus
+}
+
+/// A driver's version as DXGI gives it, four 16-bit parts from the highest: `31.0.21921.1000`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn driver_version(umd: i64) -> String {
+    let part = |n: u32| (umd >> (16 * n)) & 0xffff;
+    format!("{}.{}.{}.{}", part(3), part(2), part(1), part(0))
 }
 
 /// Elsewhere the system isn't asked: the GPUs' memory is taken as unknown.
@@ -104,7 +119,16 @@ pub fn layers_on_card(dedicated: Option<u64>, most: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::layers_on_card;
+    use super::{driver_version, layers_on_card};
+
+    /// AMD's 31.0.21921.1000 and NVIDIA's 32.0.15.6094, as DXGI packs them.
+    #[test]
+    fn a_driver_version_reads_as_its_four_parts() {
+        assert_eq!(driver_version((31 << 48) | (21921 << 16) | 1000), "31.0.21921.1000");
+        assert_eq!(driver_version((32 << 48) | (15 << 16) | 6094), "32.0.15.6094");
+        assert_eq!(driver_version(0), "0.0.0.0");
+        assert_eq!(driver_version(-1), "65535.65535.65535.65535");
+    }
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;

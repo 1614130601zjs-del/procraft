@@ -20,6 +20,13 @@
 //! The backends are tried in the order [`backend_order`] gives for this machine; "the next" is the
 //! next in it, round to the first. `WGPU_BACKEND` names one by hand: then no record is kept.
 //!
+//! The record names the build that kept it, and on Windows the drivers of the system's GPUs then
+//! (see [`record_build`]). A start of another build, or after a driver was updated, or after a
+//! record an earlier version kept without one, tries the first backend in [`backend_order`] again,
+//! once, wherever the record had moved to: a backend that crashed may have done so by the app's
+//! fault or its driver's, either mended since. If it fails again, the record moves on from it as
+//! before, and stays moved for this build.
+//!
 //! A crash (or a panic on the window's thread) while a backend starts, or as a canvas first draws
 //! on it, starts the app again at once on the next backend, until each has been tried; then, or
 //! where it can't start again, it says why it stopped (see [`stopped`]).
@@ -307,7 +314,11 @@ pub fn backend_order() -> &'static [usize] {
         } else {
             (String::new(), Chosen::Missing)
         };
-        if keeps_backend(&saved, backends.len(), ENDS_TOLD) && matches!(chosen, Chosen::Gpu(..)) {
+        // (another build starts again from the first in the order, which asking gives)
+        if record_build(&saved) == Some(this_record_build())
+            && keeps_backend(&saved, backends.len(), ENDS_TOLD)
+            && matches!(chosen, Chosen::Gpu(..))
+        {
             return listed;
         }
         let Some((picked, before, took)) = d3d12_choice() else {
@@ -459,7 +470,7 @@ pub fn gpu_start(order: &[usize]) -> usize {
     } else {
         String::new()
     };
-    let (mut run, start) = Run::after(&saved, order, ENDS_TOLD);
+    let (mut run, start, again) = start_after(&saved, order, ENDS_TOLD, this_record_build());
     run.tried = gpu_tried();
     *run_now() = run;
     let Some(record) = Record::read(&saved) else { return start };
@@ -482,7 +493,15 @@ pub fn gpu_start(order: &[usize]) -> usize {
         ),
         Stage::Ended => {}
     }
-    if record.drew && start == index {
+    if again {
+        log::info!(
+            "the backend record was kept by {} and this is {}: graphics backend {start} ({}) is tried first again, \
+             once (if it fails again, this build moves on from it)",
+            record_build(&saved).unwrap_or("an earlier version"),
+            this_record_build(),
+            Gpu::backend_name(start)
+        );
+    } else if record.drew && start == index {
         log::info!("a canvas has drawn on graphics backend {index} ({name}) before: it is trusted");
     }
     start
@@ -702,7 +721,6 @@ fn keep_wintab(stage: &str) {
 
 /// This build of the app as the WinTab record names it: its version, its .exe's size and when that
 /// file was made (see [`build_name`]).
-#[cfg(windows)]
 fn this_build() -> &'static str {
     static BUILD: OnceLock<String> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -720,7 +738,6 @@ fn this_build() -> &'static str {
 /// its number: named by that alone, one crash of a tablet's driver left WinTab off in every later
 /// build of the number, installed again or not, their pens without pressure where the tablet's
 /// settings have Windows Ink off.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn build_name(version: &str, commit: &str, exe: Option<(u64, u64)>) -> String {
     match exe {
         _ if !commit.is_empty() && commit != "unknown" => format!("{version}+{commit}"),
@@ -758,7 +775,8 @@ fn keep(run: &mut Run) {
     }
     run.written = record;
     if let Some(record) = record
-        && let Err(e) = files::write_whole(&files::app_dir().join(GPU_START), record.text().as_bytes())
+        && let Err(e) =
+            files::write_whole(&files::app_dir().join(GPU_START), record.kept_by(this_record_build()).as_bytes())
     {
         log::warn!("keeping the graphics backend: {e}");
     }
@@ -867,6 +885,12 @@ impl Record {
         format!("{} {}{}", self.backend, self.stage.word(), if self.drew { " drew" } else { "" })
     }
 
+    /// The record's text as the build named `build` keeps it (see [`record_build`]); earlier
+    /// versions read it as before, the build after what they read.
+    fn kept_by(self, build: &str) -> String {
+        format!("{} {build}", self.text())
+    }
+
     /// The record `saved` (with "drew" or not, as earlier versions wrote it); none if it can't be
     /// read.
     fn read(saved: &str) -> Option<Record> {
@@ -891,6 +915,42 @@ fn next_start(saved: &str, order: &[usize], ends_told: bool) -> usize {
     let Some(record) = Record::read(saved) else { return first };
     let Some(at) = order.iter().position(|&b| b == record.backend) else { return first };
     if record.stage.counts(ends_told) { order.get(at + 1).copied().unwrap_or(first) } else { record.backend }
+}
+
+/// The build, and the drivers then, that kept the record `saved` (see [`record_key`]): the word
+/// after its stage and "drew"; none in a record an earlier version kept.
+fn record_build(saved: &str) -> Option<&str> {
+    let mut words = saved.split_whitespace().skip(2).peekable();
+    words.next_if_eq(&"drew");
+    words.next()
+}
+
+/// This build, and the drivers of the system's GPUs, as the backend record names them (see
+/// [`record_key`]).
+fn this_record_build() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let drivers: Vec<&str> = crate::gpus::system_gpus().iter().filter_map(|g| g.driver.as_deref()).collect();
+        record_key(this_build(), &drivers)
+    })
+}
+
+/// The name of the build `build` with the GPUs' drivers `drivers` in the backend record, one word:
+/// `0.0.9-beta+ab8255d5a`, `0.0.9-beta+ab8255d5a,driver=31.0.21921.1000+32.0.15.6094`.
+fn record_key(build: &str, drivers: &[&str]) -> String {
+    let key = if drivers.is_empty() { build.to_owned() } else { format!("{build},driver={}", drivers.join("+")) };
+    key.split_whitespace().collect::<Vec<_>>().join("_")
+}
+
+/// The run after the record `saved`, the backend it starts from, of those in `order`, and whether
+/// that is the first tried again: as [`Run::after`] for a record this build (`build`, see
+/// [`record_key`]) kept; else the first in `order`, wherever the record had moved to (see the
+/// module's note).
+fn start_after(saved: &str, order: &[usize], ends_told: bool, build: &str) -> (Run, usize, bool) {
+    let first = order.first().copied().unwrap_or(0);
+    let again = record_build(saved) != Some(build) && next_start(saved, order, ends_told) != first;
+    let (run, start) = Run::after(if again { "" } else { saved }, order, ends_told);
+    (run, start, again)
 }
 
 /// How far this run has got with its backend, and so what the record is to say.
@@ -1561,7 +1621,10 @@ mod crash_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{Record, Run, Stage, build_name, next_start, stopped_text, wintab_off, wintab_record};
+    use super::{
+        Record, Run, Stage, build_name, next_start, record_build, record_key, start_after, stopped_text, wintab_off,
+        wintab_record,
+    };
 
     /// The record a run leaves if it stops now with nothing more written (a crash, a log-out, the
     /// app killed): the record is written each time what it says changes.
@@ -1760,6 +1823,107 @@ mod tests {
         assert_eq!(Record::read("0 ended\n"), Some(Record { backend: 0, stage: Stage::Ended, drew: false }));
         assert_eq!(Record::read("0 ended sideways"), Some(Record { backend: 0, stage: Stage::Ended, drew: false }));
         assert_eq!(Record::read("drew 0"), None);
+    }
+
+    /// A run started after the record `saved` by the build `build`, of three backends, on Windows
+    /// (where a run that never ended counts against its backend): the backend it starts from, and
+    /// whether that is the first tried again for the build.
+    fn started_by(saved: &str, build: &str) -> (Run, usize, bool) {
+        let (mut run, start, again) = start_after(saved, &[0, 1, 2], true, build);
+        run.try_backend(start);
+        run.made(start);
+        run.show();
+        run.prepare(true);
+        (run, start, again)
+    }
+
+    /// The record `run` leaves, as the build `build` keeps it.
+    fn left_by(run: &Run, build: &str) -> String {
+        run.record().map(|r| r.kept_by(build)).unwrap_or_default()
+    }
+
+    #[test]
+    fn another_build_tries_the_first_backend_again_once_and_moves_on_for_good_if_it_fails() {
+        // build A: Direct3D 12 crashed while drawing, after a canvas had drawn on it: moved on
+        let (mut run, start, again) = started_by("1 running drew a", "a");
+        assert_eq!((start, again), (2, false));
+        assert!(run.open_canvas());
+        assert!(run.canvas_frame(Some(true)));
+        run.end();
+        assert_eq!(left_by(&run, "a"), "2 ended drew a");
+        // the same build keeps it, trusted
+        let (run, start, again) = started_by(&left_by(&run, "a"), "a");
+        assert_eq!((start, again, run.drew_on), (2, false, Some(2)));
+        assert_eq!(left_by(&run, "a"), "2 running drew a");
+        // build B tries the first again, untrusted, once
+        let (run, start, again) = started_by("2 ended drew a", "b");
+        assert_eq!((start, again, run.drew_on), (0, true, None));
+        assert_eq!(left_by(&run, "b"), "0 running b");
+        // it crashes as it starts: B moves on, and stays moved, a trusted backend kept
+        assert_eq!(start_after("0 trying b", &[0, 1, 2], true, "b").1, 1);
+        let (mut run, start, again) = started_by("0 trying b", "b");
+        assert_eq!((start, again), (1, false));
+        run.open_canvas();
+        run.canvas_frame(Some(true));
+        assert_eq!(left_by(&run, "b"), "1 running drew b");
+        let (mut run, start, again) = started_by(&left_by(&run, "b"), "b");
+        assert_eq!((start, again), (2, false), "a crash while drawing moves on within the build too");
+        run.end();
+        let (_, start, again) = started_by(&left_by(&run, "b"), "b");
+        assert_eq!((start, again), (2, false));
+        // where the record already starts from the first, nothing is tried again: a trusted first
+        // stays trusted
+        let (run, start, again) = started_by("0 ended drew a", "b");
+        assert_eq!((start, again, run.drew_on), (0, false, Some(0)));
+        // a driver updated: another key, the same build
+        let before = record_key("0.0.9-beta+ab8255d5a", &["31.0.21921.1000"]);
+        let after = record_key("0.0.9-beta+ab8255d5a", &["31.0.24000.1"]);
+        let (_, start, again) = started_by(&format!("2 ended drew {before}"), &after);
+        assert_eq!((start, again), (0, true));
+        let (_, start, again) = started_by(&format!("2 ended drew {after}"), &after);
+        assert_eq!((start, again), (2, false));
+    }
+
+    #[test]
+    fn a_record_an_earlier_version_kept_reads_as_another_build_s() {
+        // no build named: the first again if it had moved; nothing else changes
+        assert_eq!(started_by("2 running drew", "b").1, 0);
+        assert_eq!(start_after("2 ended drew", &[0, 1, 2], true, "b").1, 0);
+        assert!(start_after("2 ended drew", &[0, 1, 2], true, "b").2);
+        assert!(start_after("1 ended", &[0, 1, 2], false, "b").2);
+        assert!(start_after("0 trying", &[0, 1, 2], false, "b").2, "the first, crashed: tried again");
+        assert!(!start_after("0 ended drew", &[0, 1, 2], true, "b").2);
+        assert!(!start_after("", &[0, 1, 2], true, "b").2);
+        assert!(!start_after("garbled", &[0, 1, 2], true, "b").2);
+        assert_eq!(start_after("7 ended", &[1, 2, 0], true, "b").1, 1);
+        // the build is the word after the stage and "drew"
+        assert_eq!(record_build("2 ended drew"), None);
+        assert_eq!(record_build("2 ended"), None);
+        assert_eq!(record_build(""), None);
+        assert_eq!(record_build("2 ended drew b\r\n"), Some("b"));
+        assert_eq!(record_build("2 ended b"), Some("b"));
+        // and earlier versions read the record as before
+        assert_eq!(Record::read("2 running drew b"), Some(Record { backend: 2, stage: Stage::Running, drew: true }));
+        assert_eq!(Record::read("2 running b"), Some(Record { backend: 2, stage: Stage::Running, drew: false }));
+        for stage in [Stage::Trying, Stage::Drawing, Stage::Running, Stage::Ended] {
+            for drew in [false, true] {
+                let record = Record { backend: 1, stage, drew };
+                assert_eq!(Record::read(&record.kept_by("b")), Some(record));
+                assert_eq!(record_build(&record.kept_by("b")), Some("b"));
+            }
+        }
+    }
+
+    #[test]
+    fn the_record_names_the_build_and_drivers_in_one_word() {
+        assert_eq!(record_key("0.0.9-beta+ab8255d5a", &[]), "0.0.9-beta+ab8255d5a");
+        assert_eq!(
+            record_key("0.0.9-beta+ab8255d5a", &["31.0.21921.1000", "32.0.15.6094"]),
+            "0.0.9-beta+ab8255d5a,driver=31.0.21921.1000+32.0.15.6094"
+        );
+        assert_eq!(record_key("0.0.9 beta", &["a b"]), "0.0.9_beta,driver=a_b");
+        let key = record_key("0.0.9 beta", &["a\tb"]);
+        assert_eq!(record_build(&Record { backend: 0, stage: Stage::Ended, drew: true }.kept_by(&key)), Some(&*key));
     }
 
     #[test]
