@@ -9271,7 +9271,12 @@ impl Canvas {
                             // a tip's, put together as its paint's tip is laid (see `SaveInPlaceTip`)
                             Some(_) if tip => self.tip_synthesis = self.tip_synthesis.union(rect),
                             Some(_) if self.joins_synthesis => self.synthesis_due = self.synthesis_due.union(rect),
-                            Some(_) => self.synthesize(gpu, &mut encoder, &mut smudge_uniforms, rect),
+                            // (these stamps' uniforms given first: a window the putting together
+                            // lays in a submission of its own takes these stamps with it)
+                            Some(_) => {
+                                self.give_uniforms_ahead(gpu, &uniforms);
+                                self.synthesize(gpu, &mut encoder, &mut smudge_uniforms, rect);
+                            }
                             None if tip => {}
                             None => self.second_unsynthesized = self.second_unsynthesized.union(rect),
                         }
