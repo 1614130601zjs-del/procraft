@@ -6892,7 +6892,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return set to index
     }
 
-    /** The picked brush becomes the current brush's second; a tool on either has the pair. Either a pair already: said so, nothing done. */
+    /** The picked brush becomes the current brush's second; a tool on either has the pair. Either a pair already, or one the app comes with: said so, nothing done. */
     fun combinePicked() {
         val s = session ?: return
         val c = currentBrush ?: return

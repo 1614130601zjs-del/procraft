@@ -728,7 +728,7 @@ final class CanvasModel {
     }
 
     /// The picked brush becomes the current brush's second; a tool on either has the pair. Either
-    /// a pair already: said so, nothing done.
+    /// a pair already, or one the app comes with: said so, nothing done.
     func combinePicked() {
         guard let c = currentBrush, pickedBrushes.count == 1, let p = pickedBrushes.first.flatMap(pickedPlace) else { return }
         if let refusal = session.combineRefusal(set: c.set, first: c.index, second: p.index) {

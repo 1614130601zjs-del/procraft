@@ -2949,6 +2949,8 @@ mod tests {
         let session = CanvasSession::new(64, 64);
         // in the set of ours from before, whose brushes are no dual brushes
         let ours = session.brush_library().len() as u32 - 1;
+        // two new brushes of the user's own at its top (ones the app comes with don't combine)
+        assert!(session.new_brush(ours).is_some() && session.new_brush(ours).is_some());
         assert!(session.select_brush(ours, 0) && session.combine_brushes(ours, 0, 1));
         let mut open = Open {
             ctx: egui::Context::default(),

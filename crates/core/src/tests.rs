@@ -11683,6 +11683,8 @@ fn playing_an_animation_draws_each_frame_within_its_time() {
 fn the_studio_edits_either_part_of_a_dual_brush_and_a_cancel_puts_back_both() {
     let Some(s) = session(64, 64) else { return };
     let at = s.current_brush();
+    // (its set's brushes the user's own: ones the app comes with don't combine)
+    s.shared.lock().library[at.set as usize].origins.fill(None);
     assert!(s.combine_brushes(at.set, at.index, if at.index == 0 { 1 } else { 0 }));
     s.studio_begin();
     assert!(s.studio_is_dual());
@@ -12328,6 +12330,8 @@ fn two_brushes_combine_into_a_dual_brush_and_come_apart_again() {
     let before = s.brush_library();
     // in the set of ours from before, whose brushes are no dual brushes
     let l = before.len() as u32 - 1;
+    // (its brushes the user's own: ones the app comes with don't combine)
+    s.shared.lock().library[l as usize].origins.fill(None);
     let names: Vec<String> = before[l as usize].brushes.iter().map(|b| b.name.clone()).collect();
     // the tool on the brush that joins: it then uses the dual brush, in the first's place
     assert!(s.select_brush(l, 3));
@@ -12711,7 +12715,9 @@ fn brushes_dropped_on_another_set_are_copied_there_and_along_their_own_moved() {
     assert!(s.drop_brushes(stock, vec![3, 1], own, 0));
     assert_eq!(names(stock as usize), from);
     assert_eq!(names(own as usize), [from[1].clone(), from[3].clone()]);
-    let origin = |i: usize| stock_origins.get(i).copied().flatten();
+    // (copies: the user's own to combine, their origins the brushes')
+    let origin =
+        |i: usize| stock_origins.get(i).copied().flatten().map(|o| crate::brush_library::Origin { copy: true, ..o });
     assert_eq!(origins(own), [origin(1), origin(3)]);
     assert_eq!(origins(stock), stock_origins);
     let c = s.current_brush();
@@ -29937,6 +29943,51 @@ fn applying_while_preview_is_held_keeps_the_adjustment() {
     assert_eq!(pixel(&s, 32, 32), again);
     assert!(s.undo().is_some());
     assert_eq!(pixel(&s, 32, 32), adjusted);
+}
+
+/// A dual brush comes apart again after a Combine: made of copies of two brushes the app comes
+/// with, in a set that ships and in the set of ours from before, after the studio opened on it (its
+/// second shown) closed keeping it, and once its library is written to a file and read back; both
+/// copies are in the set again, neither of them dual.
+#[test]
+fn a_combined_brush_comes_apart_after_the_studio_and_a_reload_in_any_set() {
+    let s = CanvasSession::new(32, 32);
+    let path = std::env::temp_dir().join(format!("procraft-uncombine-{}.json", std::process::id()));
+    let p = path.to_string_lossy().into_owned();
+    let names = |x: &CanvasSession, set: u32| -> Vec<String> {
+        x.brush_library()[set as usize].brushes.iter().map(|b| b.name.clone()).collect()
+    };
+    for set in [0, s.brush_library().len() as u32 - 1] {
+        let count = names(&s, set).len() as u32;
+        let plain: Vec<u32> = (0..count).filter(|&i| !s.brush_is_dual(set, i)).take(2).collect();
+        // (ones the app comes with don't combine: their copies, each just above it, do)
+        let a = plain[0];
+        assert_eq!(s.duplicate_brush(set, a), Some(a));
+        let b = plain[1] + 1;
+        assert_eq!(s.duplicate_brush(set, b), Some(b));
+        let pair = [names(&s, set)[a as usize].clone(), names(&s, set)[b as usize].clone()];
+        assert!(s.select_brush(set, a));
+        assert_eq!(s.combine_refusal(set, a, b), None);
+        assert!(s.combine_brushes(set, a, b));
+        let dual = s.current_brush().index;
+        assert!(s.brush_is_dual(set, dual), "set {set}: the tool on the dual brush");
+        s.studio_begin();
+        s.studio_show_second(true);
+        s.studio_end(true);
+        assert!(s.save_brush_library_file(p.clone()));
+        let t = CanvasSession::new(32, 32);
+        assert!(t.load_brush_library_file(p.clone()));
+        for (x, what) in [(&s, "as it is"), (&t, "read back")] {
+            assert!(x.brush_is_dual(set, dual), "set {set} {what}");
+            assert!(x.uncombine_brush(set, dual), "set {set} {what}: uncombined");
+            assert!(!x.brush_is_dual(set, dual), "set {set} {what}");
+            let now = names(x, set);
+            assert_eq!(now[dual as usize + 1], pair[1], "set {set} {what}: the second just below");
+            assert!(pair.iter().all(|n| now.contains(n)), "set {set} {what}: {now:?}");
+            assert!(!x.brush_is_dual(set, dual + 1), "set {set} {what}");
+        }
+    }
+    let _ = std::fs::remove_file(&path);
 }
 
 /// While a touch drags it a motion blur is drawn at a part of the canvas's size by its amount (a

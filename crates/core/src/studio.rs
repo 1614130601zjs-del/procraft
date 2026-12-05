@@ -682,7 +682,7 @@ impl CanvasSession {
         let st = &mut *guard;
         let Some(((set, index), _)) = st.studio.as_ref() else { return };
         let (set, index) = (*set, *index);
-        let origin = st.library.get(set).and_then(|s| s.origins.get(index)).copied().flatten();
+        let origin = st.library.get(set).and_then(|s| s.origin(index));
         let start = st.origin_brush(origin);
         if let Some(brush) = st.studio_brush() {
             let name = std::mem::take(&mut brush.name);
@@ -1450,6 +1450,8 @@ mod naming {
         let s = CanvasSession::new(64, 64);
         // in the set of ours from before, whose brushes are no dual brushes
         let l = s.brush_library().len() as u32 - 1;
+        // (its brushes the user's own: ones the app comes with don't combine)
+        s.shared.lock().library[l as usize].origins.fill(None);
         assert!(s.select_brush(l, 0) && s.combine_brushes(l, 0, 1));
         s.studio_begin();
         s.studio_show_second(true);
