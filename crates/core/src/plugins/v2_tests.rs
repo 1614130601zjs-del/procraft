@@ -395,6 +395,9 @@ fn the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_even
     assert_eq!(layers_row.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(), ["example.hello-panel.hello"]);
     // the artwork opened: on a GPU if there is one, to read its pixels
     let gpu = crate::tests::session(64, 128);
+    if std::env::var_os("PROCRAFT_TEST_PLUGIN_UNDO").is_some() {
+        assert!(gpu.is_some(), "plugin undo needs a GPU canvas");
+    }
     let session = gpu.clone().unwrap_or_else(|| crate::CanvasSession::new(64, 64));
     session.set_color(1.0, 0.0, 0.0);
     session.use_plugins(Arc::clone(&plugins));
@@ -416,16 +419,17 @@ fn the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_even
         "{commands:?}"
     );
     let painted = kept(&dir, EXAMPLE).storage.get("painted").cloned();
+    assert_eq!(kept(&dir, EXAMPLE).storage.get("hello_layer"), Some(&json!(hello.id)));
     if gpu.is_some() {
         assert_eq!(painted, Some(json!(true)));
         assert_eq!(crate::tests::pixel(&session, 0, 0), [255, 0, 0, 255], "its frame, in the paint colour");
         assert_ne!(crate::tests::pixel(&session, 32, 32), [255, 0, 0, 255], "inside it, as it was");
+        // The canvas holds the undo history.
+        session.undo();
+        assert_eq!(session.layers().len(), before, "one undo takes its layer and its frame back");
+        session.redo();
+        assert!(session.layers().iter().any(|layer| layer.id == hello.id), "redo brings the layer back");
     }
-    // all it changed is one step
-    assert_eq!(kept(&dir, EXAMPLE).storage.get("hello_layer"), Some(&json!(hello.id)));
-    session.undo();
-    assert_eq!(session.layers().len(), before, "one undo takes its layer and its frame back");
-    session.redo();
     // its panel touched: it is told by the row's key
     assert!(plugins.panel_touched(1, 1.0, Arc::clone(&session)));
     until("it was told the touch", || kept(&dir, EXAMPLE).storage.get("repainted") == Some(&json!(1)));

@@ -60,6 +60,7 @@ struct SourceEditor: View {
     @State private var photo: PhotosPickerItem?
     @State private var choosingFile = false
     @State private var library = false
+    @State private var picked: Int?
     @State private var repeating = false
     @State private var settings = Repeating()
     @Environment(\.displayScale) private var displayScale
@@ -254,13 +255,11 @@ struct SourceEditor: View {
             if library {
                 SourceLibrary(
                     grain: grain,
-                    onPick: { source, index in
-                        image = source.pixels
-                        shipped = SourceImages.shipped(grain: grain, index: index)
-                        revision += 1
+                    onPick: { picked = $0 },
+                    onCancel: {
+                        picked = nil
                         library = false
-                    },
-                    onCancel: { library = false }
+                    }
                 )
             }
         }
@@ -282,6 +281,21 @@ struct SourceEditor: View {
         }
         .task(id: Showing(revision: revision, repeating: repeating, settings: settings)) {
             await redraw()
+        }
+        .task(id: picked) {
+            guard let index = picked else { return }
+            let tab = grain
+            let pixels = await Task.detached(priority: .userInitiated) {
+                studioLibraryImage(grain: tab, index: UInt32(index), fullSize: true)
+            }.value
+            guard !Task.isCancelled else { return }
+            if !pixels.isEmpty {
+                image = pixels
+                shipped = index
+                revision += 1
+                library = false
+            }
+            picked = nil
         }
         .photosPicker(isPresented: $picking, selection: $photo, matching: .images)
         .onChange(of: photo) { _, item in
@@ -501,18 +515,21 @@ private struct RepeatSwitch: View {
 /// taken.
 private struct SourceLibrary: View {
     let grain: Bool
-    let onPick: (LibrarySource, Int) -> Void
+    let onPick: (Int) -> Void
     let onCancel: () -> Void
 
     @State private var showGrains = false
     @State private var query = ""
-    @State private var items: [LibrarySource] = []
+    @State private var previews: [Bool: [Int: UIImage]] = [:]
+    private static let shapes = studioSourceLibrary(grain: false)
+    private static let grains = studioSourceLibrary(grain: true)
 
-    private var found: [(index: Int, source: LibrarySource)] {
+    private var found: [(index: Int, name: String)] {
         let wanted = query.trimmingCharacters(in: .whitespaces)
+        let items = showGrains ? Self.grains : Self.shapes
         return items.enumerated()
-            .filter { wanted.isEmpty || $0.element.name.localizedCaseInsensitiveContains(wanted) }
-            .map { (index: $0.offset, source: $0.element) }
+            .filter { wanted.isEmpty || $0.element.localizedCaseInsensitiveContains(wanted) }
+            .map { (index: $0.offset, name: $0.element) }
     }
 
     private var tabs: some View {
@@ -572,12 +589,13 @@ private struct SourceLibrary: View {
         .overlay(shape.strokeBorder(librarySearchEdge, lineWidth: 1))
     }
 
-    private func cell(_ index: Int, _ source: LibrarySource) -> some View {
+    private func cell(_ index: Int, _ name: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .circular)
+        let tab = showGrains
         return VStack(alignment: .leading, spacing: 0) {
             ZStack {
                 Color.black
-                if let image = source.image {
+                if let image = previews[tab]?[index] {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
@@ -586,7 +604,7 @@ private struct SourceLibrary: View {
             .frame(width: 147, height: 146)
             .clipShape(shape)
             .overlay(shape.strokeBorder(libraryEdge, lineWidth: 1))
-            Text(verbatim: source.name)
+            Text(verbatim: name)
                 .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(libraryTitle)
                 .lineLimit(1)
@@ -599,7 +617,17 @@ private struct SourceLibrary: View {
         .onTapGesture {
             // each kind takes its own: a grain picked in the shape editor is not taken
             if showGrains == grain {
-                onPick(source, index)
+                onPick(index)
+            }
+        }
+        .task(id: tab) {
+            guard previews[tab]?[index] == nil else { return }
+            let image = await Task.detached(priority: .userInitiated) {
+                let pixels = studioLibraryImage(grain: tab, index: UInt32(index), fullSize: false)
+                return SourceImages.image(pixels, shape: false)
+            }.value
+            if !Task.isCancelled, let image {
+                previews[tab, default: [:]][index] = image
             }
         }
     }
@@ -630,7 +658,7 @@ private struct SourceLibrary: View {
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.fixed(147), spacing: 53), count: 3), spacing: 18) {
                         ForEach(found, id: \.index) { item in
-                            cell(item.index, item.source)
+                            cell(item.index, item.name)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -646,11 +674,5 @@ private struct SourceLibrary: View {
         }
         .ignoresSafeArea(.keyboard)
         .onAppear { showGrains = grain }
-        .task(id: showGrains) {
-            let wanted = showGrains
-            items = await Task.detached(priority: .userInitiated) {
-                SourceImages.library(grain: wanted)
-            }.value
-        }
     }
 }

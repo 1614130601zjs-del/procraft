@@ -5,7 +5,7 @@
 //! seams. Cancel leaves the brush as it was, the tick keeps the change.
 
 use crate::scroll::ScrollArea;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use egui::epaint::RectShape;
 use egui::{
@@ -61,8 +61,9 @@ const IMPORTS: [(&Icon, &str, f32); 4] = [
 struct Library {
     grains: bool,
     query: String,
-    shapes: Vec<(String, TextureHandle)>,
-    grain_images: Vec<(String, TextureHandle)>,
+    shapes: Vec<String>,
+    grain_images: Vec<String>,
+    previews: HashMap<(bool, u32), Option<TextureHandle>>,
 }
 
 pub struct SourceEditor {
@@ -158,7 +159,7 @@ impl SourceEditor {
     /// brush changed.
     fn keep(&self, session: &CanvasSession) -> bool {
         match self.shipped.filter(|_| !self.repeating) {
-            Some(index) => session.set_studio_shipped_source(self.kind, index),
+            Some(index) => session.set_studio_library_source(self.kind, index),
             None => {
                 let pixels = self.result();
                 !pixels.is_empty() && session.set_studio_source(self.kind, pixels)
@@ -421,7 +422,7 @@ impl SourceEditor {
                 let picked = picked_picture(if k == 0 { "Import a photo" } else { "Import a file" });
                 self.take(picked);
             }
-            2 => self.library = Some(Library::new(ui.ctx(), self.grain())),
+            2 => self.library = Some(Library::new(self.grain())),
             _ => self.take(pasted()),
         }
     }
@@ -457,10 +458,10 @@ impl SourceEditor {
         search_field(ui, search, &mut library.query);
         let query = library.query.trim().to_lowercase();
         let all = if library.grains { &library.grain_images } else { &library.shapes };
-        let shown: Vec<(usize, &(String, TextureHandle))> = all
+        let shown: Vec<_> = all
             .iter()
             .enumerate()
-            .filter(|(_, (name, _))| query.is_empty() || name.to_lowercase().contains(&query))
+            .filter(|(_, name)| query.is_empty() || name.to_lowercase().contains(&query))
             .collect();
         let grid =
             Rect::from_min_max(pos2(sheet.left() + 16.0, tabs.bottom()), pos2(sheet.right() - 16.0, sheet.bottom()));
@@ -478,15 +479,26 @@ impl SourceEditor {
                             ui.add_space(CELL_ROW_GAP);
                         }
                         let (line, _) = ui.allocate_exact_size(vec2(grid.width(), CELL_HEIGHT), Sense::hover());
-                        for (c, (index, (name, texture))) in row.iter().enumerate() {
+                        for (c, &(index, name)) in row.iter().enumerate() {
                             let square =
                                 Rect::from_min_size(pos2(line.left() + step * c as f32, line.top()), vec2(CELL, 146.0));
+                            let cell = square.union(Rect::from_min_size(square.left_bottom(), vec2(CELL, 26.0)));
+                            if !ui.is_rect_visible(cell) {
+                                continue;
+                            }
+                            let index = index as u32;
+                            let texture = library.previews.entry((library.grains, index)).or_insert_with(|| {
+                                let pixels = procraft_core::studio_library_image(library.grains, index, false);
+                                picture(ui.ctx(), &pixels, false, false)
+                            });
                             ui.painter().rect_filled(square, 8, Color32::BLACK);
                             // filling the box, cropped
                             let crop = (1.0 - 146.0 / CELL) / 2.0;
                             let uv = Rect::from_min_max(pos2(0.0, crop), pos2(1.0, 1.0 - crop));
-                            ui.painter()
-                                .add(RectShape::filled(square, 8, Color32::WHITE).with_texture(texture.id(), uv));
+                            if let Some(texture) = texture {
+                                ui.painter()
+                                    .add(RectShape::filled(square, 8, Color32::WHITE).with_texture(texture.id(), uv));
+                            }
                             ui.painter().rect_stroke(
                                 square,
                                 8,
@@ -497,12 +509,11 @@ impl SourceEditor {
                             let painter = ui.painter().with_clip_rect(label.intersect(ui.clip_rect()));
                             let at = pos2(square.left() + 3.0, square.bottom() + 5.0);
                             text(&painter, at, Align2::LEFT_TOP, name, 13.0, Weight::Bold, argb(LIBRARY_TITLE));
-                            let cell = square.union(label);
                             // each kind takes its own: a grain picked in the shape editor is not taken
-                            if ui.interact(cell, ui.scope_id().with(("library cell", *index)), Sense::click()).clicked()
+                            if ui.interact(cell, ui.scope_id().with(("library cell", index)), Sense::click()).clicked()
                                 && library.grains == grain
                             {
-                                picked = Some(*index);
+                                picked = Some(index);
                             }
                         }
                     }
@@ -510,12 +521,13 @@ impl SourceEditor {
                 });
         });
         if let Some(index) = picked {
-            let images = procraft_core::source_library(grain);
-            self.image = images.into_iter().nth(index).map(|i| i.pixels).unwrap_or_default();
-            // the grains' Blank isn't a shipped grain
-            self.shipped = if grain { index.checked_sub(1) } else { Some(index) }.map(|i| i as u32);
-            self.stale = true;
-            close = true;
+            let pixels = procraft_core::studio_library_image(grain, index, true);
+            if !pixels.is_empty() {
+                self.image = pixels;
+                self.shipped = Some(index);
+                self.stale = true;
+                close = true;
+            }
         }
         if close {
             self.library = None;
@@ -524,14 +536,14 @@ impl SourceEditor {
 }
 
 impl Library {
-    fn new(ctx: &egui::Context, grains: bool) -> Library {
-        let load = |grain: bool| {
-            procraft_core::source_library(grain)
-                .into_iter()
-                .filter_map(|image| Some((image.name, picture(ctx, &image.pixels, false, false)?)))
-                .collect()
-        };
-        Library { grains, query: String::new(), shapes: load(false), grain_images: load(true) }
+    fn new(grains: bool) -> Library {
+        Library {
+            grains,
+            query: String::new(),
+            shapes: procraft_core::studio_source_library(false),
+            grain_images: procraft_core::studio_source_library(true),
+            previews: HashMap::new(),
+        }
     }
 }
 

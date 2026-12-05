@@ -7596,9 +7596,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The editor open for the studio brush's source of this kind, if one is. */
     var sourceEditing by mutableStateOf<SourceKind?>(null)
 
-    /** The shipped shape and grain images, by name, for the source library. */
-    val shapeLibrary by lazy { io.github.artcraftandroid.procraft.core.sourceLibrary(false).map { it.name to grayBitmap(it.pixels) } }
-    val grainLibrary by lazy { io.github.artcraftandroid.procraft.core.sourceLibrary(true).map { it.name to grayBitmap(it.pixels) } }
+    val studioShapeLibrary by lazy { io.github.artcraftandroid.procraft.core.studioSourceLibrary(false) }
+    val studioGrainLibrary by lazy { io.github.artcraftandroid.procraft.core.studioSourceLibrary(true) }
+
+    /** The grains for plugin controls, in the order of their saved indices. */
+    val grainLibrary by lazy {
+        io.github.artcraftandroid.procraft.core.sourceLibrary(true).map { it.name to sourceBitmap(it.pixels, shape = false) }
+    }
 
     private fun readStudioSources() {
         val s = session ?: return
@@ -7616,14 +7620,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         var b = image.asAndroidBitmap()
         while (b.width >= side * 2) b = Bitmap.createScaledBitmap(b, b.width / 2, b.height / 2, true)
         return b.asImageBitmap()
-    }
-
-    /** A square greyscale image (white = paint) as a bitmap, white on black; none if it is empty. */
-    private fun grayBitmap(pixels: ByteArray): ImageBitmap? {
-        val n = kotlin.math.sqrt(pixels.size.toDouble()).toInt()
-        if (n <= 0 || n * n != pixels.size) return null
-        val argb = IntArray(n * n) { i -> (pixels[i].toInt() and 0xFF).let { v -> (0xFF shl 24) or (v shl 16) or (v shl 8) or v } }
-        return Bitmap.createBitmap(argb, n, n, Bitmap.Config.ARGB_8888).asImageBitmap()
     }
 
     /** The image the studio brush's [kind] of source uses now: square greyscale, white = paint; empty for the round tip, no grain or the amount all over. */
@@ -7647,12 +7643,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return Bitmap.createBitmap(argb, n, n, Bitmap.Config.ARGB_8888).asImageBitmap()
     }
 
-    /** Library image [index]'s place among the shipped images: none for the grains' Blank, which isn't one. */
-    fun shippedOf(grain: Boolean, index: Int): Int? = if (grain) (index - 1).takeIf { it >= 0 } else index
+    suspend fun libraryThumbnail(grain: Boolean, index: Int): ImageBitmap? = withContext(Dispatchers.Default) {
+        sourceBitmap(io.github.artcraftandroid.procraft.core.studioLibraryImage(grain, index.toUInt(), false), shape = false)
+    }
 
-    /** Shipped image [index] of the source library. */
-    fun librarySource(grain: Boolean, index: Int): ByteArray =
-        io.github.artcraftandroid.procraft.core.sourceLibrary(grain).getOrNull(index)?.pixels ?: ByteArray(0)
+    suspend fun librarySource(grain: Boolean, index: Int): ByteArray = withContext(Dispatchers.Default) {
+        io.github.artcraftandroid.procraft.core.studioLibraryImage(grain, index.toUInt(), true)
+    }
 
     /** [bitmap] fitted into the square on black, by its lightness (the shared core's). */
     private fun sourceFrom(bitmap: Bitmap): ByteArray {
@@ -7728,7 +7725,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun keepStudioSource(kind: SourceKind, pixels: ByteArray, shipped: Int?) {
         val s = session ?: return
         val changed = when {
-            shipped != null -> s.setStudioShippedSource(kind, shipped.toUInt())
+            shipped != null -> s.setStudioLibrarySource(kind, shipped.toUInt())
             pixels.isNotEmpty() -> s.setStudioSource(kind, pixels)
             else -> false
         }

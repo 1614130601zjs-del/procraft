@@ -42,6 +42,14 @@ jobs:
           cargo clippy --target aarch64-apple-ios -p procraft-core --lib -- -D warnings
       # the GPU tests skip themselves: the runner has no GPU
       - run: cargo test --workspace
+      - name: Plugin undo with software Vulkan
+        env:
+          WGPU_BACKEND: vulkan
+          PROCRAFT_TEST_PLUGIN_UNDO: "1"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          cargo test -p procraft-core --lib plugins::v2_tests::the_example_plugin_runs_a_command_edits_pixels_shows_a_panel_and_is_told_events -- --exact
 
   android:
     name: Android (clippy, lint, unit tests, release APK)

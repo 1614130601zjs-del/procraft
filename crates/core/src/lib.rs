@@ -401,7 +401,8 @@ pub use side_slider::{
 pub use storage::{NO_ROOM, save_failure_to_tell, storage_full_writes, storage_was_full};
 pub use studio::{
     SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source, slider_extras,
-    small_source, source_from_copy, source_from_picture, source_library, source_size, studio_pages_named,
+    small_source, source_from_copy, source_from_picture, source_library, source_size, studio_library_image,
+    studio_pages_named, studio_source_library,
 };
 pub use text::{TextAlignment, TextDraw, TextDrawn, TextInfo, TextRunInfo, TextSide};
 pub use text_draw::{

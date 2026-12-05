@@ -1,10 +1,10 @@
 //! The recreated pictures bundled for stock shapes, grains and materials.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::{LazyLock, OnceLock};
 
-use procraft_engine::brush::{Pixels, Source};
+use procraft_engine::brush::{Pixels, Source, StockImage};
 use procraft_engine::brushfile::Texture;
 use procraft_engine::textures::{SHARPEST, TEXTURE_SIZE, stock_key};
 
@@ -359,10 +359,14 @@ static BY_KEY: LazyLock<HashMap<u64, Artwork>> = LazyLock::new(|| {
 });
 
 fn picture(key: u64) -> Option<&'static Picture> {
-    // Kitehill's brush file names this grain without the extension.
-    let key = if key == stock_key("Dry-Acrylic-Wash") { stock_key("Dry-Acrylic-Wash.png") } else { key };
+    let key = image_key(key);
     let artwork = BY_KEY.get(&key)?;
     artwork.picture.get_or_init(|| Picture::read(key, artwork.bytes)).as_ref()
+}
+
+fn image_key(key: u64) -> u64 {
+    // Kitehill's brush file names this grain without the extension.
+    if key == stock_key("Dry-Acrylic-Wash") { stock_key("Dry-Acrylic-Wash.png") } else { key }
 }
 
 impl Picture {
@@ -401,6 +405,112 @@ pub(crate) fn material(texture: &Texture) -> Option<Source> {
 pub(crate) fn width_of(source: &Source) -> Option<u32> {
     let picture = picture(source.stand_in_for?)?;
     picture.sources.iter().any(|s| s.id == source.id).then_some(picture.width)
+}
+
+pub(crate) struct LibraryImage {
+    pub(crate) name: String,
+    pub(crate) stock: StockImage,
+}
+
+// These grains ship with the artwork but aren't assigned to a preset.
+const EXTRA_GRAINS: &[&str] = &[
+    "brush-artery-macro-paper.jpg",
+    "brush-artery-recycled.jpg",
+    "brush-artery-tire.jpg",
+    "brush-preset-murray.jpg",
+    "brush-preset-paper-macro.png",
+    "brush-preset-roll-1.jpg",
+    "garden-pond.jpg",
+    "gl-volcanic-grain.png",
+    "wax-crayon-paper-2.jpg",
+];
+
+pub(crate) fn library(grain: bool) -> &'static [LibraryImage] {
+    static TABS: LazyLock<[Vec<LibraryImage>; 2]> = LazyLock::new(|| {
+        // The file names are only keys, never shown: a picture takes the name of the first stock
+        // brush that uses it in the tab (shapes, or grains with the materials).
+        let mut uses = HashMap::<u64, [(Option<String>, BTreeSet<bool>); 2]>::new();
+        for brush in crate::stock_brushes::SETS.iter().flat_map(|set| set.brushes) {
+            for (part, dual) in std::iter::once((brush, "")).chain(brush.second.map(|second| (second, " Dual"))) {
+                for (grain, slot, role) in [
+                    (false, part.shape, ""),
+                    (true, part.grain, ""),
+                    (true, part.metallic, " Metallic"),
+                    (true, part.roughness, " Roughness"),
+                ] {
+                    if let Some(slot) = slot {
+                        let [shapes, grains] = uses.entry(image_key(slot.key)).or_default();
+                        let (name, variants) = if grain { grains } else { shapes };
+                        if name.is_none() {
+                            *name = Some(format!("{}{dual}{role}", brush.name));
+                        }
+                        variants.insert(slot.inverted);
+                    }
+                }
+            }
+        }
+
+        // each tab's word for the pictures no brush uses, how many it has, the names taken
+        let mut tabs = [("Shape", 0u32, HashSet::new(), Vec::new()), ("Paper", 0u32, HashSet::new(), Vec::new())];
+        for &(file, _) in IMAGES {
+            if file == "blank.png" {
+                continue; // the presets use Brush-Preset-Blank
+            }
+            let sides = uses.remove(&stock_key(file)).unwrap_or_else(|| {
+                let side = |shown: bool| (None, if shown { BTreeSet::from([false]) } else { BTreeSet::new() });
+                let grain = EXTRA_GRAINS.contains(&file);
+                [side(!grain), side(grain)]
+            });
+            for ((word, unused, taken, images), (name, variants)) in tabs.iter_mut().zip(sides) {
+                if variants.is_empty() {
+                    continue;
+                }
+                let base = match name {
+                    _ if file == "brush-preset-blank.png" => "Blank".to_owned(),
+                    Some(name) => name,
+                    None => {
+                        *unused += 1;
+                        format!("{word} {unused}")
+                    }
+                };
+                // brushes in different sets can share a name
+                let mut own = base.clone();
+                let mut n = 2;
+                while !taken.insert(own.clone()) {
+                    own = format!("{base} {n}");
+                    n += 1;
+                }
+                for inverted in variants {
+                    let name = if inverted { format!("{own} (Inverted)") } else { own.clone() };
+                    images.push(LibraryImage { name, stock: StockImage { name: file.to_owned(), inverted } });
+                }
+            }
+        }
+        tabs.map(|(_, _, _, mut images)| {
+            images.sort_by_cached_key(|entry| sort_key(&entry.name));
+            images
+        })
+    });
+    let [shapes, grains] = &*TABS;
+    if grain { grains } else { shapes }
+}
+
+/// `name` with its numbers zero-padded, so that "Shape 2" sorts before "Shape 10".
+fn sort_key(name: &str) -> String {
+    let mut key = String::with_capacity(name.len() + 8);
+    let mut digits = String::new();
+    for c in name.chars().map(Some).chain([None]) {
+        if let Some(digit) = c.filter(char::is_ascii_digit) {
+            digits.push(digit);
+            continue;
+        }
+        if !digits.is_empty() {
+            key.push_str(&format!("{digits:0>8}"));
+            digits.clear();
+        }
+        key.extend(c);
+    }
+    key
 }
 
 #[cfg(test)]

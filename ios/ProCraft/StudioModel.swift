@@ -23,10 +23,9 @@ struct BrushAbout {
     let resetMade: Int64?
 }
 
-/// A shipped shape or grain image, as the source library shows it.
+/// A procedural grain shown in the plugin texture sheet.
 struct LibrarySource: Sendable {
     let name: String
-    let pixels: Data
     let image: UIImage?
 }
 
@@ -363,7 +362,7 @@ final class StudioModel {
     func keepSource(_ kind: SourceKind, pixels: Data, shipped: Int?) {
         var changed = false
         if let shipped {
-            changed = session.setStudioShippedSource(kind: kind, index: UInt32(shipped))
+            changed = session.setStudioLibrarySource(kind: kind, index: UInt32(shipped))
         } else if !pixels.isEmpty {
             changed = session.setStudioSource(kind: kind, pixels: pixels)
         }
@@ -539,13 +538,6 @@ enum SourceImages {
         return sourceFromPicture(rgba: Data(rgba), width: UInt32(w), height: UInt32(h))
     }
 
-    /// Library image `index`'s place among the shipped images: none for the grains' Blank, which
-    /// isn't one.
-    static func shipped(grain: Bool, index: Int) -> Int? {
-        guard grain else { return index }
-        return index >= 1 ? index - 1 : nil
-    }
-
     /// The shipped images, read once each: `grain`'s start with a blank one.
     static func library(grain: Bool) -> [LibrarySource] {
         libraryLock.lock()
@@ -554,7 +546,7 @@ enum SourceImages {
             return kept
         }
         let made = sourceLibrary(grain: grain).map {
-            LibrarySource(name: $0.name, pixels: $0.pixels, image: image($0.pixels, shape: false))
+            LibrarySource(name: $0.name, image: image($0.pixels, shape: false))
         }
         libraries[grain] = made
         return made

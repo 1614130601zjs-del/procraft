@@ -6,12 +6,14 @@ use std::sync::Arc;
 use procraft_engine::brush::{
     Brush, FULL_GRAIN_MOST, FullGrain, GrainFile, MaterialSource, ResetPoint, ShapeFile, Source, StockImage,
 };
+use procraft_engine::brushfile::Texture;
 use procraft_engine::curve::Curve;
 use procraft_engine::geom::{Affine, Vec2};
 use procraft_engine::studio::{MAX_GRAIN_SCALE, SliderCurve};
 use procraft_engine::textures;
 use procraft_gpu::{SphereLook, SpherePreview, wgpu};
 
+use crate::stock_images;
 use crate::{CanvasSession, PenSample, PointerKind, State, ToolKind};
 
 /// The curve through `points` (x, y pairs on the unit square) at `count` (2 to 1024) evenly
@@ -58,6 +60,25 @@ pub fn source_library(grain: bool) -> Vec<SourceImage> {
         .into_iter()
         .chain(images.into_iter().map(|i| SourceImage { name: i.name.to_owned(), pixels: i.pixels }))
         .collect()
+}
+
+/// Names in the studio's Shape or Grain tab, in picker order.
+#[uniffi::export]
+pub fn studio_source_library(grain: bool) -> Vec<String> {
+    stock_images::library(grain).iter().map(|entry| entry.name.clone()).collect()
+}
+
+/// A picker image, at thumbnail size or at the size used by the source editor.
+#[uniffi::export]
+pub fn studio_library_image(grain: bool, index: u32, full_size: bool) -> Vec<u8> {
+    let Some(entry) = stock_images::library(grain).get(index as usize) else { return Vec::new() };
+    let Some(source) = stock_images::source(textures::stock_key(&entry.stock.name), entry.stock.inverted) else {
+        return Vec::new();
+    };
+    if full_size && let Some(pixels) = source.pixels.sharper(source.pixels.most_side()) {
+        return pixels;
+    }
+    source.pixels.to_vec()
 }
 
 /// `pixels` (a square greyscale image, of any size) made to repeat without seams: the grain
@@ -480,6 +501,48 @@ impl CanvasSession {
         *own = None;
         *shipped = Some(index);
         *stock = None;
+        true
+    }
+
+    /// Picks one of the bundled images by its place in the studio's Source Library.
+    pub fn set_studio_library_source(&self, kind: SourceKind, index: u32) -> bool {
+        let Some(entry) = stock_images::library(kind.grain_like()).get(index as usize) else { return false };
+        let stock = &entry.stock;
+        let texture = Texture::Stock { name: stock.name.clone(), inverted: stock.inverted };
+        let (image, source, hardness) = match kind {
+            SourceKind::Shape => crate::brush_files::shape_for(&texture),
+            SourceKind::Grain => {
+                let (image, source) = crate::brush_files::grain_for(&texture, None);
+                (image, source, None)
+            }
+            SourceKind::Metallic | SourceKind::Roughness => {
+                let (image, source) = crate::brush_files::material_for(&texture);
+                (image, source, None)
+            }
+        };
+        let mut st = self.shared.lock();
+        let Some(brush) = st.studio_brush() else { return false };
+        let (own, shipped, _) = sources(brush, kind);
+        if *own == source && *shipped == image {
+            return false;
+        }
+        let Some(brush) = st.studio_change() else { return false };
+        if kind == SourceKind::Shape {
+            brush.shape_file = None;
+            if let Some(hardness) = hardness {
+                brush.hardness = hardness;
+            }
+        }
+        if kind == SourceKind::Grain {
+            brush.grain_file = source.as_ref().and_then(|source| {
+                let width = stock_images::width_of(source)?;
+                Some(GrainFile { source: source.id, width, full: None })
+            });
+        }
+        let (own, shipped, named) = sources(brush, kind);
+        *own = source;
+        *shipped = image;
+        *named = Some(stock.clone());
         true
     }
 
