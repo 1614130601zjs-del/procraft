@@ -3,7 +3,7 @@ import UIKit
 
 /// The brush's outline where the Pencil (or the pointer) hovers over the canvas, or where it
 /// paints: the brush's own shape at the size it paints on the screen, turned as a stamp laid there
-/// would be, as the core gives it, drawn as a thin dark line edged in white, or in the paint
+/// would be, as the core gives it, drawn as a thin dark line edged outside in white, or in the paint
 /// colour, as the brush says. Hovering, the brush's stamp fills it in the colour if its Hover fill
 /// says so, as the brush would paint at its estimated pressure; a brush whose own outline is none
 /// shows the light and dark rings unless that fill shows, so the cursor never goes missing.
@@ -24,6 +24,8 @@ final class BrushCursorView: UIView {
     private var brushRadius: CGFloat = 0
     private var outline = 1
     private var loops: [[Float]] = []
+    /// Per point of the loops, which way (and how far per unit) the light edge lies outside them.
+    private var edges: [[Float]] = []
     private var fillLook: HoverFill?
     private var opacity: CGFloat = 1
     private var colour: [Float] = []
@@ -78,6 +80,7 @@ final class BrushCursorView: UIView {
             outline = Int(session.currentBrushSetting(key: "cursor_outline").rounded())
             colour = session.color()
             loops = session.brushOutline()
+            edges = outlineEdges(loops: loops)
             // the fill only while hovering
             fillLook = painting ? nil : session.hoverFill()
             filled = fillLook != nil && refill(session, radius: painted ?? brushRadius * scale)
@@ -88,11 +91,13 @@ final class BrushCursorView: UIView {
         let fillR = radiusNow * CGFloat(min(max(look?.size ?? 0, 0), 1))
         let fillShown = look != nil && filled && fillR >= 1
         let lines = Self.lines(drawn, brushOutline: outline, filled: fillShown && strength >= Self.fillSeen)
-        if lines != style || reread {
+        let restyled = lines != style || reread
+        if restyled {
             style = lines
             restyle(pixels: pixels)
         }
-        if abs(radiusNow - radius) >= 0.25 || reread {
+        // (the light edge lies further out round the colour's wider line)
+        if abs(radiusNow - radius) >= 0.25 || restyled {
             radius = radiusNow
             reshape()
         }
@@ -186,12 +191,14 @@ final class BrushCursorView: UIView {
         return true
     }
 
-    /// Contrasting rings (white under black), or the colour over a light edge.
+    /// A dark ring, or the colour, with a light edge just outside it: the two read as one line on
+    /// any colour (dark on light paint, light on dark), where an edge on both sides showed two on
+    /// dark.
     private func restyle(pixels: CGFloat) {
         under.contentsScale = pixels
         over.contentsScale = pixels
         under.strokeColor = UIColor(white: 1, alpha: style == 2 ? 0.6 : 1).cgColor
-        under.lineWidth = 3
+        under.lineWidth = 1
         if style == 2, colour.count >= 3 {
             over.strokeColor = UIColor(red: CGFloat(colour[0]), green: CGFloat(colour[1]), blue: CGFloat(colour[2]), alpha: 1).cgColor
             over.lineWidth = 1.5
@@ -204,21 +211,32 @@ final class BrushCursorView: UIView {
     /// The brush's own loops (x, y pairs in brush diameters about its middle), or a circle for the
     /// round tip, about the layers' position.
     private func reshape() {
+        over.path = path(by: 0)
+        under.path = path(by: (over.lineWidth + under.lineWidth) / 2)
+    }
+
+    /// The loops (or the circle) moved `by` points along their light edge's way, outside them.
+    private func path(by: CGFloat) -> CGPath {
         let path = CGMutablePath()
         let across = 2 * radius
-        let drawn = loops.filter { $0.count >= 6 }
+        let drawn = loops.indices.filter { loops[$0].count >= 6 }
         if drawn.isEmpty {
-            path.addEllipse(in: CGRect(x: -radius, y: -radius, width: across, height: across))
+            let r = radius + by
+            path.addEllipse(in: CGRect(x: -r, y: -r, width: 2 * r, height: 2 * r))
         }
-        for loop in drawn {
-            path.move(to: CGPoint(x: CGFloat(loop[0]) * across, y: CGFloat(loop[1]) * across))
+        for k in drawn {
+            let loop = loops[k]
+            let edge = k < edges.count && edges[k].count == loop.count ? edges[k] : [Float](repeating: 0, count: loop.count)
+            let point = { (i: Int) in
+                CGPoint(x: CGFloat(loop[i]) * across + CGFloat(edge[i]) * by, y: CGFloat(loop[i + 1]) * across + CGFloat(edge[i + 1]) * by)
+            }
+            path.move(to: point(0))
             for i in stride(from: 2, to: loop.count - 1, by: 2) {
-                path.addLine(to: CGPoint(x: CGFloat(loop[i]) * across, y: CGFloat(loop[i + 1]) * across))
+                path.addLine(to: point(i))
             }
             path.closeSubpath()
         }
-        under.path = path
-        over.path = path
+        return path
     }
 }
 

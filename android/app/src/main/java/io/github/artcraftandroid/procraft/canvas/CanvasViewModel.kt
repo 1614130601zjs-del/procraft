@@ -26,6 +26,7 @@ import io.github.artcraftandroid.procraft.ui.GradientPreset
 import io.github.artcraftandroid.procraft.core.BrushInfo
 import io.github.artcraftandroid.procraft.core.BrushSetInfo
 import io.github.artcraftandroid.procraft.core.RecentBrush
+import io.github.artcraftandroid.procraft.core.outlineEdges
 import io.github.artcraftandroid.procraft.core.CanvasSession
 import io.github.artcraftandroid.procraft.core.ColourModel
 import io.github.artcraftandroid.procraft.core.ColourPlace
@@ -446,6 +447,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var cursorShape by mutableStateOf<List<List<Float>>>(emptyList())
         private set
 
+    /** Per point of [cursorShape], which way (and how far per unit) its light edge lies outside it. */
+    var cursorEdges by mutableStateOf<List<List<Float>>>(emptyList())
+        private set
+
     /**
      * How far the cursor's shape is turned on the screen past its own rotation (radians, clockwise),
      * as the stamps it stands for are (the core's): painting, as the newest stamp; hovering, as one
@@ -637,6 +642,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         cursorOutline = look.outline
         look.shape?.let {
             cursorShape = it
+            cursorEdges = outlineEdges(it)
             cursorShapeKey = look.shapeKey
         }
         look.stamp?.let {

@@ -30,6 +30,8 @@ const CURSOR_FILL_MOST: usize = 256;
 const CURSOR_FILL_FAINTEST: u8 = 8;
 /// A hover fill drawn at least this strong (the brush's opacity) shows by itself.
 const CURSOR_FILL_SEEN: f32 = 0.1;
+/// The brush cursor's light edge, how wide (points): beside its line, outside it.
+const CURSOR_EDGE: f32 = 1.0;
 
 /// A passing message under the top bar; a warning stays longer.
 struct Notice {
@@ -364,22 +366,29 @@ impl Overlays {
         if let Some((at, r, outline)) = self.outline() {
             // it stands in for the system's pointer (none drawn over it)
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            // the light edge just outside the line, so the two read as one line on any colour
             let (under, over) = match outline {
-                2 => (egui::Stroke::new(3.0, Color32::from_white_alpha(0x99)), egui::Stroke::new(1.5, current)),
-                _ => (egui::Stroke::new(3.0, Color32::WHITE), egui::Stroke::new(1.0, Color32::BLACK)),
+                2 => (egui::Stroke::new(CURSOR_EDGE, Color32::from_white_alpha(0x99)), egui::Stroke::new(1.5, current)),
+                _ => (egui::Stroke::new(CURSOR_EDGE, Color32::WHITE), egui::Stroke::new(1.0, Color32::BLACK)),
             };
-            for stroke in [under, over] {
+            let out = (over.width + under.width) / 2.0;
+            let edges = procraft_core::outline_edges(self.cursor_shape.clone());
+            for (stroke, by) in [(under, out), (over, 0.0)] {
                 if self.cursor_shape.is_empty() {
-                    ui.painter().circle_stroke(at, r, stroke);
+                    ui.painter().circle_stroke(at, r + by, stroke);
                 }
                 // the brush's own shape, across its diameter, turned as the stamps are
                 let (sin, cos) = self.cursor_turn.sin_cos();
-                for ring in &self.cursor_shape {
+                for (ring, edge) in self.cursor_shape.iter().zip(&edges) {
                     let points: Vec<Pos2> = ring
                         .as_chunks::<2>()
                         .0
                         .iter()
-                        .map(|&[x, y]| at + egui::vec2(x * cos - y * sin, x * sin + y * cos) * (2.0 * r))
+                        .zip(edge.as_chunks::<2>().0)
+                        .map(|(&[x, y], &[ex, ey])| {
+                            let (x, y) = (x * 2.0 * r + ex * by, y * 2.0 * r + ey * by);
+                            at + egui::vec2(x * cos - y * sin, x * sin + y * cos)
+                        })
                         .collect();
                     ui.painter().add(egui::Shape::closed_line(points, stroke));
                 }

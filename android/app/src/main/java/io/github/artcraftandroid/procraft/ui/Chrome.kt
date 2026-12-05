@@ -795,7 +795,7 @@ private val ThumbShadow: List<ShadowStep> by lazy { sideThumbShadow() }
 
 /**
  * The brush's outline where the pen paints or hovers, in the brush's own shape (the round tip's a
- * circle): a thin dark line with a light edge, or in the colour painted with. Hovering, the brush's
+ * circle): a thin dark line with a light edge outside it, or in the colour painted with. Hovering, the brush's
  * stamp fills it in the colour, as strong as the brush paints, if its Hover fill says so; and both
  * fade in once the pen has hovered a moment (none as it comes back from a stroke).
  */
@@ -832,36 +832,50 @@ fun BrushCursor(vm: CanvasViewModel) {
             }
         }
         // its loops across the brush's diameter, about where it is, turned as the stamps are
+        // (moved `by` pixels along its light edge's way, outside it)
         val (sin, cos) = kotlin.math.sin(turn) to kotlin.math.cos(turn)
-        val paths = shape.map { ring ->
+        val edges = vm.cursorEdges
+        fun paths(by: Float) = shape.mapIndexed { k, ring ->
+            val edge = edges.getOrNull(k)?.takeIf { it.size == ring.size }
             Path().apply {
                 for (i in 0 until ring.size / 2) {
-                    val (dx, dy) = ring[i * 2] to ring[i * 2 + 1]
-                    val x = at.x + (dx * cos - dy * sin) * r * 2f
-                    val y = at.y + (dx * sin + dy * cos) * r * 2f
+                    val dx = ring[i * 2] * r * 2f + (edge?.get(i * 2) ?: 0f) * by
+                    val dy = ring[i * 2 + 1] * r * 2f + (edge?.get(i * 2 + 1) ?: 0f) * by
+                    val x = at.x + dx * cos - dy * sin
+                    val y = at.y + dx * sin + dy * cos
                     if (i == 0) moveTo(x, y) else lineTo(x, y)
                 }
                 close()
             }
         }
-        fun outline(color: Color, width: Float) {
+        fun outline(color: Color, width: Float, by: Float = 0f) {
             val shown = color.copy(alpha = color.alpha * lines)
-            if (paths.isEmpty()) drawCircle(shown, r, at, style = Stroke(width))
-            for (p in paths) drawPath(p, shown, style = Stroke(width))
+            if (shape.isEmpty()) drawCircle(shown, r + by, at, style = Stroke(width))
+            for (p in paths(by)) drawPath(p, shown, style = Stroke(width))
+        }
+        // a line with a light edge just outside it, so the two read as one line on any colour:
+        // dark on light paint, light on dark (an edge on both sides showed two lines on dark)
+        fun edged(color: Color, width: Float, edge: Color) {
+            val edgeWidth = CURSOR_EDGE.dp.toPx()
+            outline(edge, edgeWidth, by = (width + edgeWidth) / 2f)
+            outline(color, width)
         }
         // (a fill at the faintest opacities is as good as none: the lines show with it; whether
         // it fills is what the brush paints, not how far it has faded in, so the lines don't
         // come and go as it does)
         if (lines > 0f) when (cursorLines(style, vm.cursorOutline, filled = fill != null && painted >= CURSOR_FILL_SEEN)) {
             CursorLines.NONE -> Unit
-            CursorLines.CONTRAST -> { outline(Color.White, 3.dp.toPx()); outline(Color.Black, 1.dp.toPx()) }
-            CursorLines.COLOUR -> { outline(Color(0x99FFFFFF), 3.dp.toPx()); outline(paint, 1.5.dp.toPx()) }
+            CursorLines.CONTRAST -> edged(Color.Black, 1.dp.toPx(), Color.White)
+            CursorLines.COLOUR -> edged(paint, 1.5.dp.toPx(), Color(0x99FFFFFF))
         }
     }
 }
 
 /** A hover fill drawn at least this strong (the brush's opacity) shows by itself. */
 private const val CURSOR_FILL_SEEN = 0.1f
+
+/** The brush cursor's light edge, how wide (dp): beside its line, outside it. */
+private const val CURSOR_EDGE = 1f
 
 /**
  * How strongly the hover fill shows: the opacity painted with ([opacity]), times what the brush's

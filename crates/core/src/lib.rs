@@ -57,6 +57,7 @@ mod colour_press;
 mod commands;
 mod crop;
 mod crop_edit;
+mod cursor_edge;
 mod cursor_turn;
 mod device;
 mod documents;
@@ -290,6 +291,7 @@ pub use colour_models::{
 pub use colour_press::{ColourPress, PressTurn};
 pub use commands::{AppCommand, CommandInfo};
 pub use crop_edit::{CropReadout, CropShown};
+pub use cursor_edge::outline_edges;
 pub use cursor_turn::{CursorHover, CursorPen};
 pub use device::keep_device;
 pub use filter_layers::PluginLayerFilter;
