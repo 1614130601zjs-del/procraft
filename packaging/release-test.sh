@@ -85,23 +85,31 @@ git -C "$repo" tag v1.0.1
 c "fix: four"
 git -C "$repo" tag v1.0.1-nightly.20261207.1
 notes() { (cd "$repo" && "$BASH" "$HERE/nightly-notes.sh" "$@") >"$out" || { echo "FAIL notes $*: exit $?"; failed=1; }; }
-# expect_notes <what> <the previous tag> <this tag>: the notes are the one line linking the two
+# about <commit>: the lines every nightly's notes open with, what a nightly is and its commit
+about() {
+  local full
+  full="$(git -C "$repo" rev-parse "$1^{commit}")"
+  printf '%s\n' "These are in-development builds between releases, to test fixes and features that might be implemented for major releases; feedback is welcome. Source: [${full:0:7}]($U/commit/$full)" "" "Nightly builds are (not stable)."
+}
+# expect_notes <what> <the previous tag> <this tag> [<the commit, else this tag>]: the opening
+# lines, then the line linking the two tags
 expect_notes() {
-  local line="A full list of changes from the previous release ($2) is available through the [Git commit log between the releases]($U/compare/$2...$3)."
-  diff <(printf '%s\n' "$line") "$out" >/dev/null || { echo "FAIL notes $1:"; diff <(printf '%s\n' "$line") "$out"; failed=1; }
+  local want
+  want="$(about "${4:-$3}")"$'\n\n'"A full list of changes from the previous release ($2) is available through the [Git commit log between the releases]($U/compare/$2...$3)."
+  diff <(printf '%s\n' "$want") "$out" >/dev/null || { echo "FAIL notes $1:"; diff <(printf '%s\n' "$want") "$out"; failed=1; }
 }
 notes v1.0.0-nightly.20261205.1
 expect_notes "after a release" v1.0.0 v1.0.0-nightly.20261205.1
 notes v1.0.0-nightly.20261206.1
 expect_notes "after a nightly" v1.0.0-nightly.20261205.1 v1.0.0-nightly.20261206.1
 notes v1.0.0-nightly.20261206.2 main~3
-expect_notes "on the same commit as the one before" v1.0.0-nightly.20261205.1 v1.0.0-nightly.20261206.2
+expect_notes "on the same commit as the one before" v1.0.0-nightly.20261205.1 v1.0.0-nightly.20261206.2 main~3
 notes v1.0.1-nightly.20261207.1
 expect_notes "after a release that followed nightlies" v1.0.1 v1.0.1-nightly.20261207.1
 notes v1.0.1-nightly.20261207.2 main
-expect_notes "not yet tagged, after a nightly" v1.0.1-nightly.20261207.1 v1.0.1-nightly.20261207.2
+expect_notes "not yet tagged, after a nightly" v1.0.1-nightly.20261207.1 v1.0.1-nightly.20261207.2 main
 notes v1.0.0
-diff <(echo "## What's Changed") "$out" >/dev/null || { echo "FAIL notes with no release before: $(cat "$out")"; failed=1; }
+diff <(about v1.0.0) "$out" >/dev/null || { echo "FAIL notes with no release before: $(cat "$out")"; failed=1; }
 GITHUB_SERVER_URL=https://example.com notes v1.0.0-nightly.20261205.1
 grep -qF "(https://example.com/owner/repo/compare/v1.0.0...v1.0.0-nightly.20261205.1)." "$out" ||
   { echo "FAIL notes on another server: $(cat "$out")"; failed=1; }
