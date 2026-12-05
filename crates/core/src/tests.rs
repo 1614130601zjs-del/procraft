@@ -30024,3 +30024,25 @@ fn layer_thumbnails_are_kept_with_the_artwork_and_shown_before_its_canvas() {
     assert!(kept_file(first).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Undo past the history's start names no step (Discord, 12-04): the step undone last was named
+/// again at each further undo, and the app's notice showed it every time. Redo past its end alike.
+#[test]
+fn an_undo_with_nothing_left_to_undo_names_no_step() {
+    let Some(s) = session(200, 200) else { return };
+    s.set_brush_size(0.1);
+    stroke_across(&s, 100.0, 20.0, 180.0);
+    let undone = s.undo();
+    assert!(undone.is_some(), "the stroke's undo is named");
+    assert!(!s.info().can_undo);
+    for k in 0..3 {
+        assert_eq!(s.undo(), None, "undo {k} with nothing left");
+    }
+    assert!(s.info().can_redo, "the stroke can still be redone");
+    assert_eq!(s.redo(), undone, "the stroke's redo is named as its undo was");
+    for k in 0..3 {
+        assert_eq!(s.redo(), None, "redo {k} with nothing left");
+    }
+    // the history as it was: the stroke undone once more, by name
+    assert_eq!(s.undo(), undone);
+}

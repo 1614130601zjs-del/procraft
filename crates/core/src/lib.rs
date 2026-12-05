@@ -4487,7 +4487,11 @@ impl CanvasSession {
         }
         // cloning, the source goes back to where it was before the stroke
         self.shared.lock().adjust.puck_step(true);
-        self.edit(true);
+        // nothing left to undo: no step is named (the step undone last was, again at every undo,
+        // and the app showed its notice each time)
+        if !self.edit(true) {
+            return None;
+        }
         self.shared.lock().canvas.as_deref().and_then(Canvas::redo_name_ahead)
     }
 
@@ -4557,7 +4561,10 @@ impl CanvasSession {
             return name;
         }
         self.shared.lock().adjust.puck_step(false);
-        self.edit(false);
+        // nothing left to redo: no step is named
+        if !self.edit(false) {
+            return None;
+        }
         self.shared.lock().canvas.as_deref().and_then(Canvas::undo_name_ahead)
     }
 
@@ -4676,8 +4683,11 @@ impl CanvasSession {
     /// Undo (`undo`) or redo, after finishing any open stroke; done at once, so the document is
     /// current when this returns, but for the step of a stroke whose end the frames are still
     /// laying: that waits behind it in the queue, the history read as it will be meanwhile.
-    fn edit(&self, undo: bool) {
+    /// Returns whether the history moved: with nothing left to undo (redo), it doesn't.
+    fn edit(&self, undo: bool) -> bool {
         let f: fn(&mut Canvas) = if undo { Canvas::undo } else { Canvas::redo };
+        // (read on the canvas stepped, before a tile's choice followed moves to another channel's)
+        let ahead = |st: &State| st.canvas.as_deref().map(Canvas::steps_ahead);
         // text being edited is kept first: it is the step undone
         self.text_end(true);
         let mut guard = self.shared.lock();
@@ -4686,23 +4696,27 @@ impl CanvasSession {
         // painting an adjustment on (cloning, or painted nowhere: see `step_painted_on`), undo and
         // redo step through the canvas's steps and it stays open
         if st.adjusting && st.pencil {
+            let before = ahead(st);
             st.restart_painted_on(f);
             st.flush();
+            let moved = ahead(st) != before;
             st.revision += 1;
             self.shared.frame(st);
-            return;
+            return moved;
         }
         st.settle();
         // the step a stroke whose end the frames are still laying (a share at a time): taken back,
         // or brought back, by an undo (redo) queued behind it, shown by the frame that lays it. Its
         // history, as it will be, is what the app reads meanwhile (see `Canvas::can_undo`)
         if st.frames_lay_elsewhere() && st.canvas.as_ref().is_some_and(|c| c.steps_a_queued_stroke(undo)) {
+            let before = ahead(st);
             if let Some(canvas) = st.canvas.as_mut() {
                 f(canvas);
             }
+            let moved = ahead(st) != before;
             st.revision += 1;
             self.shared.frame(st);
-            return;
+            return moved;
         }
         // any other step: the frames lay what they lay a share at a time first, the canvas let go
         // meanwhile (laid at once here, it held the app for seconds)
@@ -4714,9 +4728,12 @@ impl CanvasSession {
         let st = &mut *guard;
         st.flush();
         let before = st.canvas.as_ref().map(|c| (c.undo_step(), c.redo_step()));
+        let counts = ahead(st);
+        let mut moved = false;
         if let Some(canvas) = st.canvas.as_mut() {
             f(canvas);
             st.flush();
+            moved = ahead(st) != counts;
             // a stroke on a model's colour painted its roughness and metalness too; a tile's choice
             // chooses again what was before (or after) it
             if let Some(before) = before {
@@ -4730,6 +4747,7 @@ impl CanvasSession {
             st.revision += 1;
             self.shared.frame(st);
         }
+        moved
     }
 }
 
