@@ -28,11 +28,24 @@
 # holding up the release; so do Windows on ARM's and Linux on ARM's (also built on the public
 # repository alone).
 #
-# A manual run (Actions › Release › Run workflow) is a dry run: it builds them at the version in
-# gradle.properties (the iPad's whatever RELEASE_IPAD says) and keeps them as the run's artifacts,
-# and releases nothing. It also signs the iPad app with the team's certificate and profile when
-# the IOS_* secrets exist (procraft-<version>-ipados.ipa), for testers whose devices the profile
-# lists; that one is never released.
+# A nightly: push a tag v<version>-nightly.<YYYYMMDD>.<n>, the version in gradle.properties, the day
+# it is built and that day's build number, 1 for the first (`git tag v0.0.8-beta-nightly.20261205.1`
+# and push it). It is built as a release is, every platform, with the release key, and drafted the
+# same way, but as a pre-release (never the latest) titled "ProCraft <tag> (nightly)", whose notes
+# the run writes itself: one line linking to the commits since the tag before it, a nightly or a
+# release (packaging/nightly-notes.sh). Its files are procraft-<version>-nightly.<date>.<n>-...
+# gradle.properties keeps <version> and the version code: only the build carries the nightly's
+# name (the Android version name, About and the log on every platform), so it installs over the
+# release it was built from, and the next release installs over it. Nightlies are how fixes reach
+# testers between releases, in place of the hand-run test builds below. None is ever deleted.
+# packaging/release-name.sh checks the tag (packaging/release-test.sh tests it and the notes).
+#
+# A manual run (Actions › Release › Run workflow) is a dry run, a test build: it builds them at the
+# version in gradle.properties (the iPad's whatever RELEASE_IPAD says) and keeps them as the run's
+# artifacts, and releases nothing. Nightlies replace these for testers, but it still works. It also
+# signs the iPad app with the team's certificate and profile when the IOS_* secrets exist
+# (procraft-<version>-ipados.ipa), for testers whose devices the profile lists; that one is never
+# released.
 name: Release
 
 on:
@@ -83,6 +96,9 @@ jobs:
     needs: stock-quick-looks
     name: APK
     runs-on: ubuntu-24.04
+    outputs:
+      title: ${{ steps.v.outputs.title }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -92,19 +108,10 @@ jobs:
 
       - id: v
         name: Resolve version
+        # the tag must be the version gradle.properties names, or a nightly of it
         run: |
-          listed="$(sed -n 's/^procraft\.version=//p' android/gradle.properties)"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then v="${GITHUB_REF_NAME#v}"; else v="$listed"; fi
-          if ! printf '%s' "$v" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
-            echo "::error::'$v' is not a version like 1.2.3 or 1.2.3-beta"
-            exit 1
-          fi
-          # the tag must be the version gradle.properties names
-          if [ "$v" != "$listed" ]; then
-            echo "::error::the tag is v$v but gradle.properties says procraft.version=$listed: set it (and procraft.versionCode) before tagging"
-            exit 1
-          fi
-          echo "version=$v" >>"$GITHUB_OUTPUT"
+          bash packaging/release-name.sh "$GITHUB_OUTPUT"
+          v="$(sed -n 's/^version=//p' "$GITHUB_OUTPUT")"
           echo "### v$v (\`${GITHUB_SHA::9}\`)" >>"$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-java@v4
@@ -235,6 +242,8 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
         run: ./packaging/windows/package.ps1
 
       - name: Install nfpm
@@ -248,6 +257,8 @@ jobs:
         if: runner.os == 'Linux'
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
         run: bash packaging/linux/package.sh
 
       - name: Files
@@ -304,6 +315,8 @@ jobs:
       - name: Package for macOS
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
         run: bash packaging/macos/package.sh
 
       - name: Remove the signing keychain and key
@@ -358,6 +371,8 @@ jobs:
       - name: Build the IPA
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
           # the Recent artwork widget comes along once the repository's variable IPAD_WIDGET is
           # true (its signing set up: ios/widget.yml)
           PROCRAFT_WIDGET: ${{ vars.IPAD_WIDGET == 'true' && 'YES' || 'NO' }}
@@ -441,6 +456,8 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
           ARCH: arm64
         run: ./packaging/windows/package.ps1
 
@@ -496,6 +513,8 @@ jobs:
       - name: Package for Linux on ARM
         env:
           VERSION: ${{ steps.v.outputs.version }}
+          # the version the app shows (About, the log): a nightly's whole name
+          PROCRAFT_APP_VERSION: ${{ steps.v.outputs.version }}
         run: bash packaging/linux/package.sh
 
       - name: Files
@@ -519,7 +538,16 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
+      TITLE: ${{ needs.apk.outputs.title }}
+      PRERELEASE: ${{ needs.apk.outputs.prerelease }}
     steps:
+      # a nightly's notes name the tag before it: the history and the tags, no files' history
+      - uses: actions/checkout@v4
+        if: ${{ needs.apk.outputs.prerelease == 'true' }}
+        with:
+          fetch-depth: 0
+          filter: tree:0
+
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -531,5 +559,13 @@ jobs:
 
       - name: Draft the release
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
-          echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+          if [ "$PRERELEASE" = true ]; then
+            # a nightly: a pre-release, never the latest, its notes the one line linking to the
+            # commits since the tag before it
+            bash packaging/nightly-notes.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
+            gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
+            echo "Draft pre-release **$GITHUB_REF_NAME** is ready, its notes written: publish it." >>"$GITHUB_STEP_SUMMARY"
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "## What's Changed" -- dist/*
+            echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
+          fi

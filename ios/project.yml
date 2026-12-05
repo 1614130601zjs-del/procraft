@@ -60,6 +60,8 @@ targets:
         CFBundleDisplayName: ProCraft
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # a nightly's whole name (ios/build-ipa.sh), empty in a release
+        ProCraftNightly: $(PROCRAFT_NIGHTLY)
         ITSAppUsesNonExemptEncryption: false
         LSRequiresIPhoneOS: true
         UIApplicationSceneManifest:

@@ -15,13 +15,19 @@ val rustAbis: List<String> =
 val minApi = 26
 
 // The app's version: gradle.properties' procraft.version, or the version tag's when the release
-// workflow builds a release. The version code follows from it (0.0.1-beta → 101, 0.0.1-beta.2 →
-// 102, 0.0.1 → 199, 0.1.0-beta → 10001), so a pre-release comes before its release and every
-// release before the next version's pre-releases; times ten plus the ABI of a one-ABI build
-// (armeabi-v7a 1, arm64-v8a 2, x86_64 3; 0 for several), so each APK of a release has its own code.
+// workflow builds a release or a nightly. The version code follows from it (0.0.1-beta → 101,
+// 0.0.1-beta.2 → 102, 0.0.1 → 199, 0.1.0-beta → 10001), so a pre-release comes before its release
+// and every release before the next version's pre-releases; times ten plus the ABI of a one-ABI
+// build (armeabi-v7a 1, arm64-v8a 2, x86_64 3; 0 for several), so each APK of a release has its
+// own code. A nightly (<version>-nightly.<YYYYMMDD>.<n>) is named in full, so About and the log say
+// which build runs, but keeps its version's code: Android installs an APK over one with the same
+// code, so a nightly goes over the release it was built from (and that release back over it), and
+// the next release's higher code over it. The core's library is built with the same name
+// (PROCRAFT_APP_VERSION).
 val appVersion: String = providers.gradleProperty("procraft.version").get()
 val appVersionCode: Int = run {
-    val m = requireNotNull(Regex("""(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z-]+?(\.(\d+))?)?""").matchEntire(appVersion)) {
+    val released = appVersion.replace(Regex("""-nightly\.\d{8}\.[1-9]\d*$"""), "")
+    val m = requireNotNull(Regex("""(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z-]+?(\.(\d+))?)?""").matchEntire(released)) {
         "procraft.version $appVersion is not a version like 1.2.3, 1.2.3-beta or 1.2.3-beta.4"
     }
     val (major, minor, patch) = m.groupValues.subList(1, 4).map { it.toInt() }
@@ -65,6 +71,7 @@ abstract class CargoNdkBuild : DefaultTask() {
     @get:Input abstract val ndkDir: Property<String>
     @get:Input abstract val abis: ListProperty<String>
     @get:Input abstract val apiLevel: Property<Int>
+    @get:Input abstract val appVersion: Property<String>
     @get:OutputDirectory abstract val outputDir: DirectoryProperty
 
     @TaskAction
@@ -85,6 +92,7 @@ abstract class CargoNdkBuild : DefaultTask() {
         execOperations.exec {
             workingDir(workspaceDir.get())
             environment("ANDROID_NDK_HOME", ndkDir.get())
+            environment("PROCRAFT_APP_VERSION", appVersion.get())
             environment("CARGO_ENCODED_RUSTFLAGS", remap.joinToString("\u001f"))
             // never incremental: it splits the code differently, and the library would differ from a release's
             environment("CARGO_INCREMENTAL", "0")
@@ -188,6 +196,8 @@ android {
 androidComponents {
     onVariants { variant ->
         val name = variant.name.replaceFirstChar { it.uppercase() }
+        // the task's own appVersion hides the script's inside the block
+        val appVersionName = appVersion
         val cargoBuild = tasks.register<CargoNdkBuild>("cargoBuild$name") {
             group = "rust"
             description = "Builds libprocraft_core.so for $rustAbis"
@@ -196,6 +206,7 @@ androidComponents {
             ndkDir.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
             abis.set(rustAbis)
             apiLevel.set(minApi)
+            appVersion.set(appVersionName)
             // cargo knows what changed
             outputs.upToDateWhen { false }
         }

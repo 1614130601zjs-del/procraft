@@ -454,7 +454,8 @@ struct ActionsPanel: View {
                         }
                     }),
                     .act("About ProCraft", action: {
-                        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+                        let version = AppLog.nightlyName
+                            ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
                         model.saying = ("ProCraft", "Version \(version)")
                     }),
                     .act("Licences", action: {

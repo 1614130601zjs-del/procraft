@@ -11,8 +11,9 @@
 //!   nine digits, and "+" after them where the files differ from it; "unknown" without either. A
 //!   shared log says which build it came from: every test build of a version names that version.
 //! - PROCRAFT_VERSION: the app's version, the one number a release is tagged with
-//!   (procraft.version in android/gradle.properties, as the desktop app reads it too): version 2
-//!   plugins say the oldest app they run on, and are held to it.
+//!   (procraft.version in android/gradle.properties, as the desktop app reads it too), or a
+//!   nightly's whole name (PROCRAFT_APP_VERSION, <version>-nightly.<date>.<n>): version 2 plugins
+//!   say the oldest app they run on, and are held to it.
 
 use std::path::{Path, PathBuf};
 
@@ -58,11 +59,22 @@ fn main() {
     previews.push(PathBuf::from(LOCK));
     println!("cargo:rustc-env=PROCRAFT_PREVIEW_KEY={:016x}", key_of(&previews));
     println!("cargo:rerun-if-changed={PROPERTIES}");
-    let version = std::fs::read_to_string(PROPERTIES)
+    // a nightly's whole name (<version>-nightly.<date>.<n>), which the release workflow and the
+    // Android build give as PROCRAFT_APP_VERSION, else gradle.properties' version
+    println!("cargo:rerun-if-env-changed=PROCRAFT_APP_VERSION");
+    let version = std::env::var("PROCRAFT_APP_VERSION")
         .ok()
-        .and_then(|text| text.lines().find_map(|l| l.trim().strip_prefix("procraft.version=").map(str::to_owned)))
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string(PROPERTIES)
+                .ok()
+                .and_then(|text| {
+                    text.lines().find_map(|l| l.trim().strip_prefix("procraft.version=").map(str::to_owned))
+                })
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
         .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
     println!("cargo:rustc-env=PROCRAFT_VERSION={version}");
     println!("cargo:rustc-env=PROCRAFT_COMMIT={}", commit());
