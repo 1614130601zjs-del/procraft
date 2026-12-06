@@ -83,6 +83,7 @@ mod history;
 mod hooks;
 mod host;
 mod hues;
+mod i18n;
 #[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
@@ -314,6 +315,7 @@ pub use gradients::{GradientInfo, GradientStop, Gradients};
 pub use guide::{GuideInfo, GuideType, GuideUnit, SymmetryType};
 pub use history::{COLOUR_HOLD_MS, ColourHistory};
 pub use hues::{HueControl, RING_HUES, SLIDER_HUES, hue_at, hue_position, hue_stops};
+pub use i18n::{app_language, configure_app_language, tr, trf};
 pub use kept_colours::{COLOUR_WRITE_GAP_MS, FIRST_BRUSH_COLOUR, FIRST_MASK_COLOUR, FIRST_SECOND_COLOUR, KeptColours};
 pub use keys::{KEY_ZOOM, KeyCombo, KeyDrag, KeyShortcut, ShortcutGroup, ShortcutRow, key_shortcut, key_shortcut_list};
 pub use layer_bundle::{LayerBundle, LayerDrop};
@@ -362,6 +364,7 @@ pub use presets::{
     preset_number, preset_width, presets_from_json, presets_json, profile_chip, standard_presets,
 };
 pub use pressure::{pen_pressure, pen_pressure_scale};
+pub use procraft_engine::message;
 pub use project::{
     ArtworkInfo, Leaving, PdfBook, export_file_name, read_signature, save_failure_said, write_photo, write_signature,
 };
@@ -1917,10 +1920,10 @@ fn close_stroke(
 ) {
     // what undo calls it
     canvas.name_next_step(match canvas.stroke_tool() {
-        Some(StrokeTool::Erase) => "Erase stroke",
-        Some(StrokeTool::Smudge) => "Smudge stroke",
+        Some(StrokeTool::Erase) => crate::message!("Erase stroke"),
+        Some(StrokeTool::Smudge) => crate::message!("Smudge stroke"),
         _ if canvas.is_pencil() => FILTER_STROKE,
-        _ => "Paint stroke",
+        _ => crate::message!("Paint stroke"),
     });
     lay_stroke(canvas, builder, second, guide);
 }
@@ -4670,7 +4673,7 @@ impl CanvasSession {
             _ => None,
         };
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step("clear layer");
+            canvas.name_next_step(crate::message!("clear layer"));
             match painted {
                 Some(painted) => canvas.clear_layer_within(current, painted),
                 None => canvas.clear_layer(current),

@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.BlurMaskFilter
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -41,7 +42,7 @@ internal fun loupeMiddle(pick: PickState, density: Float) = IntOffset(pick.x.rou
 @Composable
 fun PickingBar(modifier: Modifier = Modifier, fromReference: Boolean = false) {
     Box(modifier.fillMaxWidth().height(24.dp).background(Pc.MessageBar), contentAlignment = Alignment.Center) {
-        Text(if (fromReference) "Picking color from reference" else "Picking color from canvas", color = Pc.MessageText, fontSize = 14.sp)
+        Text(if (fromReference) tr("Picking color from reference") else tr("Picking color from canvas"), color = Pc.MessageText, fontSize = 14.sp)
     }
 }
 

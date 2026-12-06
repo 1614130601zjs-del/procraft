@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// What the apps say, once, when the storage is full.
-pub const NO_ROOM: &str = "Not enough storage: free some space to keep saving";
+pub const NO_ROOM: &str = crate::message!("Not enough storage: free some space to keep saving");
 
 /// The system's numbers for a full storage: no space left, and a quota met.
 #[cfg(windows)]
@@ -103,7 +103,11 @@ pub(crate) fn full_writes() -> u64 {
 /// save works again; any other failure as [`crate::save_failure_said`] puts it.
 #[uniffi::export]
 pub fn save_failure_to_tell(reason: String) -> Option<String> {
-    if says_full(&reason) { tell_full().then(|| NO_ROOM.to_owned()) } else { Some(crate::save_failure_said(reason)) }
+    if says_full(&reason) {
+        tell_full().then(|| crate::tr(NO_ROOM).to_owned())
+    } else {
+        Some(crate::save_failure_said(reason))
+    }
 }
 
 /// What is asked when an artwork being left couldn't be saved for `reason` (the save's error),
@@ -111,14 +115,17 @@ pub fn save_failure_to_tell(reason: String) -> Option<String> {
 /// leaving without saving loses. The storage full says so first, plainly.
 pub(crate) fn leave_unsaved_said(reason: &str, ever_saved: bool) -> (String, String) {
     let loses = if ever_saved {
-        "Leaving without saving loses the changes made since it was last saved."
+        crate::tr("Leaving without saving loses the changes made since it was last saved.")
     } else {
-        "Leaving without saving loses this artwork."
+        crate::tr("Leaving without saving loses this artwork.")
     };
     if says_full(reason) {
-        ("Not enough storage".to_owned(), format!("Free some space to keep saving. {loses}"))
+        (
+            crate::tr("Not enough storage").to_owned(),
+            crate::trf("Free some space to keep saving. {0}", &[("0", &loses)]),
+        )
     } else {
-        ("This artwork couldn't be saved".to_owned(), loses.to_owned())
+        (crate::tr("This artwork couldn't be saved").to_owned(), loses.to_owned())
     }
 }
 

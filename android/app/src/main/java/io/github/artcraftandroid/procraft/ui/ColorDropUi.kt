@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import android.os.SystemClock
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Canvas
@@ -200,7 +201,7 @@ fun DropBandUi(vm: CanvasViewModel) {
         Column(Modifier.graphicsLayer { translationY = -(1f - shown.value) * size.height }) {
             Box(Modifier.fillMaxWidth().height(32.dp).background(if (Pc.light) BandLight else BandDark), contentAlignment = Alignment.Center) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("ColorDrop", color = ink, fontSize = 16.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    Text(tr("ColorDrop"), color = ink, fontSize = 16.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     Spacer(Modifier.width(13.dp))
                     if (what == DropBand.FILLING) {
                         // the tick ends filling
@@ -220,14 +221,14 @@ fun DropBandUi(vm: CanvasViewModel) {
                             Modifier.size(101.dp, 20.dp).clip(RoundedCornerShape(10.dp)).background(blue).press { vm.continueFilling() },
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text("Continue filling", color = Color.White, fontSize = 11.7.sp, maxLines = 1)
+                            Text(tr("Continue filling"), color = Color.White, fontSize = 11.7.sp, maxLines = 1)
                         }
                     }
                 }
             }
             if (vm.dropSliding) {
                 Box(Modifier.fillMaxWidth().height(24.dp).background(if (Pc.light) RowLight else RowDark), contentAlignment = Alignment.Center) {
-                    Text("Threshold ${(vm.dropThreshold * 100).roundToInt()}%", color = ink, fontSize = 14.4.sp, maxLines = 1)
+                    Text(tr("Threshold {0}%", (vm.dropThreshold * 100).roundToInt()), color = ink, fontSize = 14.4.sp, maxLines = 1)
                 }
             }
             if (what == DropBand.DRAGGING || what == DropBand.FILLING) {

@@ -71,7 +71,7 @@ impl CanvasPreset {
         let whole = |k: &str, or: u64| j.get(k).and_then(serde_json::Value::as_u64).unwrap_or(or) as u32;
         let flag = |k: &str| j.get(k).and_then(serde_json::Value::as_bool).unwrap_or(false);
         CanvasPreset {
-            name: text("name", "Untitled Canvas"),
+            name: text("name", crate::tr("Untitled Canvas")),
             unit: text("unit", "px"),
             size_width: number("width", 1080.0),
             size_height: number("height", 1080.0),
@@ -121,9 +121,9 @@ pub fn preset_height(preset: CanvasPreset) -> u32 {
 pub fn preset_label(preset: CanvasPreset) -> String {
     let (w, h) = (preset_number(preset.size_width), preset_number(preset.size_height));
     if preset.unit == "in" {
-        format!("{w}\u{2033} \u{d7} {h}\u{2033}")
+        crate::trf("{0}\u{2033} \u{d7} {1}\u{2033}", &[("0", &w), ("1", &h)])
     } else {
-        format!("{w} \u{d7} {h}{}", preset.unit)
+        crate::trf("{0} \u{d7} {1}{2}", &[("0", &w), ("1", &h), ("2", &preset.unit)])
     }
 }
 
@@ -144,13 +144,13 @@ pub fn profile_chip(profile: String) -> String {
 pub fn standard_presets() -> Vec<CanvasPreset> {
     let comic = cmyk_profiles().into_iter().next().unwrap_or_else(|| SRGB.to_owned());
     vec![
-        CanvasPreset::new("Square", "px", (2048.0, 2048.0), 132.0, SRGB),
+        CanvasPreset::new(crate::tr("Square"), "px", (2048.0, 2048.0), 132.0, SRGB),
         CanvasPreset::new("4K", "px", (4096.0, 1714.0), 132.0, SRGB),
         CanvasPreset::new("A4", "mm", (210.0, 297.0), 300.0, SRGB),
-        CanvasPreset::new("4 \u{d7} 6 Photo", "in", (6.0, 4.0), 300.0, SRGB),
-        CanvasPreset::new("Paper", "in", (11.0, 8.5), 300.0, SRGB),
+        CanvasPreset::new(crate::tr("4 \u{d7} 6 Photo"), "in", (6.0, 4.0), 300.0, SRGB),
+        CanvasPreset::new(crate::tr("Paper"), "in", (11.0, 8.5), 300.0, SRGB),
         // printed: CMYK
-        CanvasPreset::new("Comic", "in", (6.0, 9.5), 400.0, &comic),
+        CanvasPreset::new(crate::tr("Comic"), "in", (6.0, 9.5), 400.0, &comic),
     ]
 }
 

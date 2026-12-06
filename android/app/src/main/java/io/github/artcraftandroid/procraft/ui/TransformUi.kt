@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.BlurMaskFilter
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -273,30 +274,30 @@ fun TransformToolbar(vm: CanvasViewModel, screenWidth: Dp, modifier: Modifier = 
         onBackground = { vm.transformPopup = TransformPopup.NONE },
         modifier = modifier,
         segments = {
-            Segment(PcIcons.Freeform, "Freeform", vm.transformKind == TransformKind.FREEFORM, iconSize = 43.dp) { vm.chooseTransformKind(TransformKind.FREEFORM) }
-            Segment(PcIcons.Uniform, "Uniform", vm.transformKind == TransformKind.UNIFORM, iconSize = 43.dp) { vm.chooseTransformKind(TransformKind.UNIFORM) }
-            Segment(PcIcons.Distort, "Distort", vm.transformKind == TransformKind.DISTORT, iconSize = 43.dp) { vm.chooseTransformKind(TransformKind.DISTORT) }
-            Segment(PcIcons.Warp, "Warp", vm.transformKind == TransformKind.WARP, iconSize = 43.dp) { vm.chooseTransformKind(TransformKind.WARP) }
+            Segment(PcIcons.Freeform, tr("Freeform"), vm.transformKind == TransformKind.FREEFORM, iconSize = 43.dp) { vm.chooseTransformKind(TransformKind.FREEFORM) }
+            Segment(PcIcons.Uniform, tr("Uniform"), vm.transformKind == TransformKind.UNIFORM, iconSize = 43.dp) { vm.chooseTransformKind(TransformKind.UNIFORM) }
+            Segment(PcIcons.Distort, tr("Distort"), vm.transformKind == TransformKind.DISTORT, iconSize = 43.dp) { vm.chooseTransformKind(TransformKind.DISTORT) }
+            Segment(PcIcons.Warp, tr("Warp"), vm.transformKind == TransformKind.WARP, iconSize = 43.dp) { vm.chooseTransformKind(TransformKind.WARP) }
         },
     ) { w ->
             val popup = vm.transformPopup
             // a long name smaller only where the buttons are narrow
             val long = if (w < TransformButtonRoomy) 11.sp else 12.5.sp
             if (vm.transformKind == TransformKind.WARP) {
-                ToolbarButton(PcIcons.AdvancedMesh, "Advanced Mesh", active = vm.advancedMesh, width = w, iconSize = 28.8.dp, labelSize = long) { vm.toggleAdvancedMesh() }
+                ToolbarButton(PcIcons.AdvancedMesh, tr("Advanced Mesh"), active = vm.advancedMesh, width = w, iconSize = 28.8.dp, labelSize = long) { vm.toggleAdvancedMesh() }
             } else {
-                ToolbarButton(PcIcons.Snapping, "Snapping", active = popup == TransformPopup.SNAPPING, width = w, iconSize = 44.dp) {
+                ToolbarButton(PcIcons.Snapping, tr("Snapping"), active = popup == TransformPopup.SNAPPING, width = w, iconSize = 44.dp) {
                     vm.transformPopup = if (popup == TransformPopup.SNAPPING) TransformPopup.NONE else TransformPopup.SNAPPING
                 }
             }
-            ToolbarButton(PcIcons.FlipHorizontal, "Flip Horizontal", width = w, iconSize = 50.dp) { vm.transformAction(TransformAction.FLIP_HORIZONTAL) }
-            ToolbarButton(PcIcons.FlipVertical, "Flip Vertical", width = w, iconSize = 50.dp) { vm.transformAction(TransformAction.FLIP_VERTICAL) }
-            ToolbarButton(PcIcons.Rotate45, "Rotate 45°", width = w, iconSize = 44.dp) { vm.transformAction(TransformAction.ROTATE45) }
-            ToolbarButton(PcIcons.FitToCanvas, "Fit to Canvas", width = w, iconSize = 35.dp) { vm.transformAction(TransformAction.FIT_TO_CANVAS) }
+            ToolbarButton(PcIcons.FlipHorizontal, tr("Flip Horizontal"), width = w, iconSize = 50.dp) { vm.transformAction(TransformAction.FLIP_HORIZONTAL) }
+            ToolbarButton(PcIcons.FlipVertical, tr("Flip Vertical"), width = w, iconSize = 50.dp) { vm.transformAction(TransformAction.FLIP_VERTICAL) }
+            ToolbarButton(PcIcons.Rotate45, tr("Rotate 45°"), width = w, iconSize = 44.dp) { vm.transformAction(TransformAction.ROTATE45) }
+            ToolbarButton(PcIcons.FitToCanvas, tr("Fit to Canvas"), width = w, iconSize = 35.dp) { vm.transformAction(TransformAction.FIT_TO_CANVAS) }
             ToolbarButton(PcIcons.Interpolation, interpolationName(vm.interpolation, short = true), active = popup == TransformPopup.INTERPOLATION, width = w, iconSize = 44.dp) {
                 vm.transformPopup = if (popup == TransformPopup.INTERPOLATION) TransformPopup.NONE else TransformPopup.INTERPOLATION
             }
-            ToolbarButton(PcIcons.TransformReset, "Reset", width = w, iconSize = 44.dp) { vm.transformAction(TransformAction.RESET) }
+            ToolbarButton(PcIcons.TransformReset, tr("Reset"), width = w, iconSize = 44.dp) { vm.transformAction(TransformAction.RESET) }
     }
 }
 
@@ -452,9 +453,9 @@ internal fun ToolbarButton(
 }
 
 private fun interpolationName(i: Interpolation, short: Boolean): String = when (i) {
-    Interpolation.NEAREST -> if (short) "Nearest" else "Nearest Neighbor"
-    Interpolation.BILINEAR -> "Bilinear"
-    Interpolation.BICUBIC -> "Bicubic"
+    Interpolation.NEAREST -> if (short) tr("Nearest") else tr("Nearest Neighbor")
+    Interpolation.BILINEAR -> tr("Bilinear")
+    Interpolation.BICUBIC -> tr("Bicubic")
 }
 
 /**
@@ -537,7 +538,7 @@ internal fun MenuLabel(text: String, color: Color = MenuText, modifier: Modifier
 
 @Composable
 private fun InterpolationMenu(vm: CanvasViewModel) {
-    MenuTitle("Interpolation")
+    MenuTitle(tr("Interpolation"))
     Spacer(Modifier.height(10.dp))
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
         val all = listOf(Interpolation.NEAREST, Interpolation.BILINEAR, Interpolation.BICUBIC)
@@ -563,22 +564,22 @@ private fun InterpolationMenu(vm: CanvasViewModel) {
 @Composable
 private fun SnappingMenu(vm: CanvasViewModel) {
     val g = vm.guides
-    MenuTitle("Settings")
+    MenuTitle(tr("Settings"))
     Spacer(Modifier.height(4.dp))
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
-        SwitchRow("Magnetics", g.magnetics) { vm.changeGuides(g.copy(magnetics = !g.magnetics)) }
+        SwitchRow(tr("Magnetics"), g.magnetics) { vm.changeGuides(g.copy(magnetics = !g.magnetics)) }
         Box(Modifier.fillMaxWidth().height(1.dp).background(MenuLine))
-        SwitchRow("Snapping", g.snapping) { vm.changeGuides(g.copy(snapping = !g.snapping)) }
+        SwitchRow(tr("Snapping"), g.snapping) { vm.changeGuides(g.copy(snapping = !g.snapping)) }
     }
     Spacer(Modifier.height(10.dp))
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(MenuGroupCorner)).background(MenuGroup)) {
         // distance runs 1..50 points; at its default and below it reads as none
         val distance = (g.distance - SNAP_DISTANCE_MIN) / (SNAP_DISTANCE_MAX - SNAP_DISTANCE_MIN)
-        SliderRow("Distance", distance, if (g.distance <= SNAP_DISTANCE_DEFAULT) "None" else "${g.distance.roundToInt()}") {
+        SliderRow(tr("Distance"), distance, if (g.distance <= SNAP_DISTANCE_DEFAULT) tr("None") else "${g.distance.roundToInt()}") {
             vm.changeGuides(g.copy(distance = (SNAP_DISTANCE_MIN + it * (SNAP_DISTANCE_MAX - SNAP_DISTANCE_MIN)).roundToInt().toFloat()))
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(MenuLine))
-        SliderRow("Velocity", g.velocity / SNAP_VELOCITY_MAX, if (g.velocity >= SNAP_VELOCITY_MAX) "Max" else "${g.velocity.roundToInt()}") {
+        SliderRow(tr("Velocity"), g.velocity / SNAP_VELOCITY_MAX, if (g.velocity >= SNAP_VELOCITY_MAX) tr("Max") else "${g.velocity.roundToInt()}") {
             vm.changeGuides(g.copy(velocity = (it * SNAP_VELOCITY_MAX).roundToInt().toFloat()))
         }
     }

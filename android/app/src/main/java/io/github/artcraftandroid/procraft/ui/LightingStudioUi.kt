@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -72,17 +73,17 @@ private class Environment(val label: String, val asset: String, val icon: ImageV
 
 private val Environments by lazy {
     listOf(
-        Environment("Studio", "studio", PcIcons.EnvStudio),
-        Environment("Coast", "coast", PcIcons.EnvCoast),
-        Environment("Auditorium", "auditorium", PcIcons.EnvAuditorium),
-        Environment("City", "city", PcIcons.EnvCity),
-        Environment("Nightlife", "nightlife", PcIcons.EnvNightlife),
-        Environment("Portside", "portside", PcIcons.EnvPortside),
-        Environment("Industrial", "industrial", PcIcons.EnvIndustrial),
-        Environment("Sunrise", "sunrise", PcIcons.EnvSunrise),
-        Environment("Beach", "beach", PcIcons.EnvBeach),
-        Environment("Mountain", "mountain", PcIcons.EnvMountain),
-        Environment("Daytime", "daytime", PcIcons.EnvDaytime),
+        Environment(tr("Studio"), "studio", PcIcons.EnvStudio),
+        Environment(tr("Coast"), "coast", PcIcons.EnvCoast),
+        Environment(tr("Auditorium"), "auditorium", PcIcons.EnvAuditorium),
+        Environment(tr("City"), "city", PcIcons.EnvCity),
+        Environment(tr("Nightlife"), "nightlife", PcIcons.EnvNightlife),
+        Environment(tr("Portside"), "portside", PcIcons.EnvPortside),
+        Environment(tr("Industrial"), "industrial", PcIcons.EnvIndustrial),
+        Environment(tr("Sunrise"), "sunrise", PcIcons.EnvSunrise),
+        Environment(tr("Beach"), "beach", PcIcons.EnvBeach),
+        Environment(tr("Mountain"), "mountain", PcIcons.EnvMountain),
+        Environment(tr("Daytime"), "daytime", PcIcons.EnvDaytime),
     )
 }
 
@@ -169,20 +170,20 @@ fun LightingStudio(vm: CanvasViewModel) {
             },
         )
         Box(Modifier.fillMaxWidth().height(85.dp).background(StudioBar).pointerInput(Unit) { detectTapGestures { environmentOpen = false } }) {
-            Text("Lighting Studio", color = StudioTitle, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.offset(32.dp, 27.dp))
+            Text(tr("Lighting Studio"), color = StudioTitle, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.offset(32.dp, 27.dp))
             Row(Modifier.align(Alignment.TopEnd).padding(top = 21.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.height(43.dp).clip(CircleShape).background(PillFill).border(1.dp, PillEdge, CircleShape)) {
-                    PillButton("Cancel", 73.dp, lit = false) { vm.closeLightingStudio(keep = false) }
-                    PillButton("Add Light", 92.dp, lit = false) {
+                    PillButton(tr("Cancel"), 73.dp, lit = false) { vm.closeLightingStudio(keep = false) }
+                    PillButton(tr("Add Light"), 92.dp, lit = false) {
                         environmentOpen = false
                         lightOpen = null
                         vm.addLight()
                     }
-                    PillButton("Environment", 113.dp, lit = environmentOpen) { environmentOpen = !environmentOpen }
+                    PillButton(tr("Environment"), 113.dp, lit = environmentOpen) { environmentOpen = !environmentOpen }
                 }
                 Spacer(Modifier.width(13.dp))
                 Box(Modifier.size(44.dp, 45.dp).clip(CircleShape).background(DoneBlue).clickable { vm.closeLightingStudio(keep = true) }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.DoneTick, contentDescription = "Done", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                    Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
                 }
             }
         }
@@ -232,7 +233,7 @@ private fun LightSettings(
         fill = SettingsFill,
         side = if (above) ArrowSide.BOTTOM else ArrowSide.TOP,
     ) {
-        Text("Light Settings", color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 5.dp).height(40.dp))
+        Text(tr("Light Settings"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 5.dp).height(40.dp))
         Column(Modifier.padding(horizontal = 10.dp)) {
             Spacer(Modifier.height(10.dp))
             Column(Modifier.clip(RoundedCornerShape(14.dp)).background(SettingsGroup).padding(vertical = 5.dp)) {
@@ -243,21 +244,21 @@ private fun LightSettings(
                     if (light.hue >= 1f) 360 else hsv[0].roundToInt()
                 }
                 LightSlider(
-                    "Hue",
-                    if (light.saturation <= 0f) "None" else "$degrees°",
+                    tr("Hue"),
+                    if (light.saturation <= 0f) tr("None") else "$degrees°",
                     light.hue,
                     Brush.horizontalGradient(HueStops),
                     hue,
                 ) { vm.changeLight(index, light.copy(hue = it)) }
                 LightSlider(
-                    "Saturation",
+                    tr("Saturation"),
                     level(light.saturation),
                     light.saturation,
                     Brush.horizontalGradient(listOf(SaturationStart, hue)),
                     androidx.compose.ui.graphics.lerp(SaturationStart, hue, light.saturation),
                 ) { vm.changeLight(index, light.copy(saturation = it)) }
                 LightSlider(
-                    "Intensity",
+                    tr("Intensity"),
                     level(light.intensity),
                     light.intensity,
                     Brush.horizontalGradient(listOf(Color.Black, Color.White)),
@@ -267,11 +268,11 @@ private fun LightSettings(
             Spacer(Modifier.height(10.dp))
             Column(Modifier.clip(RoundedCornerShape(14.dp)).background(SettingsGroup)) {
                 Box(Modifier.fillMaxWidth().height(44.dp).clickable { vm.deleteLight(index); onDone() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                    Text("Delete", color = LabelInk, fontSize = 17.sp, maxLines = 1)
+                    Text(tr("Delete"), color = LabelInk, fontSize = 17.sp, maxLines = 1)
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
                 Box(Modifier.fillMaxWidth().height(44.dp).clickable { vm.duplicateLight(index); onDone() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                    Text("Duplicate", color = LabelInk, fontSize = 17.sp, maxLines = 1)
+                    Text(tr("Duplicate"), color = LabelInk, fontSize = 17.sp, maxLines = 1)
                 }
             }
             Spacer(Modifier.height(10.dp))
@@ -281,8 +282,8 @@ private fun LightSettings(
 
 /** A share shown as the light's sliders show it: None, a percentage, or Max. */
 private fun level(v: Float) = when {
-    v <= 0f -> "None"
-    v >= 1f -> "Max"
+    v <= 0f -> tr("None")
+    v >= 1f -> tr("Max")
     else -> "${(v * 100f).roundToInt()}%"
 }
 
@@ -344,7 +345,7 @@ private fun PillButton(label: String, width: androidx.compose.ui.unit.Dp, lit: B
 @Composable
 private fun EnvironmentPopover(vm: CanvasViewModel, modifier: Modifier) {
     Popover(350.dp, 0.dp, modifier.pointerInput(Unit) { detectTapGestures { } }, fill = PopoverFill, side = ArrowSide.NONE) {
-        Text("Environment", color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 26.dp, top = 8.dp).height(40.dp))
+        Text(tr("Environment"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 26.dp, top = 8.dp).height(40.dp))
         Column(Modifier.padding(horizontal = 10.dp)) {
             Spacer(Modifier.height(13.dp))
             Row(
@@ -352,7 +353,7 @@ private fun EnvironmentPopover(vm: CanvasViewModel, modifier: Modifier) {
                     .clickable { vm.changeEnvironmentShown(!vm.modelEnvironmentShown) }.padding(start = 16.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Show Environment", color = LabelInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                Text(tr("Show Environment"), color = LabelInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
                 Switch(vm.modelEnvironmentShown, enabled = true)
             }
             Spacer(Modifier.height(10.dp))
@@ -387,12 +388,12 @@ private fun ExposureSlider(value: Float, onChange: (Float) -> Unit) {
     val change by rememberUpdatedState(onChange)
     val current by rememberUpdatedState(value)
     val shown = when {
-        value <= 0f -> "Min"
-        value >= MOST_EXPOSURE -> "Max"
+        value <= 0f -> tr("Min")
+        value >= MOST_EXPOSURE -> tr("Max")
         else -> "${(value * 100f).roundToInt()}%"
     }
     Box(Modifier.fillMaxWidth().height(84.dp).clip(RoundedCornerShape(14.dp)).background(GroupFill)) {
-        Text("Exposure", color = DimInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 19.dp))
+        Text(tr("Exposure"), color = DimInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 19.dp))
         Text(shown, color = Color.White, fontSize = 17.sp, maxLines = 1, modifier = Modifier.align(Alignment.TopEnd).padding(end = 16.dp, top = 19.dp))
         Canvas(
             Modifier.fillMaxWidth().height(30.dp).align(Alignment.BottomStart).offset(y = (-13).dp).pointerInput(Unit) {

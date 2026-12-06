@@ -397,7 +397,7 @@ impl CanvasSession {
             // the drag ends: one step from before it
             st.join(shape, join, false);
             st.selection_before = None;
-            st.record_selection(before, "Automatic Selection");
+            st.record_selection(before, crate::message!("Automatic Selection"));
         }
         self.shared.frame(st);
     }
@@ -494,7 +494,7 @@ impl CanvasSession {
         let st = &mut *guard;
         let before = st.selection.take();
         st.feather_base = None;
-        st.record_selection(before, "clear selection");
+        st.record_selection(before, crate::message!("clear selection"));
         self.shared.frame(st);
     }
 

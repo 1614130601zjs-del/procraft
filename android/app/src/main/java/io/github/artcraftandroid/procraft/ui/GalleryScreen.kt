@@ -1,5 +1,8 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.message
+
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.togetherWith
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
@@ -206,7 +209,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
         val dropCell = cellSize(screenWidth, columns)
         // the title row laid out for the window (the shared core's rules): the buttons that fit,
         // the rest under More, and the title on one line, shrunk to fit beside them
-        val titleText = vm.openStack?.name ?: "ProCraft"
+        val titleText = vm.openStack?.name ?: tr("ProCraft")
         val titleStyle = androidx.compose.material3.LocalTextStyle.current.merge(androidx.compose.ui.text.TextStyle(fontSize = 36.sp, fontWeight = FontWeight.Bold))
         val titleMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
         val titleSize = remember(titleText, titleStyle) { titleMeasurer.measure(titleText, titleStyle, softWrap = false, maxLines = 1).size }
@@ -322,7 +325,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                 val leaving = transition.targetState == androidx.compose.animation.EnterExitState.PostExit
                 if (entries.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Tap + to start a new canvas", color = Pc.GalleryText, fontSize = 17.sp)
+                        Text(tr("Tap + to start a new canvas"), color = Pc.GalleryText, fontSize = 17.sp)
                     }
                 } else {
                     val cell = cellSize(screenWidth, columns)
@@ -565,7 +568,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.padding(top = 12.dp),
                                     )
-                                    Text("${a.width} × ${a.height}px", color = Pc.GallerySize, fontSize = 10.sp)
+                                    Text(tr("{0} × {1}px", a.width, a.height), color = Pc.GallerySize, fontSize = 10.sp)
                                 }
                                 if (open > 0f) {
                                     SwipeActions(
@@ -634,15 +637,15 @@ fun GalleryScreen(vm: CanvasViewModel) {
             val any = pick.entries.isNotEmpty()
             val rows = fit.more.map { action ->
                 val label = when (action) {
-                    GalleryAction.SELECT -> "Select"
-                    GalleryAction.IMPORT -> "Import"
-                    GalleryAction.PHOTO -> "Photo"
-                    GalleryAction.STACK -> "Stack"
-                    GalleryAction.PREVIEW -> "Preview"
+                    GalleryAction.SELECT -> tr("Select")
+                    GalleryAction.IMPORT -> tr("Import")
+                    GalleryAction.PHOTO -> tr("Photo")
+                    GalleryAction.STACK -> tr("Stack")
+                    GalleryAction.PREVIEW -> tr("Preview")
                     GalleryAction.SHARE -> "Share"
-                    GalleryAction.DUPLICATE -> "Duplicate"
-                    GalleryAction.DELETE -> "Delete"
-                    GalleryAction.MORE -> "More"
+                    GalleryAction.DUPLICATE -> tr("Duplicate")
+                    GalleryAction.DELETE -> tr("Delete")
+                    GalleryAction.MORE -> tr("More")
                 }
                 val enabled = when (action) {
                     GalleryAction.SELECT, GalleryAction.IMPORT, GalleryAction.PHOTO -> true
@@ -739,7 +742,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
         }
         if (vm.opening && slowOpening) {
             Box(Modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.Center) {
-                Text("Opening…", color = Pc.Text, fontSize = 17.sp)
+                Text(tr("Opening…"), color = Pc.Text, fontSize = 17.sp)
             }
         }
         vm.message?.let { text ->
@@ -807,7 +810,7 @@ fun GalleryScreen(vm: CanvasViewModel) {
         deletingSelected,
         title = { p -> p.deleteTitle },
         message = { p -> p.deleteMessage },
-        action = "Delete",
+        action = tr("Delete"),
         icon = PcIcons.Trash,
         onCancel = { deletingSelected = null },
         onAction = { p ->
@@ -818,9 +821,9 @@ fun GalleryScreen(vm: CanvasViewModel) {
     )
     Alert(
         deletingStack,
-        title = { st -> "Delete “${st.name}”?" },
-        message = { st -> "Its ${st.artworks.size} artworks go with it. This can't be undone." },
-        action = "Delete",
+        title = { st -> tr("Delete “{0}”?", st.name) },
+        message = { st -> tr("Its {0} artworks go with it. This can't be undone.", st.artworks.size) },
+        action = tr("Delete"),
         icon = PcIcons.Trash,
         onCancel = { deletingStack = null },
         onAction = { st ->
@@ -830,9 +833,9 @@ fun GalleryScreen(vm: CanvasViewModel) {
     )
     Alert(
         deleting,
-        title = { a -> "Delete “${a.name}”?" },
-        message = { "This can't be undone." },
-        action = "Delete",
+        title = { a -> tr("Delete “{0}”?", a.name) },
+        message = { tr("This can't be undone.") },
+        action = tr("Delete"),
         icon = PcIcons.Trash,
         onCancel = { deleting = null },
         onAction = { a ->
@@ -849,9 +852,9 @@ fun GalleryScreen(vm: CanvasViewModel) {
         // how that run ended, where Android kept it: short of memory, a crash (the log asked for), or
         // not known (the log asked for too)
         message = { o -> io.github.artcraftandroid.procraft.core.openingEndedAppSaidAfter(o.end) },
-        action = "Open Anyway",
+        action = tr("Open Anyway"),
         destructive = false,
-        extra = "Share Log",
+        extra = tr("Share Log"),
         onExtra = { shareLog(context, vm.viewModelScope) { vm.message = LOG_NOT_READY } },
         onCancel = { vm.openingEndedApp = null },
         onAction = { o ->
@@ -921,7 +924,7 @@ private fun GalleryHeader(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(Modifier.width(40.dp), contentAlignment = Alignment.Center) {
-                        Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = ink, modifier = Modifier.size(28.dp))
+                        Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = ink, modifier = Modifier.size(28.dp))
                     }
                     GalleryTitle(name, ink, fit, Modifier)
                 }
@@ -956,7 +959,7 @@ private fun GalleryHeader(
             }
             Box(Modifier.padding(start = 12.dp).size(44.dp, 45.dp).clickable(onClick = onNew), contentAlignment = Alignment.Center) {
                 Box(Modifier.size(42.dp).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape))
-                Icon(PcIcons.Add, contentDescription = "New canvas", tint = Pc.GalleryText, modifier = Modifier.requiredSize(40.dp))
+                Icon(PcIcons.Add, contentDescription = tr("New canvas"), tint = Pc.GalleryText, modifier = Modifier.requiredSize(40.dp))
             }
         }
     }
@@ -1031,7 +1034,7 @@ private fun SelectHeader(
                 }
             }
             Box(Modifier.padding(start = 13.dp).size(44.dp, 45.dp).clip(CircleShape).background(Pc.tinted(Color(0xFF0190FF))).clickable(onClick = onDone), contentAlignment = Alignment.Center) {
-                Icon(PcIcons.DoneTick, contentDescription = "Done", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
             }
         }
     }
@@ -1437,7 +1440,7 @@ private fun formatsPlace(from: androidx.compose.ui.geometry.Rect?, screenWidth: 
 private fun ImageFormats(modifier: Modifier, side: ArrowSide, arrowAt: Dp, onPick: (String) -> Unit) {
     Popover(FormatsWidth, arrowAt, modifier, fill = Pc.GalleryPopover, side = side) {
         Box(Modifier.height(FormatsTitleHeight).padding(start = 22.dp), contentAlignment = Alignment.CenterStart) {
-            Text("Image Format", color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            Text(tr("Image Format"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold)
         }
         Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 10.dp).clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
             for ((i, format) in CanvasViewModel.SHARE_FORMATS.withIndex()) {
@@ -1461,7 +1464,7 @@ private class MoreRow(val label: String, val enabled: Boolean, val onClick: () -
 @Composable
 private fun MoreOptions(modifier: Modifier, arrowX: Dp, rows: List<MoreRow>) {
     Popover(250.dp, arrowX, modifier, fill = Pc.GalleryPopover) {
-        Text("More Options", color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 12.dp))
+        Text(tr("More Options"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 12.dp))
         Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp).clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
             for ((i, row) in rows.withIndex()) {
                 if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
@@ -1550,7 +1553,7 @@ private fun StackCell(
             Thumbnail(top, version, chosen, wash = wash)
         }
         Text(s.name, color = if (chosen == true) Color.White else Pc.GalleryText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(top = 12.dp))
-        Text("${s.artworks.size} artworks", color = Pc.GallerySize, fontSize = 10.sp)
+        Text(tr("{0} artworks", s.artworks.size), color = Pc.GallerySize, fontSize = 10.sp)
     }
 }
 
@@ -1687,7 +1690,7 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(Modifier.size(23.5.dp).clip(CircleShape).background(PreviewClose), contentAlignment = Alignment.Center) {
-                        Icon(PcIcons.Cross, contentDescription = "Close", tint = Color.Black, modifier = Modifier.size(15.dp))
+                        Icon(PcIcons.Cross, contentDescription = tr("Close"), tint = Color.Black, modifier = Modifier.size(15.dp))
                     }
                 }
                 PreviewArrow(left = true, Modifier.align(Alignment.CenterStart)) { if (index > 0) index-- }
@@ -1877,7 +1880,7 @@ private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: B
                     .then(if (chosen) Modifier else Modifier.border(1.dp, Color(0xFFCCCCCC), CircleShape)),
                 contentAlignment = Alignment.Center,
             ) {
-                if (chosen) Icon(PcIcons.MenuTick, contentDescription = "Picked", tint = Color.White, modifier = Modifier.size(10.dp))
+                if (chosen) Icon(PcIcons.MenuTick, contentDescription = tr("Picked"), tint = Color.White, modifier = Modifier.size(10.dp))
             }
         }
     }
@@ -1912,7 +1915,7 @@ private fun NewCanvasPanel(
     Popover(NewCanvasWidth, arrowX, modifier, fill = Pc.LightPanel, corner = 32.dp) {
         Box(Modifier.fillMaxWidth()) {
             Text(
-                "New canvas",
+                tr("New canvas"),
                 color = Pc.LightText,
                 fontSize = 26.sp,
                 fontWeight = FontWeight.Bold,
@@ -1997,9 +2000,9 @@ private fun SwipeRow(p: CanvasPreset, modifier: Modifier, open: Boolean, onOpen:
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SwipeButton("Edit", EditFill, EditInk, onEdit)
+            SwipeButton(tr("Edit"), EditFill, EditInk, onEdit)
             Spacer(Modifier.width(3.dp))
-            SwipeButton("Delete", DeleteFill, Color.White, onDelete)
+            SwipeButton(tr("Delete"), DeleteFill, Color.White, onDelete)
         }
         PresetRow(
             p.name, p.label, p.profile,
@@ -2072,7 +2075,7 @@ private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () 
                     modifier = Modifier.requiredSize(450.dp),
                 )
             }
-            Text("ProCraft", color = Color.White, fontSize = 64.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(top = 12.dp))
+            Text(tr("ProCraft"), color = Color.White, fontSize = 64.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(top = 12.dp))
             Text(
                 version,
                 color = AboutInk,
@@ -2086,7 +2089,7 @@ private fun AboutApp(onRecover: () -> Unit, onShareLog: () -> Unit, onClose: () 
                 .background(AboutButtonFill).clickable(onClick = onRecover),
             contentAlignment = Alignment.Center,
         ) {
-            Text("Start Gallery Recovery", color = AboutButtonInk, fontSize = 15.sp, maxLines = 1)
+            Text(tr("Start Gallery Recovery"), color = AboutButtonInk, fontSize = 15.sp, maxLines = 1)
         }
         Box(
             Modifier.align(Alignment.TopEnd).padding(top = 31.dp, end = 31.5.dp).size(22.5.dp).clip(CircleShape).background(AboutClose)

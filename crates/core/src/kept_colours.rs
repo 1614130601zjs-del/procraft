@@ -241,7 +241,7 @@ impl Shared {
             let _ = std::fs::create_dir_all(dir);
         }
         let written = crate::project::write_atomically(file, |tmp| {
-            crate::storage::write(tmp, text).map_err(|e| crate::project::file_error("saving", e))
+            crate::storage::write(tmp, text).map_err(|e| crate::project::file_error(crate::message!("saving"), e))
         });
         self.writes.fetch_add(1, Ordering::Relaxed);
         match written {

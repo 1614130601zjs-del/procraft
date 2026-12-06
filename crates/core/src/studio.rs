@@ -330,19 +330,29 @@ impl CanvasSession {
             st.studio = Some((at, st.brush(st.tool).clone()));
             st.studio_second = false;
         }
-        st.brush(st.tool).name.clone()
+        st.brush_display_name(at).unwrap_or_else(|| crate::i18n::stock_brush_name(&st.brush(st.tool).name, false))
     }
 
     /// Names the brush open in the studio (a dual brush's whole, not a part), as a set is named;
     /// Cancel puts the old name back with the rest. Returns its name now: for a name of nothing
     /// but spaces, which no brush has, the one it had when the studio opened.
     pub fn set_studio_name(&self, name: String) -> String {
-        let name = name.trim();
+        let name: String = name.trim().chars().take(256).collect();
         let mut st = self.shared.lock();
-        let Some(opened) = st.studio.as_ref().map(|(_, before)| before.name.clone()) else { return String::new() };
+        let Some(&(at, ref before)) = st.studio.as_ref() else { return String::new() };
+        let (opened_name, opened_stock_name) = (before.name.clone(), before.stock_name);
+        if st.brush_display_name(at).as_deref() == Some(name.as_str()) {
+            return name;
+        }
         let Some(brush) = st.studio_whole() else { return String::new() };
-        brush.name = if name.is_empty() { opened } else { name.chars().take(256).collect() };
-        brush.name.clone()
+        if name.is_empty() {
+            brush.name = opened_name;
+            brush.stock_name = opened_stock_name;
+        } else {
+            brush.name = name;
+            brush.stock_name = Some(false);
+        }
+        st.brush_display_name(at).unwrap_or_default()
     }
 
     /// Whether the brush open in the studio is a dual brush.
@@ -686,10 +696,11 @@ impl CanvasSession {
         let start = st.origin_brush(origin);
         if let Some(brush) = st.studio_brush() {
             let name = std::mem::take(&mut brush.name);
+            let stock_name = brush.stock_name;
             let reset = brush.reset_point.take();
             // back to its reset point, else to how it started
             let back = reset.as_ref().map_or(start, |r| (*r.brush).clone());
-            *brush = Brush { name, reset_point: reset, ..back };
+            *brush = Brush { name, stock_name, reset_point: reset, ..back };
         }
     }
 
@@ -865,8 +876,9 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         for c in changes {
             let Some(brush) = st.library.get_mut(c.set).and_then(|s| s.brushes.get_mut(c.index)) else { continue };
-            if !c.name.is_empty() {
+            if !c.name.is_empty() && c.name != brush.name {
                 brush.name = c.name;
+                brush.stock_name = Some(false);
             }
             brush.set_settings(c.settings.iter().map(|(k, v)| (k.as_str(), *v)));
             if c.curve.len() >= 2 {

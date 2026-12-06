@@ -168,7 +168,7 @@ impl Hooks {
             plugin_file::note_stopped(store, &id, stop.text());
         }
         working.stopped.push((id, stop));
-        working.untold = Some(format!("A plugin stopped. {}", stop.text()));
+        working.untold = Some(crate::trf("A plugin stopped. {0}", &[("0", &crate::tr(stop.text()))]));
         self.changed();
     }
 
@@ -1626,8 +1626,12 @@ impl CanvasSession {
         if hooks.is_some_and(|hooks| hooks.hide_undo_notice() || hooks.hide_notice(step)) {
             return None;
         }
-        let word = if undo { "Undo" } else { "Redo" };
-        Some(name.map_or_else(|| word.to_owned(), |name| format!("{word} {name}")))
+        Some(match (undo, name) {
+            (true, Some(name)) => crate::trf("Undo {0}", &[("0", &crate::tr(&name))]),
+            (false, Some(name)) => crate::trf("Redo {0}", &[("0", &crate::tr(&name))]),
+            (true, None) => crate::tr("Undo").to_owned(),
+            (false, None) => crate::tr("Redo").to_owned(),
+        })
     }
 }
 

@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -129,16 +130,16 @@ fun AnimatedExport(vm: CanvasViewModel, format: CanvasViewModel.Animated) {
                     shown = (shown + 1) % frames.size
                 }
             }
-            frames.getOrNull(shown)?.let { Image(it.asImageBitmap(), contentDescription = "Preview", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+            frames.getOrNull(shown)?.let { Image(it.asImageBitmap(), contentDescription = tr("Preview"), contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
         },
     ) {
-        Segments(listOf("Max Resolution", "Web Ready"), if (webReady) 1 else 0) { webReady = it == 1 }
+        Segments(listOf(tr("Max Resolution"), tr("Web Ready")), if (webReady) 1 else 0) { webReady = it == 1 }
         FpsSlider(fpsAt, exportFpsLabel(fps)) { fpsAt = it }
         if (format == CanvasViewModel.Animated.GIF) {
-            SettingRow("Dithering", dither) { dither = it }
-            SettingRow("Per frame color palette", perFramePalette) { perFramePalette = it }
+            SettingRow(tr("Dithering"), dither) { dither = it }
+            SettingRow(tr("Per frame color palette"), perFramePalette) { perFramePalette = it }
         }
-        if (canTransparent) SettingRow("Transparent background", transparent) { transparent = it }
+        if (canTransparent) SettingRow(tr("Transparent background"), transparent) { transparent = it }
     }
 }
 
@@ -188,7 +189,7 @@ private fun ExportScreen(
                     Icon(PcIcons.ChevronLeft, contentDescription = null, tint = TitleInk, modifier = Modifier.size(28.dp))
                 }
                 // on two lines, as there
-                Text("Export\nSettings", color = TitleInk, fontSize = 24.sp, fontWeight = FontWeight.Bold, lineHeight = 29.sp)
+                Text(tr("Export\nSettings"), color = TitleInk, fontSize = 24.sp, fontWeight = FontWeight.Bold, lineHeight = 29.sp)
             }
         }
         Row(Modifier.align(Alignment.TopEnd).padding(top = 16.dp, end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -196,7 +197,7 @@ private fun ExportScreen(
                 Modifier.height(43.dp).clip(CircleShape).background(CapsuleFill).border(1.dp, CapsuleEdge, CircleShape).clickable(onClick = onCancel).padding(horizontal = 13.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text("Cancel", color = Color(0xFFA5A5A5), fontSize = 17.sp)
+                Text(tr("Cancel"), color = Color(0xFFA5A5A5), fontSize = 17.sp)
             }
             Spacer(Modifier.width(13.dp))
             Box(
@@ -204,7 +205,7 @@ private fun ExportScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 // while it exports the card over the screen shows how far it has come
-                Icon(PcIcons.DoneTick, contentDescription = "Export", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+                Icon(PcIcons.DoneTick, contentDescription = tr("Export"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
             }
         }
         if (wide || settingsOpen) {
@@ -267,23 +268,23 @@ fun ModelAnimatedExport(vm: CanvasViewModel, format: CanvasViewModel.Animated) {
                     shown = (shown + 1) % frames.size
                 }
             }
-            frames.getOrNull(shown)?.let { Image(it.asImageBitmap(), contentDescription = "Preview", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
+            frames.getOrNull(shown)?.let { Image(it.asImageBitmap(), contentDescription = tr("Preview"), contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize()) }
         },
     ) {
         val t = vm.turntable
-        Segments(listOf("720p", "1080p", "4K", "Square"), vm.turntableSize) { vm.turntableSize = it }
+        Segments(listOf("720p", "1080p", "4K", tr("Square")), vm.turntableSize) { vm.turntableSize = it }
         Spacer(Modifier.height(14.5.dp))
         Column(Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(14.dp)).background(ChoiceFill)) {
-            ChoiceRow("Animated rotate", !t.swing) { vm.turntable = t.copy(swing = false) }
-            ChoiceRow("Animated swing", t.swing) { vm.turntable = t.copy(swing = true) }
+            ChoiceRow(tr("Animated rotate"), !t.swing) { vm.turntable = t.copy(swing = false) }
+            ChoiceRow(tr("Animated swing"), t.swing) { vm.turntable = t.copy(swing = true) }
         }
         Spacer(Modifier.height(26.dp))
         val seconds = if (t.seconds < 1f) "%.1f".format(t.seconds) else "${t.seconds.roundToInt()}"
-        TurntableSlider("Animation duration", seconds, (t.seconds - 0.5f) / 4.5f) { vm.turntable = vm.turntable.copy(seconds = 0.5f + it * 4.5f) }
-        TurntableSlider("Zoom distance", "${(t.zoom * 100).roundToInt()}%", t.zoom) { vm.turntable = vm.turntable.copy(zoom = it) }
-        TurntableSlider("Ease", "${(t.ease * 100).roundToInt()}%", t.ease) { vm.turntable = vm.turntable.copy(ease = it) }
+        TurntableSlider(tr("Animation duration"), seconds, (t.seconds - 0.5f) / 4.5f) { vm.turntable = vm.turntable.copy(seconds = 0.5f + it * 4.5f) }
+        TurntableSlider(tr("Zoom distance"), "${(t.zoom * 100).roundToInt()}%", t.zoom) { vm.turntable = vm.turntable.copy(zoom = it) }
+        TurntableSlider(tr("Ease"), "${(t.ease * 100).roundToInt()}%", t.ease) { vm.turntable = vm.turntable.copy(ease = it) }
         Spacer(Modifier.height(10.dp))
-        SettingRow("Show environment", t.environment) { vm.turntable = vm.turntable.copy(environment = it) }
+        SettingRow(tr("Show environment"), t.environment) { vm.turntable = vm.turntable.copy(environment = it) }
     }
 }
 
@@ -332,7 +333,7 @@ private fun FpsSlider(fraction: Float, value: String, onChange: (Float) -> Unit)
     val change by androidx.compose.runtime.rememberUpdatedState(onChange)
     val current by androidx.compose.runtime.rememberUpdatedState(fraction)
     Box(Modifier.fillMaxWidth().height(FpsRowHeight)) {
-        Text("Frames per second", color = RowInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(start = FpsLabelX, top = FpsLabelY))
+        Text(tr("Frames per second"), color = RowInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.padding(start = FpsLabelX, top = FpsLabelY))
         Text(value, color = RowInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.align(Alignment.TopEnd).padding(end = FpsValueRight, top = FpsLabelY))
         androidx.compose.foundation.Canvas(
             Modifier.fillMaxWidth().height(28.dp).offset(y = FpsTrackY - 14.dp).pointerInput(Unit) {

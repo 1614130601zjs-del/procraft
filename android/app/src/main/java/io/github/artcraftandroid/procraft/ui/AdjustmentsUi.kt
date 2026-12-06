@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -110,13 +111,13 @@ fun AdjustmentsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modif
             // turned to the filters, the way back is the panels' own, the title beside it
             Row(Modifier.fillMaxWidth().height(52.dp).padding(start = 8.dp, top = 17.dp, bottom = 1.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(44.dp, 34.dp).clickable { showFilters = false }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
+                    Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = Pc.PanelTitle, modifier = Modifier.size(22.dp))
                 }
-                Text("Plugins", color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text(tr("Plugins"), color = Pc.PanelTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             }
         } else {
             Box(Modifier.fillMaxWidth().height(52.dp).padding(start = 24.dp, top = 22.5.dp)) {
-                Text("Adjustments", color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text(tr("Adjustments"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             }
         }
         Column(
@@ -131,7 +132,7 @@ fun AdjustmentsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modif
                     MenuGroup(group) { a -> MenuRow(a.label) { vm.startAdjustment(a) } }
                 }
                 if (filters.isNotEmpty() || actions.isNotEmpty()) {
-                    MenuGroup(listOf("Plugins")) { label -> MenuRow(label) { showFilters = true } }
+                    MenuGroup(listOf(tr("Plugins"))) { label -> MenuRow(label) { showFilters = true } }
                 }
             }
         }
@@ -207,7 +208,7 @@ fun LayerOpacityBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     Column(modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().height(32.dp).background(ModeBar), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(33.dp, 32.dp), contentAlignment = Alignment.Center) { OpacityGlyph(ModeText) }
-            Text("Opacity", color = ModeText, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(tr("Opacity"), color = ModeText, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             Spacer(Modifier.width(3.dp))
             Text("${(vm.opacityValue * 100).roundToInt()}%", color = ModeText, fontSize = 14.sp, maxLines = 1)
         }
@@ -303,9 +304,9 @@ internal fun liquifyFullWidth(window: Dp): Dp = minOf(window - 40.dp, 1268.dp)
 fun HsbPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val (h, s, b) = Triple(vm.hue50, vm.saturation50, vm.brightness50)
     val rows: @Composable (Modifier) -> Unit = { m ->
-        HsbRow("Hue", h, Brush.horizontalGradient(HUE_STOPS.map { Color(it) }), { Color.hsv((it * 360f) % 360f, 1f, 1f) }, m) { vm.setHsb(it, s, b) }
-        HsbRow("Saturation", s, Brush.horizontalGradient(listOf(Color(0xFF808080), Color(0xFFFF0000))), { lerp(Color(0xFF808080), Color.Red, it) }, m) { vm.setHsb(h, it, b) }
-        HsbRow("Brightness", b, Brush.horizontalGradient(listOf(Color.Black, Color.White)), { lerp(Color.Black, Color.White, it) }, m) { vm.setHsb(h, s, it) }
+        HsbRow(tr("Hue"), h, Brush.horizontalGradient(HUE_STOPS.map { Color(it) }), { Color.hsv((it * 360f) % 360f, 1f, 1f) }, m) { vm.setHsb(it, s, b) }
+        HsbRow(tr("Saturation"), s, Brush.horizontalGradient(listOf(Color(0xFF808080), Color(0xFFFF0000))), { lerp(Color(0xFF808080), Color.Red, it) }, m) { vm.setHsb(h, it, b) }
+        HsbRow(tr("Brightness"), b, Brush.horizontalGradient(listOf(Color.Black, Color.White)), { lerp(Color.Black, Color.White, it) }, m) { vm.setHsb(h, s, it) }
     }
     val window = windowWidth()
     if (sideBySide(window, HsbSideBySide)) {
@@ -362,13 +363,13 @@ private val PanelButton get() = if (Pc.light) Color(0xFFF8F8F8) else Color(0xFF3
 private val PanelButtonText get() = if (Pc.light) Color(0xFF515151) else Color(0xFFA6A6A6)
 private val GridLine = Color(0xFF8A8A8A)
 
-private val BALANCE_PAIRS = listOf(
-    Triple("Cyan", "Red", listOf(Color(0xFF00FFFF), Color(0xFF808080), Color(0xFFFF0000))),
-    Triple("Magenta", "Green", listOf(Color(0xFFFF00FF), Color(0xFF808080), Color(0xFF00FF00))),
-    Triple("Yellow", "Blue", listOf(Color(0xFFFFFF00), Color(0xFF808080), Color(0xFF0000FF))),
+private val BALANCE_PAIRS get() = listOf(
+    Triple(tr("Cyan"), tr("Red"), listOf(Color(0xFF00FFFF), Color(0xFF808080), Color(0xFFFF0000))),
+    Triple(tr("Magenta"), tr("Green"), listOf(Color(0xFFFF00FF), Color(0xFF808080), Color(0xFF00FF00))),
+    Triple(tr("Yellow"), tr("Blue"), listOf(Color(0xFFFFFF00), Color(0xFF808080), Color(0xFF0000FF))),
 )
 
-private val BALANCE_TONES = listOf("Shadows", "Midtones", "Highlights")
+private val BALANCE_TONES get() = listOf(tr("Shadows"), tr("Midtones"), tr("Highlights"))
 
 /**
  * The colour balance panel: three sliders between opposite colours, for the tone chosen below them
@@ -387,7 +388,7 @@ fun ColorBalancePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             BALANCE_PAIRS.forEachIndexed { k, (left, right, colours) ->
                 BalanceRow(left, right, vm.balance[tone * 3 + k], Brush.horizontalGradient(colours), Modifier.width(squeezed(251.dp, 3, 903.dp, width))) { vm.setBalance(k, it) }
             }
-            MoreButton("Color Balance") {
+            MoreButton(tr("Color Balance")) {
                 OptionsGroup {
                     BALANCE_TONES.forEachIndexed { i, name ->
                         OptionsChoice(name, tone == i, 40.dp, first = i == 0) { vm.chooseBalanceTone(i) }
@@ -523,14 +524,14 @@ fun CurvesPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                         },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("Delete", color = Color.White, fontSize = 17.sp, maxLines = 1)
+                        Text(tr("Delete"), color = Color.White, fontSize = 17.sp, maxLines = 1)
                     }
                 }
             }
         }
         Column(Modifier.width(111.dp).fillMaxHeight().clip(RoundedCornerShape(13.dp)), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             // a filter layer's curves have alpha too
-            listOf("Gamma", "Red", "Green", "Blue", "Alpha").take(vm.curveChannels.coerceIn(1, 5)).forEachIndexed { i, name ->
+            listOf(tr("Gamma"), tr("Red"), tr("Green"), tr("Blue"), tr("Alpha")).take(vm.curveChannels.coerceIn(1, 5)).forEachIndexed { i, name ->
                 val chosen = vm.curveChannel == i
                 Box(Modifier.fillMaxWidth().weight(1f).background(if (chosen) Pc.Accent else PanelButton).tap { vm.chooseCurveChannel(i) }, contentAlignment = Alignment.Center) {
                     Text(name, color = if (chosen) Color.White else PanelButtonText, fontSize = 16.sp, maxLines = 1)
@@ -558,15 +559,15 @@ fun GradientMapPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val width = if (sideBySide(window, GradientSideBySide)) toolbarWidth(835.dp, window) else 544.dp
     Column(modifier.offset(y = (-25).dp).size(width, 159.dp).clip(RoundedCornerShape(33.dp)).background(HsbPanelFill).padding(horizontal = 14.dp, vertical = 12.dp)) {
         Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (editing != null) "Gradient Map" else "Gradient Library", color = MenuText, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 14.dp))
+            Text(if (editing != null) tr("Gradient Map") else tr("Gradient Library"), color = MenuText, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 14.dp))
             if (editing != null) {
                 Box(Modifier.size(40.dp).clip(androidx.compose.foundation.shape.CircleShape).background(GradientDone).tap { vm.endGradientEdit() }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.DoneTick, contentDescription = "Done", tint = Color.White, modifier = Modifier.requiredSize(36.dp))
+                    Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(36.dp))
                 }
             } else {
                 val disc = androidx.compose.foundation.shape.CircleShape
                 Box(Modifier.size(40.dp).clip(disc).background(PlusDisc).border(1.dp, PlusRim, disc).tap { vm.newGradient() }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.Add, contentDescription = "New gradient", tint = PlusGlyph, modifier = Modifier.requiredSize(34.dp))
+                    Icon(PcIcons.Add, contentDescription = tr("New gradient"), tint = PlusGlyph, modifier = Modifier.requiredSize(34.dp))
                 }
             }
         }
@@ -597,11 +598,11 @@ private fun GradientCards(vm: CanvasViewModel) {
             ) {
                 // a hold: Delete and Duplicate above the card
                 LibraryMenu(held == i, androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f), MenuPlace { a, size -> androidx.compose.ui.unit.IntOffset(a.center.x - size.width / 2, a.top - size.height) }, onDismiss = { held = null }, overPanel = true) {
-                    MenuItem(PcIcons.MenuTrash, "Delete", Pc.MenuDanger) {
+                    MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
                         held = null
                         vm.deleteGradient(i)
                     }
-                    MenuItem(PcIcons.MenuDuplicate, "Duplicate") {
+                    MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
                         held = null
                         vm.duplicateGradient(i)
                     }
@@ -734,7 +735,7 @@ private fun GradientEditor(vm: CanvasViewModel, index: Int) {
                     onDismiss = { holding = null },
                     overPanel = true,
                 ) {
-                    MenuItem(PcIcons.MenuTrash, "Delete", Pc.MenuDanger) {
+                    MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
                         holding = null
                         vm.deleteGradientStop(i)
                     }
@@ -777,11 +778,11 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
         tapped.y.coerceIn(reach, maxOf(reach, screenHeight - reach - 25.dp)),
     )
     val items = listOf(
-        Triple(PcIcons.Apply, "Apply", Offset(0f, -1f)) to { vm.applyAdjustment() },
-        Triple(PcIcons.PieUndo, "Undo", Offset(-1f, 0f)) to { vm.undoAdjustment() },
-        Triple(PcIcons.Preview, "Preview", Offset(0f, 0f)) to null,
-        Triple(PcIcons.CancelAdjust, "Cancel", Offset(1f, 0f)) to { vm.cancelAdjustment() },
-        Triple(PcIcons.PieReset, "Reset", Offset(0f, 1f)) to { vm.resetAdjustment() },
+        Triple(PcIcons.Apply, tr("Apply"), Offset(0f, -1f)) to { vm.applyAdjustment() },
+        Triple(PcIcons.PieUndo, tr("Undo"), Offset(-1f, 0f)) to { vm.undoAdjustment() },
+        Triple(PcIcons.Preview, tr("Preview"), Offset(0f, 0f)) to null,
+        Triple(PcIcons.CancelAdjust, tr("Cancel"), Offset(1f, 0f)) to { vm.cancelAdjustment() },
+        Triple(PcIcons.PieReset, tr("Reset"), Offset(0f, 1f)) to { vm.resetAdjustment() },
     )
     for ((item, action) in items) {
         val (icon, label, place) = item
@@ -819,15 +820,15 @@ fun AdjustmentMenu(vm: CanvasViewModel, screenWidth: Dp, screenHeight: Dp) {
     }
 }
 
-private val LIQUIFY_NAMES = listOf(
-    LiquifyKind.PUSH to "Push",
-    LiquifyKind.TWIRL_RIGHT to "Twirl Right",
-    LiquifyKind.TWIRL_LEFT to "Twirl Left",
-    LiquifyKind.PINCH to "Pinch",
-    LiquifyKind.EXPAND to "Expand",
-    LiquifyKind.CRYSTALS to "Crystals",
-    LiquifyKind.EDGE to "Edge",
-    LiquifyKind.RECONSTRUCT to "Reconstruct",
+private val LIQUIFY_NAMES get() = listOf(
+    LiquifyKind.PUSH to tr("Push"),
+    LiquifyKind.TWIRL_RIGHT to tr("Twirl Right"),
+    LiquifyKind.TWIRL_LEFT to tr("Twirl Left"),
+    LiquifyKind.PINCH to tr("Pinch"),
+    LiquifyKind.EXPAND to tr("Expand"),
+    LiquifyKind.CRYSTALS to tr("Crystals"),
+    LiquifyKind.EDGE to tr("Edge"),
+    LiquifyKind.RECONSTRUCT to tr("Reconstruct"),
 )
 
 /** The liquify panel: the brush's size, pressure, distortion and momentum; its way, adjust and reset. */
@@ -853,7 +854,7 @@ private fun LiquifyPanelAndMenus(vm: CanvasViewModel, screenWidth: Dp, screenHei
             val centre = panelLeft + 16.dp + (654.dp - 32.dp - 16.dp) / 6
             val left = (centre - 130.dp).coerceIn(0.dp, screenWidth - 260.dp)
             MenuPopover(centre - left, left, buttonsTop) {
-                MenuTitle("Liquify Mode")
+                MenuTitle(tr("Liquify Mode"))
                 Spacer(Modifier.height(10.dp))
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(MenuGroup)) {
                     LIQUIFY_NAMES.forEachIndexed { i, (kind, label) ->
@@ -875,11 +876,11 @@ private fun LiquifyPanelAndMenus(vm: CanvasViewModel, screenWidth: Dp, screenHei
             val centre = if (wide) (screenWidth - full) / 2 + (full - 921.dp) / 2 + 94.dp * 8 + 37.5.dp else screenWidth / 2
             val left = (centre - 130.dp).coerceIn(0.dp, screenWidth - 260.dp)
             MenuPopover(centre - left, left, buttonsTop) {
-                MenuTitle("Strength")
+                MenuTitle(tr("Strength"))
                 Spacer(Modifier.height(4.dp))
                 Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(MenuGroup).padding(vertical = 8.dp)) {
-                    val amount = if (vm.liquifyAmount >= 1f) "Max" else "${(vm.liquifyAmount * 100).roundToInt()}%"
-                    SliderRow("Amount", vm.liquifyAmount, amount, onEnd = vm::letGoLiquifyAmount) { vm.changeLiquifyAmount(it) }
+                    val amount = if (vm.liquifyAmount >= 1f) tr("Max") else "${(vm.liquifyAmount * 100).roundToInt()}%"
+                    SliderRow(tr("Amount"), vm.liquifyAmount, amount, onEnd = vm::letGoLiquifyAmount) { vm.changeLiquifyAmount(it) }
                 }
             }
         }
@@ -907,7 +908,7 @@ private val LiquifyDim get() = if (Pc.light) Color(0xFF989898) else Color(0xFF57
  */
 @Composable
 private fun LiquifyWide(vm: CanvasViewModel, width: Dp, modifier: Modifier) {
-    val percent = { v: Float, none: String? -> if (v >= 1f) "Max" else if (v <= 0f && none != null) none else "${(v * 100).roundToInt()}%" }
+    val percent = { v: Float, none: String? -> if (v >= 1f) tr("Max") else if (v <= 0f && none != null) none else "${(v * 100).roundToInt()}%" }
     Column(
         modifier.offset(y = (-25).dp).size(width, 162.dp).clip(RoundedCornerShape(33.dp)).background(HsbPanelFill).padding(start = 16.dp, end = 16.dp, top = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -920,15 +921,15 @@ private fun LiquifyWide(vm: CanvasViewModel, width: Dp, modifier: Modifier) {
             }
             val ink = if (canAdjust) LiquifyIdle else LiquifyDim
             val words = if (canAdjust) LiquifyLabel else LiquifyDim
-            LiquifyButton(PcIcons.AdjustKnob, "Adjust", ink, words, 39.5.dp, canAdjust) { vm.liquifyPopup = if (vm.liquifyPopup == 2) 0 else 2 }
-            LiquifyButton(PcIcons.PieReset, "Reset", ink, words, 23.dp, canAdjust) { vm.resetLiquify() }
+            LiquifyButton(PcIcons.AdjustKnob, tr("Adjust"), ink, words, 39.5.dp, canAdjust) { vm.liquifyPopup = if (vm.liquifyPopup == 2) 0 else 2 }
+            LiquifyButton(PcIcons.PieReset, tr("Reset"), ink, words, 23.dp, canAdjust) { vm.resetLiquify() }
         }
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-            Box(Modifier.weight(1f)) { SliderRow("Size", vm.liquifySize, percent(vm.liquifySize, null)) { vm.setLiquifyValue(0, it) } }
-            Box(Modifier.weight(1f)) { SliderRow("Pressure", vm.liquifyPressure, percent(vm.liquifyPressure, null)) { vm.setLiquifyValue(1, it) } }
-            Box(Modifier.weight(1f)) { SliderRow("Distortion", vm.liquifyDistortion, percent(vm.liquifyDistortion, "None")) { vm.setLiquifyValue(2, it) } }
-            Box(Modifier.weight(1f)) { SliderRow("Momentum", vm.liquifyMomentum, percent(vm.liquifyMomentum, "None")) { vm.setLiquifyValue(3, it) } }
+            Box(Modifier.weight(1f)) { SliderRow(tr("Size"), vm.liquifySize, percent(vm.liquifySize, null)) { vm.setLiquifyValue(0, it) } }
+            Box(Modifier.weight(1f)) { SliderRow(tr("Pressure"), vm.liquifyPressure, percent(vm.liquifyPressure, null)) { vm.setLiquifyValue(1, it) } }
+            Box(Modifier.weight(1f)) { SliderRow(tr("Distortion"), vm.liquifyDistortion, percent(vm.liquifyDistortion, tr("None"))) { vm.setLiquifyValue(2, it) } }
+            Box(Modifier.weight(1f)) { SliderRow(tr("Momentum"), vm.liquifyMomentum, percent(vm.liquifyMomentum, tr("None"))) { vm.setLiquifyValue(3, it) } }
         }
     }
 }
@@ -951,14 +952,14 @@ private fun LiquifyUpright(vm: CanvasViewModel, modifier: Modifier) {
         modifier.offset(y = (-25).dp).size(654.dp, 200.dp).clip(RoundedCornerShape(33.dp)).background(HsbPanelFill).padding(16.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
-        val percent = { v: Float, none: String? -> if (v >= 1f) "Max" else if (v <= 0f && none != null) none else "${(v * 100).roundToInt()}%" }
+        val percent = { v: Float, none: String? -> if (v >= 1f) tr("Max") else if (v <= 0f && none != null) none else "${(v * 100).roundToInt()}%" }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-            Box(Modifier.weight(1f)) { SliderRow("Size", vm.liquifySize, percent(vm.liquifySize, null)) { vm.setLiquifyValue(0, it) } }
-            Box(Modifier.weight(1f)) { SliderRow("Pressure", vm.liquifyPressure, percent(vm.liquifyPressure, null)) { vm.setLiquifyValue(1, it) } }
+            Box(Modifier.weight(1f)) { SliderRow(tr("Size"), vm.liquifySize, percent(vm.liquifySize, null)) { vm.setLiquifyValue(0, it) } }
+            Box(Modifier.weight(1f)) { SliderRow(tr("Pressure"), vm.liquifyPressure, percent(vm.liquifyPressure, null)) { vm.setLiquifyValue(1, it) } }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-            Box(Modifier.weight(1f)) { SliderRow("Distortion", vm.liquifyDistortion, percent(vm.liquifyDistortion, "None")) { vm.setLiquifyValue(2, it) } }
-            Box(Modifier.weight(1f)) { SliderRow("Momentum", vm.liquifyMomentum, percent(vm.liquifyMomentum, "None")) { vm.setLiquifyValue(3, it) } }
+            Box(Modifier.weight(1f)) { SliderRow(tr("Distortion"), vm.liquifyDistortion, percent(vm.liquifyDistortion, tr("None"))) { vm.setLiquifyValue(2, it) } }
+            Box(Modifier.weight(1f)) { SliderRow(tr("Momentum"), vm.liquifyMomentum, percent(vm.liquifyMomentum, tr("None"))) { vm.setLiquifyValue(3, it) } }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val name = LIQUIFY_NAMES.firstOrNull { it.first == vm.liquifyKind }?.second ?: ""
@@ -976,7 +977,7 @@ private fun LiquifyUpright(vm: CanvasViewModel, modifier: Modifier) {
                 // a 50 frame shown 39.5 across, the name 2 after
                 Icon(PcIcons.AdjustKnob, contentDescription = null, tint = tint, modifier = Modifier.requiredSize(39.5.dp))
                 Spacer(Modifier.width(2.dp))
-                Text("Adjust", color = tint, fontSize = 15.sp, maxLines = 1)
+                Text(tr("Adjust"), color = tint, fontSize = 15.sp, maxLines = 1)
             }
             Row(
                 Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(PanelButton.copy(alpha = if (canAdjust) 1f else 0.5f))
@@ -988,7 +989,7 @@ private fun LiquifyUpright(vm: CanvasViewModel, modifier: Modifier) {
                 // the pie's reset, 23 across here, the name 2.5 after
                 Icon(PcIcons.PieReset, contentDescription = null, tint = tint, modifier = Modifier.requiredSize(23.dp))
                 Spacer(Modifier.width(2.5.dp))
-                Text("Reset", color = tint, fontSize = 15.sp, maxLines = 1)
+                Text(tr("Reset"), color = tint, fontSize = 15.sp, maxLines = 1)
             }
         }
     }
@@ -1004,7 +1005,7 @@ fun AdjustModes(vm: CanvasViewModel, modifier: Modifier = Modifier) {
         modifier.size(225.dp, 36.dp).clip(RoundedCornerShape(18.dp)).background(ModesFill).padding(2.dp),
         horizontalArrangement = Arrangement.spacedBy(1.dp),
     ) {
-        for ((pencil, item) in listOf(false to (PcIcons.ModeLayer to "Layer"), true to (PcIcons.ModePencil to "Pencil"))) {
+        for ((pencil, item) in listOf(false to (PcIcons.ModeLayer to tr("Layer")), true to (PcIcons.ModePencil to tr("Pencil")))) {
             val (icon, label) = item
             val chosen = vm.adjustPencil == pencil
             Row(
@@ -1045,7 +1046,7 @@ fun RecolorReticle(vm: CanvasViewModel) {
 @Composable
 fun RecolorPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     OptionsPanel(332.dp, 70.dp, modifier, 8.dp) {
-        OptionSlider("Flood", vm.recolorThreshold, "${(vm.recolorThreshold * 100).roundToInt()}%", 300.dp) { vm.recolorThresholdTo(it) }
+        OptionSlider(tr("Flood"), vm.recolorThreshold, "${(vm.recolorThreshold * 100).roundToInt()}%", 300.dp) { vm.recolorThresholdTo(it) }
     }
 }
 
@@ -1130,11 +1131,11 @@ private val KindsEdge get() = if (Pc.light) Color(0xFFFAFAFA) else Color(0xFF747
 private val GlitchTrack get() = if (Pc.light) Color(0xFFDDDDDD) else Color(0xFF2E2E2E)
 private val GlitchTick get() = if (Pc.light) Color(0xFFC8C8C8) else Color(0xFF4A4A4A)
 
-private val GLITCH_KINDS = listOf(
-    Triple(GlitchKind.ARTIFACT, "Artifact", 111.dp),
-    Triple(GlitchKind.WAVE, "Wave", 99.dp),
-    Triple(GlitchKind.SIGNAL, "Signal", 104.dp),
-    Triple(GlitchKind.DIVERGE, "Diverge", 113.dp),
+private val GLITCH_KINDS get() = listOf(
+    Triple(GlitchKind.ARTIFACT, tr("Artifact"), 111.dp),
+    Triple(GlitchKind.WAVE, tr("Wave"), 99.dp),
+    Triple(GlitchKind.SIGNAL, tr("Signal"), 104.dp),
+    Triple(GlitchKind.DIVERGE, tr("Diverge"), 113.dp),
 )
 
 /** The glitch toolbar: its four kinds above the kind's sliders, two to a row. */
@@ -1151,9 +1152,9 @@ fun GlitchPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             vm.chooseGlitchKind(GLITCH_KINDS[it].first)
         }
         val names = when (vm.glitchKind) {
-            GlitchKind.ARTIFACT, GlitchKind.SIGNAL -> listOf("Amount", "Block Size", "Zoom")
-            GlitchKind.WAVE -> listOf("Amplitude", "Frequency", "Zoom")
-            GlitchKind.DIVERGE -> listOf("Red shift", "Green shift", "Blue shift", "Zoom")
+            GlitchKind.ARTIFACT, GlitchKind.SIGNAL -> listOf(tr("Amount"), tr("Block Size"), tr("Zoom"))
+            GlitchKind.WAVE -> listOf(tr("Amplitude"), tr("Frequency"), tr("Zoom"))
+            GlitchKind.DIVERGE -> listOf(tr("Red shift"), tr("Green shift"), tr("Blue shift"), tr("Zoom"))
         }
         val values = vm.glitchValues[vm.glitchKind].orEmpty()
         Spacer(Modifier.height(12.dp))
@@ -1221,8 +1222,8 @@ internal fun OptionsPanel(width: Dp, height: Dp, modifier: Modifier, top: Dp, co
 
 /** A slider's value as shown: None at nothing, Max at all ([max]), else a percentage. */
 internal fun shown(v: Float, max: Boolean = false) = when {
-    v <= 0f -> "None"
-    max && v >= 1f -> "Max"
+    v <= 0f -> tr("None")
+    max && v >= 1f -> tr("Max")
     else -> "${(v * 100).roundToInt()}%"
 }
 
@@ -1296,7 +1297,7 @@ private fun GlitchKind.icon() = when (this) {
 fun NoisePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val kinds = listOf(NoiseKind.CLOUDS, NoiseKind.BILLOWS, NoiseKind.RIDGES)
     val switch: @Composable () -> Unit = {
-        KindsSwitch(472.dp, listOf(Kind(PcIcons.NoiseClouds, "Clouds", 149.dp), Kind(PcIcons.NoiseBillows, "Billows", 149.dp), Kind(PcIcons.NoiseRidges, "Ridges", 148.dp)), kinds.indexOf(vm.noiseKind)) {
+        KindsSwitch(472.dp, listOf(Kind(PcIcons.NoiseClouds, tr("Clouds"), 149.dp), Kind(PcIcons.NoiseBillows, tr("Billows"), 149.dp), Kind(PcIcons.NoiseRidges, tr("Ridges"), 148.dp)), kinds.indexOf(vm.noiseKind)) {
             vm.chooseNoiseKind(kinds[it])
         }
     }
@@ -1306,19 +1307,19 @@ fun NoisePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
             switch()
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth().padding(start = 16.dp), horizontalArrangement = Arrangement.spacedBy(19.dp)) {
-                OptionSlider("Scale", vm.noiseScale, shown(vm.noiseScale), 251.dp, labelColor = ModesText) { vm.setNoiseValue(0, it) }
-                OptionSlider("Octaves", vm.noiseOctaves, shown(vm.noiseOctaves), 251.dp, labelColor = ModesText) { vm.setNoiseValue(1, it) }
-                OptionSlider("Turbulence", vm.noiseTurbulence, shown(vm.noiseTurbulence), 251.dp, labelColor = ModesText) { vm.setNoiseValue(2, it) }
-                MoreButton("Channel") {
+                OptionSlider(tr("Scale"), vm.noiseScale, shown(vm.noiseScale), 251.dp, labelColor = ModesText) { vm.setNoiseValue(0, it) }
+                OptionSlider(tr("Octaves"), vm.noiseOctaves, shown(vm.noiseOctaves), 251.dp, labelColor = ModesText) { vm.setNoiseValue(1, it) }
+                OptionSlider(tr("Turbulence"), vm.noiseTurbulence, shown(vm.noiseTurbulence), 251.dp, labelColor = ModesText) { vm.setNoiseValue(2, it) }
+                MoreButton(tr("Channel")) {
                     OptionsGroup {
                         Row(Modifier.fillMaxWidth().height(44.dp).padding(start = 12.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text("Additive", color = MenuText, fontSize = 15.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                            Text(tr("Additive"), color = MenuText, fontSize = 15.sp, maxLines = 1, modifier = Modifier.weight(1f))
                             Box(Modifier.tap { vm.toggleNoiseAdded() }) { Switch(vm.noiseAdded, enabled = true) }
                         }
                     }
                     Spacer(Modifier.height(12.dp))
                     OptionsGroup {
-                        for ((i, pair) in listOf(false to "Single", true to "Multi").withIndex()) {
+                        for ((i, pair) in listOf(false to tr("Single"), true to tr("Multi")).withIndex()) {
                             OptionsChoice(pair.second, vm.noiseMulti == pair.first, 44.dp, first = i == 0) { vm.chooseNoiseMulti(pair.first) }
                         }
                     }
@@ -1331,13 +1332,13 @@ fun NoisePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
         switch()
         Spacer(Modifier.height(8.dp))
         Column(Modifier.width(500.dp), verticalArrangement = Arrangement.spacedBy(8.5.dp)) {
-            OptionSlider("Scale", vm.noiseScale, shown(vm.noiseScale), 500.dp, labelColor = ModesText) { vm.setNoiseValue(0, it) }
-            OptionSlider("Octaves", vm.noiseOctaves, shown(vm.noiseOctaves), 500.dp, labelColor = ModesText) { vm.setNoiseValue(1, it) }
-            OptionSlider("Turbulence", vm.noiseTurbulence, shown(vm.noiseTurbulence), 500.dp, labelColor = ModesText) { vm.setNoiseValue(2, it) }
+            OptionSlider(tr("Scale"), vm.noiseScale, shown(vm.noiseScale), 500.dp, labelColor = ModesText) { vm.setNoiseValue(0, it) }
+            OptionSlider(tr("Octaves"), vm.noiseOctaves, shown(vm.noiseOctaves), 500.dp, labelColor = ModesText) { vm.setNoiseValue(1, it) }
+            OptionSlider(tr("Turbulence"), vm.noiseTurbulence, shown(vm.noiseTurbulence), 500.dp, labelColor = ModesText) { vm.setNoiseValue(2, it) }
         }
         Spacer(Modifier.height(12.dp))
         Row(Modifier.width(492.dp).height(40.dp), verticalAlignment = Alignment.CenterVertically) {
-            for ((multi, label) in listOf(false to "Single", true to "Multi")) {
+            for ((multi, label) in listOf(false to tr("Single"), true to tr("Multi"))) {
                 val on = vm.noiseMulti == multi
                 Box(
                     Modifier.size(160.dp, 40.dp).clip(RoundedCornerShape(20.dp)).background(if (on) Pc.Accent else NoiseButton).tap { vm.chooseNoiseMulti(multi) },
@@ -1348,7 +1349,7 @@ fun NoisePanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 Spacer(Modifier.width(7.dp))
             }
             Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-                Text("Additive", color = ModesText, fontSize = 16.sp, maxLines = 1)
+                Text(tr("Additive"), color = ModesText, fontSize = 16.sp, maxLines = 1)
             }
             Box(Modifier.tap { vm.toggleNoiseAdded() }) { Switch(vm.noiseAdded, enabled = true) }
         }
@@ -1367,18 +1368,18 @@ fun BloomPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
         val slider = squeezed(301.dp, 3, 1013.dp, width)
         OptionsPanel(width, 95.dp, modifier, 24.dp) {
             Row(Modifier.width(width - 32.dp), horizontalArrangement = Arrangement.spacedBy(39.dp)) {
-                OptionSlider("Transition", vm.bloomTransition, shown(vm.bloomTransition, max = true), slider) { vm.setBloomValue(0, it) }
-                OptionSlider("Size", vm.bloomSize, shown(vm.bloomSize, max = true), slider) { vm.setBloomValue(1, it) }
-                OptionSlider("Burn", vm.bloomBurn, shown(vm.bloomBurn, max = true), slider) { vm.setBloomValue(2, it) }
+                OptionSlider(tr("Transition"), vm.bloomTransition, shown(vm.bloomTransition, max = true), slider) { vm.setBloomValue(0, it) }
+                OptionSlider(tr("Size"), vm.bloomSize, shown(vm.bloomSize, max = true), slider) { vm.setBloomValue(1, it) }
+                OptionSlider(tr("Burn"), vm.bloomBurn, shown(vm.bloomBurn, max = true), slider) { vm.setBloomValue(2, it) }
             }
         }
         return
     }
     OptionsPanel(532.dp, 220.dp, modifier, 24.dp) {
         Column(Modifier.width(500.dp), verticalArrangement = Arrangement.spacedBy(8.5.dp)) {
-            OptionSlider("Transition", vm.bloomTransition, shown(vm.bloomTransition, max = true), 500.dp) { vm.setBloomValue(0, it) }
-            OptionSlider("Size", vm.bloomSize, shown(vm.bloomSize, max = true), 500.dp) { vm.setBloomValue(1, it) }
-            OptionSlider("Burn", vm.bloomBurn, shown(vm.bloomBurn, max = true), 500.dp) { vm.setBloomValue(2, it) }
+            OptionSlider(tr("Transition"), vm.bloomTransition, shown(vm.bloomTransition, max = true), 500.dp) { vm.setBloomValue(0, it) }
+            OptionSlider(tr("Size"), vm.bloomSize, shown(vm.bloomSize, max = true), 500.dp) { vm.setBloomValue(1, it) }
+            OptionSlider(tr("Burn"), vm.bloomBurn, shown(vm.bloomBurn, max = true), 500.dp) { vm.setBloomValue(2, it) }
         }
     }
 }
@@ -1575,7 +1576,7 @@ fun QuickShapeBar(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 // drawn in a 28 frame, shown as it is
                 Icon(info.kind.icon(), contentDescription = null, tint = ModeText, modifier = Modifier.requiredSize(28.dp))
             }
-            Text(if (vm.quickShapeEditing) "Editing" else info.kind.label(), color = ModeText, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(if (vm.quickShapeEditing) tr("Editing") else info.kind.label(), color = ModeText, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             if (vm.quickShapeEditing && info.choices.size > 1) {
                 Spacer(Modifier.width(3.dp))
                 Text(info.kind.label(), color = Color(0xFF9A9A9A), fontSize = 15.sp, maxLines = 1)

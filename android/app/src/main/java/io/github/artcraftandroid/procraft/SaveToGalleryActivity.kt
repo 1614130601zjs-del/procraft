@@ -35,7 +35,7 @@ class SaveToGalleryActivity : ComponentActivity() {
         if (granted) {
             save()
         } else {
-            Toast.makeText(applicationContext, "Couldn't save to Gallery without storage access", Toast.LENGTH_LONG).show()
+            Toast.makeText(applicationContext, tr("Couldn't save to Gallery without storage access"), Toast.LENGTH_LONG).show()
             finish()
         }
     }
@@ -198,10 +198,10 @@ internal fun describeAsk(intent: Intent): String =
 
 /** What is said once [saved] of [of] files have gone to the gallery. */
 internal fun gallerySavedNote(saved: Int, of: Int): String = when {
-    saved == of && saved == 1 -> "Saved to Gallery"
-    saved == of -> "$saved saved to Gallery"
-    saved == 0 -> "Couldn't save to Gallery"
-    else -> "Saved $saved of $of to Gallery"
+    saved == of && saved == 1 -> tr("Saved to Gallery")
+    saved == of -> tr("{0} saved to Gallery", saved)
+    saved == 0 -> tr("Couldn't save to Gallery")
+    else -> tr("Saved {0} of {1} to Gallery", saved, of)
 }
 
 /** Whether files of type [mime] can go to the gallery: the pictures and videos gallery apps show. */

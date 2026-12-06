@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -199,7 +200,7 @@ private fun LibrarySearch(query: String, onQuery: (String) -> Unit, onFocus: (Bo
             drawLine(SearchHint, c + Offset(d, d), c + Offset(d + 5.dp.toPx(), d + 5.dp.toPx()), 2.4.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
         }
         Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-            if (query.isEmpty()) Text("Search", color = SearchHint, fontSize = 17.sp, maxLines = 1)
+            if (query.isEmpty()) Text(tr("Search"), color = SearchHint, fontSize = 17.sp, maxLines = 1)
             androidx.compose.foundation.text.BasicTextField(
                 query,
                 onValueChange = onQuery,
@@ -235,7 +236,7 @@ private fun SearchResults(vm: CanvasViewModel, query: String, onPick: (BrushInfo
     val tints = remember(vm.colorRgb(), vm.pluginLooks) { vm.previewTints() }
     if (found.isEmpty()) {
         Box(Modifier.fillMaxSize().padding(top = 24.dp), contentAlignment = Alignment.TopCenter) {
-            Text("No results", color = Pc.PanelTitle, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text(tr("No results"), color = Pc.PanelTitle, fontSize = 15.sp, fontWeight = FontWeight.Medium)
         }
         return
     }
@@ -337,7 +338,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     val pinchShown = androidx.compose.animation.core.animateFloatAsState(
         pinched?.coerceIn(PINCH_SHOWN_LEAST, PINCH_SHOWN_MOST) ?: 1f,
         if (pinched != null) androidx.compose.animation.core.snap() else androidx.compose.animation.core.spring(),
-        label = "library pinch",
+        label = tr("library pinch"),
     )
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose {
@@ -453,33 +454,33 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                 if (vm.pickedBrushes.isNotEmpty()) Row(Modifier.padding(top = 16.dp)) {
                     if (vm.canCombinePicked) {
                         Box(Modifier.size(80.dp, 32.dp).clickable { vm.combinePicked() }, contentAlignment = Alignment.Center) {
-                            Text("Combine", color = SwipeInk, fontSize = 15.sp, maxLines = 1)
+                            Text(tr("Combine"), color = SwipeInk, fontSize = 15.sp, maxLines = 1)
                         }
                         Spacer(Modifier.width(4.dp))
                     }
                     Box(
-                        Modifier.size(63.dp, 32.dp).clickable { deleting = "Delete these brushes?" to { vm.deletePickedBrushes() } },
+                        Modifier.size(63.dp, 32.dp).clickable { deleting = tr("Delete these brushes?") to { vm.deletePickedBrushes() } },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("Delete", color = SwipeInk, fontSize = 15.sp, maxLines = 1)
+                        Text(tr("Delete"), color = SwipeInk, fontSize = 15.sp, maxLines = 1)
                     }
                 } else Box(Modifier.padding(top = 12.dp).size(41.dp, 40.dp).clickable { adding = true }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.PlusMedium, contentDescription = "Add", tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
+                    Icon(PcIcons.PlusMedium, contentDescription = tr("Add"), tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
                     // hangs below the plus, their right edges in line
                     LibraryMenu(adding, androidx.compose.ui.graphics.TransformOrigin(1f, 0f), MenuPlace { a, size -> IntOffset(a.right - size.width, a.bottom) }, onDismiss = { adding = false }, overPanel = true) {
                         // the Recent set holds no brushes of its own to add one to
                         if (!recent) {
-                            MenuItem(PcIcons.MenuNewBrush, "Create new brush") {
+                            MenuItem(PcIcons.MenuNewBrush, tr("Create new brush")) {
                                 adding = false
                                 vm.newBrush()
                             }
                         }
-                        MenuItem(PcIcons.MenuNewSet, "Create new set") {
+                        MenuItem(PcIcons.MenuNewSet, tr("Create new set")) {
                             adding = false
                             vm.newBrushSet()
                         }
                         MenuDivider(11.dp)
-                        MenuItem(PcIcons.MenuFolder, "Import from Files") {
+                        MenuItem(PcIcons.MenuFolder, tr("Import from Files")) {
                             adding = false
                             vm.pickBrushFile?.invoke()
                         }
@@ -618,7 +619,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         ) {
                             val ink = if (recent) Color.White else Pc.PanelTitle
                             Icon(PcIcons.RecentSet, contentDescription = null, tint = ink, modifier = Modifier.padding(start = 4.dp).requiredSize(40.dp))
-                            Text("Recent", color = ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(start = 1.dp, end = 8.dp))
+                            Text(tr("Recent"), color = ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(start = 1.dp, end = 8.dp))
                         }
                     }
                 }
@@ -948,7 +949,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                     // a pinned brush's mark, at the cell's top right
                                     if (pinned) {
                                         Icon(
-                                            PcIcons.PinMark, contentDescription = "Pinned", tint = if (selected) Color.White else Pc.PanelTitle,
+                                            PcIcons.PinMark, contentDescription = tr("Pinned"), tint = if (selected) Color.White else Pc.PanelTitle,
                                             modifier = Modifier.align(Alignment.TopEnd).padding(top = 12.5.dp, end = 11.dp).requiredSize(16.dp),
                                         )
                                     }
@@ -1038,23 +1039,23 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                             action()
                         }
                         if (recent) {
-                            MenuItem(PcIcons.SwipeFind, "Find", iconSize = 26.dp) { pick { vm.findBrush(b) } }
+                            MenuItem(PcIcons.SwipeFind, tr("Find"), iconSize = 26.dp) { pick { vm.findBrush(b) } }
                             if (pinned) {
-                                MenuItem(PcIcons.SwipeUnpin, "Unpin", iconSize = 26.dp) { pick { vm.pinRecentBrush(b, false) } }
+                                MenuItem(PcIcons.SwipeUnpin, tr("Unpin"), iconSize = 26.dp) { pick { vm.pinRecentBrush(b, false) } }
                             } else {
-                                MenuItem(PcIcons.SwipePin, "Pin", iconSize = 26.dp) { pick { vm.pinRecentBrush(b, true) } }
+                                MenuItem(PcIcons.SwipePin, tr("Pin"), iconSize = 26.dp) { pick { vm.pinRecentBrush(b, true) } }
                             }
                         } else {
-                            MenuItem(PcIcons.MenuRename, "Rename") { pick { vm.renamingBrush = key } }
-                            MenuItem(PcIcons.MenuDuplicate, "Duplicate") { pick { vm.duplicateBrush(b) } }
+                            MenuItem(PcIcons.MenuRename, tr("Rename")) { pick { vm.renamingBrush = key } }
+                            MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) { pick { vm.duplicateBrush(b) } }
                         }
                         MenuDivider()
-                        MenuItem(PcIcons.MenuShare, "Share") { pick { share(b) } }
+                        MenuItem(PcIcons.MenuShare, tr("Share")) { pick { share(b) } }
                         MenuDivider()
                         if (recent) {
-                            MenuItem(PcIcons.MenuClear, "Clear") { pick { vm.clearRecentBrush(b) } }
+                            MenuItem(PcIcons.MenuClear, tr("Clear")) { pick { vm.clearRecentBrush(b) } }
                         } else {
-                            MenuItem(PcIcons.MenuTrash, "Delete", Pc.MenuDanger) { pick { deleting = "Delete this brush?" to { vm.deleteBrush(b) } } }
+                            MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) { pick { deleting = tr("Delete this brush?") to { vm.deleteBrush(b) } } }
                         }
                     }
                 }
@@ -1070,29 +1071,29 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         MenuPlace(below) { a, size -> IntOffset(a.left - size.width - left, a.center.y - size.height / 2) },
                         onDismiss = { setMenu = null }, askedAt = menuAsked[0],
                     ) {
-                        MenuItem(PcIcons.MenuRename, "Rename") {
+                        MenuItem(PcIcons.MenuRename, tr("Rename")) {
                             setMenu = null
                             vm.renamingSet = i
                         }
-                        MenuItem(PcIcons.MenuDuplicate, "Duplicate") {
+                        MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
                             setMenu = null
                             vm.duplicateBrushSet(i)
                         }
                         Box(Modifier.onGloballyPositioned { c -> c.positionOnScreen().y.let { customizeRow = it to it + c.size.height } }) {
-                            MenuItem(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, "Customize icon", trailing = PcIcons.MenuChevron) {
+                            MenuItem(PcIcons.SetIcons.getOrElse(set.icon.toInt()) { PcIcons.BrushSet }, tr("Customize icon"), trailing = PcIcons.MenuChevron) {
                                 iconPicker = !iconPicker
                             }
                         }
                         MenuDivider()
-                        MenuItem(PcIcons.MenuShare, "Share") {
+                        MenuItem(PcIcons.MenuShare, tr("Share")) {
                             setMenu = null
                             share(null)
                         }
                         // the only set too: the library is then left with none
                         MenuDivider()
-                        MenuItem(PcIcons.MenuTrash, "Delete", Pc.MenuDanger) {
+                        MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
                             setMenu = null
-                            deleting = "Delete this set and its brushes?" to { vm.deleteBrushSet(i) }
+                            deleting = tr("Delete this set and its brushes?") to { vm.deleteBrushSet(i) }
                         }
                     }
                 }
@@ -1105,7 +1106,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
             onDismiss = { recentMenu = false }, askedAt = menuAsked[0],
         ) {
             Box(Modifier.padding(vertical = 5.5.dp)) {
-                MenuItem(PcIcons.MenuClear, "Clear") {
+                MenuItem(PcIcons.MenuClear, tr("Clear")) {
                     recentMenu = false
                     vm.clearRecentBrushes()
                 }
@@ -1129,8 +1130,8 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     Alert(
         deleting,
         title = { (title, _) -> title },
-        message = { "It can't be brought back." },
-        action = "Delete",
+        message = { tr("It can't be brought back.") },
+        action = tr("Delete"),
         icon = PcIcons.Trash,
         onCancel = { deleting = null },
         onAction = { (_, action) ->
@@ -1366,16 +1367,16 @@ private fun LibraryTitleMenu(vm: CanvasViewModel, open: Boolean, onDismiss: () -
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     LibraryMenu(open, androidx.compose.ui.graphics.TransformOrigin(0f, 0f), MenuPlace { a, _ -> IntOffset(a.left, a.bottom) }, onDismiss = onDismiss, overPanel = true) {
-        MenuItem(PcIcons.MenuRename, "Rename") {
+        MenuItem(PcIcons.MenuRename, tr("Rename")) {
             onDismiss()
             vm.renamingLibrary = vm.libraryPlace
         }
-        MenuItem(PcIcons.MenuShare, "Share") {
+        MenuItem(PcIcons.MenuShare, tr("Share")) {
             onDismiss()
             scope.launch { vm.libraryFileToShare()?.let { shareFile(context, it, "application/octet-stream") } }
         }
         MenuDivider(11.dp)
-        MenuItem(PcIcons.MenuLibraries, "Back to libraries") {
+        MenuItem(PcIcons.MenuLibraries, tr("Back to libraries")) {
             onDismiss()
             vm.showingLibraries = true
         }
@@ -1471,7 +1472,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
         Box {
             PanelHeader(
                 when {
-                    showing -> "Brush libraries"
+                    showing -> tr("Brush libraries")
                     renaming -> ""
                     else -> vm.libraryName
                 },
@@ -1484,7 +1485,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                     if (renaming) InlineName(vm.libraryName, Pc.PanelTitle, 24.sp) { vm.renameLibrary(vm.libraryPlace, it) }
                     if (showing) {
                         LibraryMenu(titleMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f), MenuPlace { a, _ -> IntOffset(a.left, a.bottom) }, onDismiss = { titleMenu = false }, overPanel = true) {
-                            MenuItem(PcIcons.MenuRestore, "Restore default library") {
+                            MenuItem(PcIcons.MenuRestore, tr("Restore default library")) {
                                 titleMenu = false
                                 vm.restoreLibraries()
                             }
@@ -1495,24 +1496,24 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                 },
             ) {
                 Box(Modifier.padding(top = 12.dp).size(41.dp, 40.dp).clickable { adding = true }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.PlusMedium, contentDescription = "Add", tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
+                    Icon(PcIcons.PlusMedium, contentDescription = tr("Add"), tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
                     LibraryMenu(adding, androidx.compose.ui.graphics.TransformOrigin(1f, 0f), MenuPlace { a, size -> IntOffset(a.right - size.width, a.bottom) }, onDismiss = { adding = false }, overPanel = true) {
                         if (showing) {
-                            MenuItem(PcIcons.MenuNewLibrary, "Create new library") {
+                            MenuItem(PcIcons.MenuNewLibrary, tr("Create new library")) {
                                 adding = false
                                 vm.newLibrary()
                             }
-                            MenuItem(PcIcons.MenuFolder, "Import from Files") {
+                            MenuItem(PcIcons.MenuFolder, tr("Import from Files")) {
                                 adding = false
                                 vm.pickBrushFile?.invoke()
                             }
                         } else {
-                            MenuItem(PcIcons.MenuNewSet, "Create new set") {
+                            MenuItem(PcIcons.MenuNewSet, tr("Create new set")) {
                                 adding = false
                                 vm.newBrushSet()
                             }
                             MenuDivider(11.dp)
-                            MenuItem(PcIcons.MenuFolder, "Import from Files") {
+                            MenuItem(PcIcons.MenuFolder, tr("Import from Files")) {
                                 adding = false
                                 vm.pickBrushFile?.invoke()
                             }
@@ -1571,9 +1572,9 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
         } else {
             // a library with no sets yet
             Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 48.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("This library has no brushes yet", color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
+                Text(tr("This library has no brushes yet"), color = Pc.PanelTitle, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
                 Text(
-                    "Make a set with +, then brushes in it, or bring brushes in from your files.",
+                    tr("Make a set with +, then brushes in it, or bring brushes in from your files."),
                     color = Pc.PanelGlyph,
                     fontSize = 14.sp,
                     modifier = Modifier.padding(top = 8.dp),
@@ -1593,17 +1594,17 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
                     MenuPlace { a, size -> IntOffset(a.left + (a.width - size.width) / 2, a.top + a.height / 4) },
                     onDismiss = { cardMenu = null }, askedAt = cardAsked[0],
                 ) {
-                    MenuItem(PcIcons.MenuRename, "Rename") {
+                    MenuItem(PcIcons.MenuRename, tr("Rename")) {
                         cardMenu = null
                         vm.renamingLibrary = i
                     }
-                    MenuItem(PcIcons.MenuDuplicate, "Duplicate") {
+                    MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
                         cardMenu = null
                         vm.duplicateLibrary(i)
                     }
                     if (vm.brushLibraries.size > 1) {
                         MenuDivider(11.dp)
-                        MenuItem(PcIcons.MenuTrash, "Delete", Pc.MenuDanger) {
+                        MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
                             cardMenu = null
                             vm.deletingLibrary = i
                         }
@@ -1614,9 +1615,9 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
     }
     Alert(
         vm.deletingLibrary,
-        title = { "Delete this library?" },
-        message = { "Its sets and brushes go with it." },
-        action = "Delete",
+        title = { tr("Delete this library?") },
+        message = { tr("Its sets and brushes go with it.") },
+        action = tr("Delete"),
         onCancel = { vm.deletingLibrary = null },
         onAction = { vm.deleteLibrary(it) },
     )

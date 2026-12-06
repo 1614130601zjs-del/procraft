@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ProCraft</string>
+    <string name="widget_recent_name">最近的作品</string>
+    <string name="widget_recent_description">打开 ProCraft 并查看上次编辑的作品。</string>
+</resources>

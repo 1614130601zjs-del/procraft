@@ -260,7 +260,7 @@ pub struct ArtworkInfo {
 }
 
 pub(crate) fn file_error(context: &str, e: impl std::fmt::Display) -> MobileError {
-    MobileError::File { reason: format!("{context}: {e}") }
+    MobileError::File { reason: crate::trf("{0}: {1}", &[("0", &crate::tr(context)), ("1", &e)]) }
 }
 
 /// What a save writes, taken under the lock: the artwork's file, the layers not already in the
@@ -524,7 +524,7 @@ impl crate::State {
         // a device lost read back nothing true, and a canvas that went with one held the pixels:
         // nothing is saved, and the folder keeps the last save as it is
         if self.lost_device() {
-            return Err(file_error("reading the layers", "the graphics device was lost"));
+            return Err(file_error(crate::message!("reading the layers"), crate::tr("the graphics device was lost")));
         }
         // the time on it up to now saved with it
         self.count_tracked_time();
@@ -606,7 +606,8 @@ impl crate::State {
                         }
                         let (from, to) = (layer_path(dir, id), unreadable_path(dir, id));
                         if from.exists() && !to.exists() {
-                            fs::copy(&from, &to).map_err(|e| file_error("keeping a layer's unreadable file", e))?;
+                            fs::copy(&from, &to)
+                                .map_err(|e| file_error(crate::message!("keeping a layer's unreadable file"), e))?;
                         }
                         self.unreadable.remove(&id);
                     }
@@ -617,12 +618,14 @@ impl crate::State {
                         continue;
                     }
                     let after: usize = reading.iter().map(|(_, r): &(LayerId, procraft_gpu::Readback)| r.bytes()).sum();
-                    let read = canvas.start_reading_layer(gpu, id).map_err(|e| file_error("reading a layer", e))?;
+                    let read = canvas
+                        .start_reading_layer(gpu, id)
+                        .map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                     // (bounded, what is left was found to be little: all of it comes back after)
                     if after + read.bytes() <= read_after_lock() || bounded {
                         reading.push((id, read));
                     } else {
-                        let rgba = read.pixels().map_err(|e| file_error("reading a layer", e))?;
+                        let rgba = read.pixels().map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                         layers.extend(changed(id, rgba));
                     }
                 }
@@ -665,7 +668,8 @@ impl crate::State {
                     Opened::File(from) => {
                         let to = layer_path(dir, *id);
                         if *from != to {
-                            let bytes = fs::read(from).map_err(|e| file_error("reading a layer", e))?;
+                            let bytes =
+                                fs::read(from).map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                             if fs::read(&to).ok().as_ref() != Some(&bytes) {
                                 files.push((*id, bytes));
                             }
@@ -713,7 +717,8 @@ impl crate::State {
         for id in gone {
             let (from, to) = (layer_path(dir, id), unreadable_path(dir, id));
             if from.exists() && !to.exists() {
-                fs::copy(&from, &to).map_err(|e| file_error("keeping a layer's unreadable file", e))?;
+                fs::copy(&from, &to)
+                    .map_err(|e| file_error(crate::message!("keeping a layer's unreadable file"), e))?;
             }
             self.unreadable.remove(&id);
         }
@@ -1098,7 +1103,7 @@ impl CanvasSession {
                 reads
             };
             for (id, version, read) in reads {
-                let rgba = read.pixels().map_err(|e| file_error("reading a layer", e))?;
+                let rgba = read.pixels().map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                 let hash = pixels_hash(&rgba);
                 let as_there = known.get(&id) == Some(&hash) && there.contains(&id);
                 ahead.layers.insert(id, ReadLayer { version, hash, rgba: (!as_there).then_some(rgba) });
@@ -1192,7 +1197,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     } = snapshot;
     // what was still on its way back: those unchanged since the last save there are let go
     for (id, read) in reading {
-        let rgba = read.pixels().map_err(|e| file_error("reading a layer", e))?;
+        let rgba = read.pixels().map_err(|e| file_error(crate::message!("reading a layer"), e))?;
         let hash = pixels_hash(&rgba);
         let there = saved.dir == dir && saved.layers.get(&id) == Some(&hash) && layer_path(dir, id).exists();
         if !there {
@@ -1202,10 +1207,10 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     let composite = composite
         .map(procraft_gpu::PendingThumbnail::pixels)
         .transpose()
-        .map_err(|e| file_error("reading the picture", e))?;
+        .map_err(|e| file_error(crate::message!("reading the picture"), e))?;
     // a device lost meanwhile read back nothing true: the last save is kept as it is
     if gpu.as_ref().is_some_and(procraft_gpu::Gpu::is_lost) {
-        return Err(file_error("reading the layers", "the graphics device was lost"));
+        return Err(file_error(crate::message!("reading the layers"), crate::tr("the graphics device was lost")));
     }
     if saved.dir != dir {
         saved.dir = dir.to_path_buf();
@@ -1218,7 +1223,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     let (w, h) = (file.document.width(), file.document.height());
     // (what it writes beside isn't taken for a save cut short meanwhile)
     let _saving = SavingInto::begin(dir);
-    fs::create_dir_all(dir.join("layers")).map_err(|e| file_error("making the folder", e))?;
+    fs::create_dir_all(dir.join("layers")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
     // Everything new is written beside its place first and only then put in place, the document
     // last: a save cut short while writing (the slow part) leaves the last one as it was. Written
     // in place one by one, a save after a crop cut short left layers of the new size beside a
@@ -1244,7 +1249,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         // every one written kept track of, so a failure among them leaves none of them beside
         let mut failed = None;
         for ((id, _, _), result) in layers.iter().zip(results) {
-            let result = result.unwrap_or_else(|| Err(file_error("writing a layer", "it stopped")));
+            let result =
+                result.unwrap_or_else(|| Err(file_error(crate::message!("writing a layer"), crate::tr("it stopped"))));
             if let Err(e) = stage(result, layer_path(dir, *id), &mut staged) {
                 failed.get_or_insert(e);
             }
@@ -1273,7 +1279,9 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         for (id, bytes) in &files {
             let to = layer_path(dir, *id);
             stage(
-                stage_beside(&to, |p| crate::storage::write(p, bytes).map_err(|e| file_error("writing a layer", e))),
+                stage_beside(&to, |p| {
+                    crate::storage::write(p, bytes).map_err(|e| file_error(crate::message!("writing a layer"), e))
+                }),
                 to,
                 &mut staged,
             )?;
@@ -1304,7 +1312,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             && (saved.reference_picture != Some(pixels_hash(png)) || !picture_path.exists())
         {
             let written = stage_beside(&picture_path, |p| {
-                crate::storage::write(p, png).map_err(|e| file_error("writing the reference picture", e))
+                crate::storage::write(p, png)
+                    .map_err(|e| file_error(crate::message!("writing the reference picture"), e))
             });
             stage(written, picture_path, &mut staged)?;
         }
@@ -1316,7 +1325,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 continue;
             }
             let written = stage_beside(&path, |p| {
-                crate::storage::write(p, png).map_err(|e| file_error("writing a reference picture", e))
+                crate::storage::write(p, png).map_err(|e| file_error(crate::message!("writing a reference picture"), e))
             });
             stage(written, path, &mut staged)?;
         }
@@ -1327,7 +1336,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 continue;
             }
             let written = stage_beside(&path, |p| {
-                crate::storage::write(p, data.as_slice()).map_err(|e| file_error("writing a layer's plugin data", e))
+                crate::storage::write(p, data.as_slice())
+                    .map_err(|e| file_error(crate::message!("writing a layer's plugin data"), e))
             });
             stage(written, path, &mut staged)?;
         }
@@ -1339,12 +1349,12 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             let Some(layer_hash) = layer_hash else { continue };
             let planes = reads
                 .into_iter()
-                .map(|r| r.pixels().map_err(|e| file_error("reading a layer's store", e)))
+                .map(|r| r.pixels().map_err(|e| file_error(crate::message!("reading a layer's store"), e)))
                 .collect::<Result<Vec<_>, _>>()?;
             let bytes = crate::layer_store::encode(kind, (w, h), layer_hash, &planes)?;
             let path = crate::layer_store::store_path(dir, id);
             let written = stage_beside(&path, |p| {
-                crate::storage::write(p, &bytes).map_err(|e| file_error("writing a layer's store", e))
+                crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("writing a layer's store"), e))
             });
             stage(written, path, &mut staged)?;
             stored.push(id);
@@ -1352,7 +1362,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         for (id, bytes) in &store_files {
             let path = crate::layer_store::store_path(dir, *id);
             let written = stage_beside(&path, |p| {
-                crate::storage::write(p, bytes).map_err(|e| file_error("writing a layer's store", e))
+                crate::storage::write(p, bytes).map_err(|e| file_error(crate::message!("writing a layer's store"), e))
             });
             stage(written, path, &mut staged)?;
             stored.push(*id);
@@ -1361,15 +1371,17 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         if let Some(data) = plugin_data.as_deref() {
             let path = dir.join(PLUGIN_DATA);
             let written = stage_beside(&path, |p| {
-                crate::storage::write(p, data).map_err(|e| file_error("writing the plugin's artwork", e))
+                crate::storage::write(p, data)
+                    .map_err(|e| file_error(crate::message!("writing the plugin's artwork"), e))
             });
             stage(written, path, &mut staged)?;
         }
-        let json = serde_json::to_string(&file).map_err(|e| file_error("writing the artwork", e))?;
+        let json = serde_json::to_string(&file).map_err(|e| file_error(crate::message!("writing the artwork"), e))?;
         let doc = dir.join("artwork.json");
         stage(
             stage_beside(&doc, |p| {
-                crate::storage::write(p, json.as_bytes()).map_err(|e| file_error("writing the artwork", e))
+                crate::storage::write(p, json.as_bytes())
+                    .map_err(|e| file_error(crate::message!("writing the artwork"), e))
             }),
             doc,
             &mut staged,
@@ -1378,7 +1390,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     // in place, in the order written (the document last), or, short of that, none of it
     let placed = written.and_then(|()| {
         staged.iter().try_for_each(|(tmp, to)| {
-            fs::rename(tmp, to).map_err(|e| file_error("saving", e))?;
+            fs::rename(tmp, to).map_err(|e| file_error(crate::message!("saving"), e))?;
             cut_short::step();
             Ok(())
         })
@@ -1522,8 +1534,10 @@ impl CanvasSession {
         // opening that ends the app, even as its session is built, is asked about when next picked.
         // One that fails here is told, and its mark goes
         let open_mark = crate::open_marks::Mark::new(&dir);
-        let text = fs::read_to_string(dir.join("artwork.json")).map_err(|e| file_error("reading the artwork", e))?;
-        let file: ArtworkFile = serde_json::from_str(&text).map_err(|e| file_error("reading the artwork", e))?;
+        let text = fs::read_to_string(dir.join("artwork.json"))
+            .map_err(|e| file_error(crate::message!("reading the artwork"), e))?;
+        let file: ArtworkFile =
+            serde_json::from_str(&text).map_err(|e| file_error(crate::message!("reading the artwork"), e))?;
         if file.format != FORMAT || file.version > VERSION {
             return Err(MobileError::File {
                 reason: format!("not an artwork this version can open ({} {})", file.format, file.version),
@@ -1829,7 +1843,7 @@ impl CanvasSession {
             self.exported(0.95);
             run.stage("writing", "")?;
             write_atomically(Path::new(&path), |p| {
-                crate::storage::write(p, &bytes).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("saving"), e))
             })?;
             self.exported(1.0);
             Ok(())
@@ -1840,9 +1854,9 @@ impl CanvasSession {
     /// Opens a layered artwork package (as the Share menu's first row writes) from `path`.
     #[uniffi::constructor]
     pub fn open_package(path: String) -> Result<Arc<CanvasSession>, MobileError> {
-        let bytes = fs::read(&path).map_err(|e| file_error("opening the file", e))?;
-        let imported =
-            procraft_engine::native::read(&bytes).map_err(|e| file_error("opening the file", format!("{e:?}")))?;
+        let bytes = fs::read(&path).map_err(|e| file_error(crate::message!("opening the file"), e))?;
+        let imported = procraft_engine::native::read(&bytes)
+            .map_err(|e| file_error(crate::message!("opening the file"), format!("{e:?}")))?;
         let session = CanvasSession::with_document(imported.document, imported.name, imported.pixels);
         {
             let mut st = session.shared.lock();
@@ -1953,7 +1967,7 @@ impl CanvasSession {
             Some(t) => {
                 let mut segments = Vec::with_capacity(t.segments.len());
                 for s in &t.segments {
-                    segments.push(fs::read(s).map_err(|e| file_error("reading the time-lapse", e))?);
+                    segments.push(fs::read(s).map_err(|e| file_error(crate::message!("reading the time-lapse"), e))?);
                 }
                 Some(procraft_engine::native::TimeLapse {
                     recording: t.recording,
@@ -1983,14 +1997,17 @@ impl CanvasSession {
             st.settle();
             run.say(&format!("{}×{}, {} layers", st.doc.width(), st.doc.height(), st.doc.layers().len()));
             let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else {
-                return Err(file_error("reading the picture", "the canvas is not shown yet"));
+                return Err(file_error(
+                    crate::message!("reading the picture"),
+                    crate::tr("the canvas is not shown yet"),
+                ));
             };
             // the file's preview leaves private layers out
             let private = st.doc.private_layers();
             run.stage("reading the picture", "")?;
             let composite = canvas
                 .read_composite_without(gpu, &mut st.doc, &private)
-                .map_err(|e| file_error("reading the picture", e))?;
+                .map_err(|e| file_error(crate::message!("reading the picture"), e))?;
             let reference = (st.reference_window.clone(), st.reference_picture.clone());
             st.count_tracked_time();
             let turns = st.shown_turns();
@@ -2061,7 +2078,7 @@ impl CanvasSession {
             self.exported(0.95);
             run.stage("writing", "")?;
             write_atomically(Path::new(&path), |f| {
-                crate::storage::write(f, &bytes).map_err(|e| file_error("saving", e))
+                crate::storage::write(f, &bytes).map_err(|e| file_error(crate::message!("saving"), e))
             })?;
             self.exported(1.0);
             Ok(())
@@ -2123,7 +2140,7 @@ impl CanvasSession {
             self.exported(0.95);
             run.stage("writing", "")?;
             write_atomically(Path::new(path), |f| {
-                crate::storage::write(f, &bytes).map_err(|e| file_error("saving", e))
+                crate::storage::write(f, &bytes).map_err(|e| file_error(crate::message!("saving"), e))
             })?;
             self.exported(1.0);
             return Ok(());
@@ -2239,10 +2256,10 @@ impl PdfBook {
     pub fn create(path: String, quality: u8) -> Result<Arc<PdfBook>, MobileError> {
         let path = PathBuf::from(path);
         let tmp = beside(&path);
-        let file = fs::File::create(&tmp).map_err(|e| file_error("saving", e))?;
+        let file = fs::File::create(&tmp).map_err(|e| file_error(crate::message!("saving"), e))?;
         let writer = formats::PdfWriter::new(std::io::BufWriter::new(file)).map_err(|e| {
             let _ = fs::remove_file(&tmp);
-            file_error("saving", e)
+            file_error(crate::message!("saving"), e)
         })?;
         Ok(Arc::new(PdfBook { path, quality: quality.min(100), writing: parking_lot::Mutex::new(Some((tmp, writer))) }))
     }
@@ -2261,9 +2278,9 @@ impl PdfBook {
             run.stage("writing", "")?;
             let mut writing = self.writing.lock();
             let Some((_, writer)) = writing.as_mut() else {
-                return Err(file_error("saving", "the PDF is finished"));
+                return Err(file_error(crate::message!("saving"), crate::tr("the PDF is finished")));
             };
-            writer.page(&picture, dpi, &icc).map_err(|e| file_error("saving", e))?;
+            writer.page(&picture, dpi, &icc).map_err(|e| file_error(crate::message!("saving"), e))?;
             session.exported(1.0);
             Ok(())
         })();
@@ -2278,7 +2295,7 @@ impl PdfBook {
     /// Ends the PDF and puts it in its place.
     pub fn finish(&self) -> Result<(), MobileError> {
         let Some((tmp, writer)) = self.writing.lock().take() else {
-            return Err(file_error("saving", "the PDF is finished"));
+            return Err(file_error(crate::message!("saving"), crate::tr("the PDF is finished")));
         };
         let ended = writer.finish().and_then(|mut out| {
             use std::io::Write;
@@ -2286,8 +2303,8 @@ impl PdfBook {
             out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()
         });
         if let Err(e) = ended
-            .map_err(|e| file_error("saving", e))
-            .and_then(|()| fs::rename(&tmp, &self.path).map_err(|e| file_error("saving", e)))
+            .map_err(|e| file_error(crate::message!("saving"), e))
+            .and_then(|()| fs::rename(&tmp, &self.path).map_err(|e| file_error(crate::message!("saving"), e)))
         {
             let _ = fs::remove_file(&tmp);
             return Err(e);
@@ -2318,10 +2335,10 @@ pub fn read_signature(dir: String) -> Vec<Vec<f32>> {
 #[uniffi::export]
 pub fn write_signature(dir: String, strokes: Vec<Vec<f32>>) -> Result<(), MobileError> {
     let about = Path::new(&dir).join("about");
-    fs::create_dir_all(&about).map_err(|e| file_error("keeping the signature", e))?;
-    let json = serde_json::to_string(&strokes).map_err(|e| file_error("keeping the signature", e))?;
+    fs::create_dir_all(&about).map_err(|e| file_error(crate::message!("keeping the signature"), e))?;
+    let json = serde_json::to_string(&strokes).map_err(|e| file_error(crate::message!("keeping the signature"), e))?;
     write_atomically(&about.join("signature.json"), |p| {
-        crate::storage::write(p, &json).map_err(|e| file_error("keeping the signature", e))
+        crate::storage::write(p, &json).map_err(|e| file_error(crate::message!("keeping the signature"), e))
     })
 }
 
@@ -2330,9 +2347,9 @@ pub fn write_signature(dir: String, strokes: Vec<Vec<f32>>) -> Result<(), Mobile
 #[uniffi::export]
 pub fn write_photo(dir: String, bytes: Vec<u8>) -> Result<(), MobileError> {
     let about = Path::new(&dir).join("about");
-    fs::create_dir_all(&about).map_err(|e| file_error("keeping the photo", e))?;
+    fs::create_dir_all(&about).map_err(|e| file_error(crate::message!("keeping the photo"), e))?;
     write_atomically(&about.join("photo.jpg"), |p| {
-        crate::storage::write(p, &bytes).map_err(|e| file_error("keeping the photo", e))
+        crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("keeping the photo"), e))
     })
 }
 
@@ -2378,7 +2395,7 @@ impl CanvasSession {
         let icc = p.doc.picture_icc();
         let proof = proof_table(&p.doc);
         let dir = PathBuf::from(dir);
-        fs::create_dir_all(&dir).map_err(|e| file_error("making the folder", e))?;
+        fs::create_dir_all(&dir).map_err(|e| file_error(crate::message!("making the folder"), e))?;
         let mut paths = Vec::new();
         let mut used = std::collections::HashSet::new();
         // each read and written in turn
@@ -2421,11 +2438,12 @@ impl CanvasSession {
         let (w, h) = (st.doc.width(), st.doc.height());
         run.say(&format!("{w}×{h}, {} layers", st.doc.layers().len()));
         let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else {
-            return Err(file_error("reading the picture", "the canvas is not shown yet"));
+            return Err(file_error(crate::message!("reading the picture"), crate::tr("the canvas is not shown yet")));
         };
         run.stage("reading the picture", "")?;
         canvas.render_finished(gpu, &mut st.doc);
-        let mut composite = canvas.read_composite(gpu).map_err(|e| file_error("reading the picture", e))?;
+        let mut composite =
+            canvas.read_composite(gpu).map_err(|e| file_error(crate::message!("reading the picture"), e))?;
         straighten(&mut composite);
         self.exported(0.1);
         Ok((Pictures { width: w, height: h, doc: st.doc.clone(), composite }, st.edits()))
@@ -2553,12 +2571,15 @@ impl<'a> ExportLayers<'a> {
             let mut guard = self.session.shared.lock_for_export(self.run)?;
             let st = &mut *guard;
             if st.edits() != self.edits {
-                return Err(file_error("reading a layer", "the artwork changed while it was exported"));
+                return Err(file_error(
+                    crate::message!("reading a layer"),
+                    crate::tr("the artwork changed while it was exported"),
+                ));
             }
             let (Some(canvas), Some(gpu)) = (st.canvas.as_ref(), st.gpu.as_ref()) else {
-                return Err(file_error("reading a layer", "the canvas is not shown yet"));
+                return Err(file_error(crate::message!("reading a layer"), crate::tr("the canvas is not shown yet")));
             };
-            canvas.read_layer(gpu, id).map_err(|e| file_error("reading a layer", e))?
+            canvas.read_layer(gpu, id).map_err(|e| file_error(crate::message!("reading a layer"), e))?
         };
         let done = self.done.get() + 1;
         self.done.set(done);
@@ -2604,10 +2625,10 @@ fn write_file_atomically(
     write: impl FnOnce(&mut std::io::BufWriter<crate::storage::File>) -> std::io::Result<()>,
 ) -> Result<(), MobileError> {
     write_atomically(path, |tmp| {
-        let file = crate::storage::create(tmp).map_err(|e| file_error("saving", e))?;
+        let file = crate::storage::create(tmp).map_err(|e| file_error(crate::message!("saving"), e))?;
         let mut out = std::io::BufWriter::new(file);
-        write(&mut out).map_err(|e| file_error("saving", e))?;
-        out.into_inner().map(drop).map_err(|e| file_error("saving", e.into_error()))
+        write(&mut out).map_err(|e| file_error(crate::message!("saving"), e))?;
+        out.into_inner().map(drop).map_err(|e| file_error(crate::message!("saving"), e.into_error()))
     })
 }
 
@@ -2651,9 +2672,9 @@ fn old_layer_data_path(dir: &Path, id: LayerId) -> PathBuf {
 #[uniffi::export]
 pub fn save_failure_said(reason: String) -> String {
     if crate::storage::says_full(&reason) {
-        crate::storage::NO_ROOM.to_owned()
+        crate::tr(crate::storage::NO_ROOM).to_owned()
     } else {
-        "This artwork couldn't be saved.".to_owned()
+        crate::tr("This artwork couldn't be saved.").to_owned()
     }
 }
 
@@ -2663,7 +2684,7 @@ pub(crate) fn write_atomically(
     write: impl FnOnce(&Path) -> Result<(), MobileError>,
 ) -> Result<(), MobileError> {
     let tmp = write_beside(path, write)?;
-    fs::rename(&tmp, path).map_err(|e| file_error("saving", e))
+    fs::rename(&tmp, path).map_err(|e| file_error(crate::message!("saving"), e))
 }
 
 /// Writes what goes in `path` into a file beside it (removed again if the write fails), to be
@@ -2850,7 +2871,7 @@ pub(crate) mod cut_short {
 /// A PNG of RGBA8 pixels, carrying the colour profile `icc` (none if empty).
 pub(crate) fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8], icc: &[u8]) -> Result<(), MobileError> {
     let bytes = png_bytes(width, height, rgba, icc)?;
-    crate::storage::write(path, bytes).map_err(|e| file_error("saving", e))
+    crate::storage::write(path, bytes).map_err(|e| file_error(crate::message!("saving"), e))
 }
 
 /// A layer's pixels (`width` × `height`, premultiplied RGBA8) as its PNG in its artwork's folder:
@@ -2972,11 +2993,12 @@ fn png_bytes(width: u32, height: u32, rgba: &[u8], icc: &[u8]) -> Result<Vec<u8>
         info.icc_profile = Some(std::borrow::Cow::Borrowed(icc));
     }
     {
-        let mut encoder = png::Encoder::with_info(&mut out, info).map_err(|e| file_error("saving", e))?;
+        let mut encoder =
+            png::Encoder::with_info(&mut out, info).map_err(|e| file_error(crate::message!("saving"), e))?;
         encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder.write_header().map_err(|e| file_error("saving", e))?;
-        writer.write_image_data(rgba).map_err(|e| file_error("saving", e))?;
-        writer.finish().map_err(|e| file_error("saving", e))?;
+        let mut writer = encoder.write_header().map_err(|e| file_error(crate::message!("saving"), e))?;
+        writer.write_image_data(rgba).map_err(|e| file_error(crate::message!("saving"), e))?;
+        writer.finish().map_err(|e| file_error(crate::message!("saving"), e))?;
     }
     Ok(out)
 }
@@ -3003,11 +3025,12 @@ fn preview_png(width: u32, height: u32, rgba: &[u8], icc: &[u8]) -> Result<Vec<u
         info.icc_profile = Some(std::borrow::Cow::Borrowed(icc));
     }
     {
-        let mut encoder = png::Encoder::with_info(&mut out, info).map_err(|e| file_error("saving", e))?;
+        let mut encoder =
+            png::Encoder::with_info(&mut out, info).map_err(|e| file_error(crate::message!("saving"), e))?;
         encoder.set_compression(png::Compression::Balanced);
-        let mut writer = encoder.write_header().map_err(|e| file_error("saving", e))?;
-        writer.write_image_data(data).map_err(|e| file_error("saving", e))?;
-        writer.finish().map_err(|e| file_error("saving", e))?;
+        let mut writer = encoder.write_header().map_err(|e| file_error(crate::message!("saving"), e))?;
+        writer.write_image_data(data).map_err(|e| file_error(crate::message!("saving"), e))?;
+        writer.finish().map_err(|e| file_error(crate::message!("saving"), e))?;
     }
     Ok(out)
 }
@@ -3033,7 +3056,7 @@ impl Opened {
                 // (tried twice: the file was there)
                 let file = fs::File::open(&path)
                     .or_else(|_| fs::File::open(&path))
-                    .map_err(|e| file_error("opening a layer", e))?;
+                    .map_err(|e| file_error(crate::message!("opening a layer"), e))?;
                 decode_png_into(BufReader::new(file), width, height, true)
             }
             Opened::Png(bytes) => decode_png_into(std::io::Cursor::new(bytes), width, height, true),
@@ -3179,7 +3202,7 @@ pub(crate) fn unreadable_path(dir: &Path, id: LayerId) -> PathBuf {
 
 /// A PNG's RGBA8 pixels, which must be `width` × `height`.
 pub(crate) fn read_png(path: &Path, width: u32, height: u32) -> Result<Vec<u8>, MobileError> {
-    let file = fs::File::open(path).map_err(|e| file_error("opening a layer", e))?;
+    let file = fs::File::open(path).map_err(|e| file_error(crate::message!("opening a layer"), e))?;
     decode_png(BufReader::new(file), width, height)
 }
 
@@ -3197,12 +3220,12 @@ fn decode_png_into(
     fit: bool,
 ) -> Result<Vec<u8>, MobileError> {
     let decoder = png::Decoder::new(from);
-    let mut reader = decoder.read_info().map_err(|e| file_error("opening a layer", e))?;
+    let mut reader = decoder.read_info().map_err(|e| file_error(crate::message!("opening a layer"), e))?;
     let (color, depth) = reader.output_color_type();
     let (w, h, interlaced) = (reader.info().width, reader.info().height, reader.info().interlaced);
     let sized = w == width && h == height;
     if (!sized && !fit) || color != png::ColorType::Rgba || depth != png::BitDepth::Eight {
-        return Err(file_error("opening a layer", format!("{w}×{h} {color:?}")));
+        return Err(file_error(crate::message!("opening a layer"), format!("{w}×{h} {color:?}")));
     }
     // (a smaller one is how a save leaves out the clear rows and columns at a layer's bottom and
     // right, see `write_layer_file`; a larger one is a crop's save cut short)
@@ -3214,7 +3237,7 @@ fn decode_png_into(
     if interlaced {
         // not one of ours: whole or not at all
         let mut whole = vec![0; w as usize * 4 * h as usize];
-        reader.next_frame(&mut whole).map_err(|e| file_error("opening a layer", e))?;
+        reader.next_frame(&mut whole).map_err(|e| file_error(crate::message!("opening a layer"), e))?;
         for (row, from) in buf.chunks_mut(line).zip(whole.chunks(w as usize * 4)) {
             for (to, from) in row.iter_mut().zip(from) {
                 *to = *from;
@@ -3232,7 +3255,7 @@ fn decode_png_into(
                 }
             }
             Ok(None) => break,
-            Err(e) if y == 0 => return Err(file_error("opening a layer", e)),
+            Err(e) if y == 0 => return Err(file_error(crate::message!("opening a layer"), e)),
             Err(e) => {
                 log::error!("a layer read as far as row {y}: {e}");
                 break;
@@ -3262,11 +3285,14 @@ impl CanvasSession {
             let icc = st.doc.picture_icc();
             let proof = proof_table(&st.doc);
             let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else {
-                return Err(file_error("reading the picture", "the canvas is not shown yet"));
+                return Err(file_error(
+                    crate::message!("reading the picture"),
+                    crate::tr("the canvas is not shown yet"),
+                ));
             };
             run.stage("reading the picture", "")?;
             canvas.render_finished(gpu, &mut st.doc);
-            let rgba = canvas.read_composite(gpu).map_err(|e| file_error("reading the picture", e))?;
+            let rgba = canvas.read_composite(gpu).map_err(|e| file_error(crate::message!("reading the picture"), e))?;
             (w, h, rgba, (icc, proof))
         };
         run.stage("making it ready to write", "")?;
@@ -3301,7 +3327,7 @@ pub(crate) const JPEG_QUALITY: u8 = 92;
 pub(crate) fn onto_white(rgba: &[u8]) -> Result<Vec<u8>, MobileError> {
     let (pixels, _) = rgba.as_chunks::<4>();
     let mut out = Vec::new();
-    out.try_reserve_exact(pixels.len() * 3).map_err(|e| file_error("making the picture", e))?;
+    out.try_reserve_exact(pixels.len() * 3).map_err(|e| file_error(crate::message!("making the picture"), e))?;
     for &[r, g, b, a] in pixels {
         let a = u16::from(a);
         let over = |c: u8| ((u16::from(c) * a + 255 * (255 - a) + 127) / 255) as u8;
@@ -3454,20 +3480,20 @@ pub enum PsdOutcome {
 /// `segment-N.mp4` (N from 1, in order); none if it keeps none.
 #[uniffi::export]
 pub fn package_time_lapse(path: String, dir: String) -> Result<Option<PackageTimeLapse>, MobileError> {
-    let bytes = fs::read(&path).map_err(|e| file_error("opening the file", e))?;
+    let bytes = fs::read(&path).map_err(|e| file_error(crate::message!("opening the file"), e))?;
     let Some(t) = procraft_engine::native::read_time_lapse(&bytes)
-        .map_err(|e| file_error("opening the file", format!("{e:?}")))?
+        .map_err(|e| file_error(crate::message!("opening the file"), format!("{e:?}")))?
     else {
         return Ok(None);
     };
     let dir = Path::new(&dir);
     if !t.segments.is_empty() {
-        fs::create_dir_all(dir).map_err(|e| file_error("saving the time-lapse", e))?;
+        fs::create_dir_all(dir).map_err(|e| file_error(crate::message!("saving the time-lapse"), e))?;
     }
     let mut segments = Vec::with_capacity(t.segments.len());
     for (i, data) in t.segments.iter().enumerate() {
         let file = dir.join(format!("segment-{}.mp4", i + 1));
-        crate::storage::write(&file, data).map_err(|e| file_error("saving the time-lapse", e))?;
+        crate::storage::write(&file, data).map_err(|e| file_error(crate::message!("saving the time-lapse"), e))?;
         segments.push(file.to_string_lossy().into_owned());
     }
     Ok(Some(PackageTimeLapse {
@@ -3493,7 +3519,7 @@ pub fn keep_package_thumbnail(path: String, dir: String) -> bool {
         return false;
     };
     let kept = write_atomically(&Path::new(&dir).join("thumbnail.png"), |p| {
-        crate::storage::write(p, &png).map_err(|e| file_error("keeping the package's preview", e))
+        crate::storage::write(p, &png).map_err(|e| file_error(crate::message!("keeping the package's preview"), e))
     });
     if let Err(e) = &kept {
         log::error!("{e}");
@@ -3564,7 +3590,7 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
     name: String,
 ) -> Result<(), MobileError> {
     let (w, h) = (art.document.width(), art.document.height());
-    fs::create_dir_all(dir.join("layers")).map_err(|e| file_error("making the folder", e))?;
+    fs::create_dir_all(dir.join("layers")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
     let ids = art.layers_with_pixels();
     let each = w as usize * h as usize * 4 * 3;
     let written = procraft_engine::par::side_by_side_within(&ids, each, |&id| -> Result<bool, MobileError> {
@@ -3574,7 +3600,7 @@ fn write_psd_artwork<S: procraft_engine::psd::Source + ?Sized>(
     });
     let mut files = Vec::with_capacity(ids.len());
     for (id, done) in ids.iter().zip(written) {
-        match done.unwrap_or_else(|| Err(file_error("writing a layer", "it stopped"))) {
+        match done.unwrap_or_else(|| Err(file_error(crate::message!("writing a layer"), crate::tr("it stopped")))) {
             Ok(true) => files.push((*id, Opened::File(layer_path(dir, *id)))),
             Ok(false) => {}
             Err(e) => return Err(e),

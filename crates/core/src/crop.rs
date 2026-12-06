@@ -13,17 +13,18 @@ use crate::{CanvasSession, State};
 const CROP_SHRINK_SECONDS: f32 = 0.3;
 
 /// What the apps tell when the GPU's device is lost (see [`CanvasSession::take_failure`]).
-const LOST_SAID: &str =
-    "The graphics stopped working. Go back to the gallery and open the artwork again: it comes back as last saved.";
+const LOST_SAID: &str = crate::message!(
+    "The graphics stopped working. Go back to the gallery and open the artwork again: it comes back as last saved."
+);
 
 /// What the apps tell when a smudge stroke couldn't be begun, or couldn't go on.
-const SMUDGE_SAID: &str = "There isn't enough graphics memory to smudge on this canvas.";
+const SMUDGE_SAID: &str = crate::message!("There isn't enough graphics memory to smudge on this canvas.");
 
 /// What the apps tell when a crop couldn't be made.
 fn crop_failure_said(e: &procraft_gpu::GpuError) -> String {
     match e {
-        procraft_gpu::GpuError::Lost => LOST_SAID,
-        _ => "The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed.",
+        procraft_gpu::GpuError::Lost => crate::tr(LOST_SAID),
+        _ => crate::tr("The canvas couldn't be cropped, most likely for lack of graphics memory. Nothing was changed."),
     }
     .to_owned()
 }
@@ -219,10 +220,10 @@ impl CanvasSession {
         }
         if st.lost_device() && !std::mem::replace(&mut st.crop_edit.lost_told, true) {
             st.crop_edit.failure = None;
-            return Some(LOST_SAID.to_owned());
+            return Some(crate::tr(LOST_SAID).to_owned());
         }
         let refused = st.canvas.as_deref_mut().is_some_and(Canvas::take_smudge_refused);
-        let failed = st.crop_edit.failure.take().or_else(|| refused.then(|| SMUDGE_SAID.to_owned()));
+        let failed = st.crop_edit.failure.take().or_else(|| refused.then(|| crate::tr(SMUDGE_SAID).to_owned()));
         let failed = failed.or_else(|| st.filters.take_said());
         if failed.is_some() {
             return failed;
@@ -273,7 +274,7 @@ impl CanvasSession {
             return false;
         }
         let dpi = dpi.clamp(1.0, 9999.0);
-        self.change("DPI", |d| ((d.dpi - dpi).abs() > f32::EPSILON).then(|| d.dpi = dpi)).is_some()
+        self.change(crate::message!("DPI"), |d| ((d.dpi - dpi).abs() > f32::EPSILON).then(|| d.dpi = dpi)).is_some()
     }
 
     /// Fits the whole canvas in the window, then shrinks it by `scale` (0.05 to 1) about the

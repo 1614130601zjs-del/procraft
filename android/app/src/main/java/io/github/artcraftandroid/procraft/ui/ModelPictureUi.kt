@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -55,12 +56,12 @@ fun ModelPicture(vm: CanvasViewModel) {
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ToolbarButton(PcIcons.FlipHorizontal, "Flip Horizontal", width = PictureButton, iconSize = 50.dp) { vm.flipModelPicture(true) }
-            ToolbarButton(PcIcons.FlipVertical, "Flip Vertical", width = PictureButton, iconSize = 50.dp) { vm.flipModelPicture(false) }
-            ToolbarButton(PcIcons.Rotate45, "Rotate 45°", width = PictureButton, iconSize = 44.dp) { vm.turnModelPicture() }
-            ToolbarButton(PcIcons.TransformReset, "Reset", width = PictureButton, iconSize = 44.dp) { vm.resetModelPicture() }
-            ToolbarButton(PcIcons.Cross, "Cancel", width = PictureButton, iconSize = 28.dp) { vm.endModelPicture(keep = false) }
-            ToolbarButton(PcIcons.Tick, "Done", width = PictureButton, iconSize = 28.dp) { vm.endModelPicture(keep = true) }
+            ToolbarButton(PcIcons.FlipHorizontal, tr("Flip Horizontal"), width = PictureButton, iconSize = 50.dp) { vm.flipModelPicture(true) }
+            ToolbarButton(PcIcons.FlipVertical, tr("Flip Vertical"), width = PictureButton, iconSize = 50.dp) { vm.flipModelPicture(false) }
+            ToolbarButton(PcIcons.Rotate45, tr("Rotate 45°"), width = PictureButton, iconSize = 44.dp) { vm.turnModelPicture() }
+            ToolbarButton(PcIcons.TransformReset, tr("Reset"), width = PictureButton, iconSize = 44.dp) { vm.resetModelPicture() }
+            ToolbarButton(PcIcons.Cross, tr("Cancel"), width = PictureButton, iconSize = 28.dp) { vm.endModelPicture(keep = false) }
+            ToolbarButton(PcIcons.Tick, tr("Done"), width = PictureButton, iconSize = 28.dp) { vm.endModelPicture(keep = true) }
         }
     }
 }

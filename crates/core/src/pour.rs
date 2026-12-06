@@ -18,7 +18,7 @@ use crate::reveal::{Reveal, Shake};
 use crate::{CanvasSession, Shared, State};
 
 /// What is said of a fill with more in it than can go through a plugin.
-const TOO_BIG: &str = "This fill is too big for a plugin: it stays as it is.";
+const TOO_BIG: &str = crate::message!("This fill is too big for a plugin: it stays as it is.");
 
 /// The side of the part of the canvas about its point a pour is measured on first: a small fill on
 /// a large canvas reads, measures and pours only there. One that comes within [`POUR_MARGIN`] of
@@ -336,7 +336,7 @@ pub(crate) fn closed_by(hooks: &Hooks, mut mask: Mask, seed: (u32, u32)) -> Opti
     let (right, bottom) = ((x + w + 1).min(mask.width), (y + h + 1).min(mask.height));
     let (width, height) = ((right - left) as usize, (bottom - top) as usize);
     if (width * height) as u64 > MOST_FILL {
-        hooks.say(TOO_BIG);
+        hooks.say(crate::tr(TOO_BIG));
         return None;
     }
     let (stride, words) = (mask.width as usize, width.div_ceil(64));

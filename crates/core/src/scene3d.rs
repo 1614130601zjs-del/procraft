@@ -703,7 +703,7 @@ const MODEL_PREVIEW_FRAMES: u32 = 72;
 const MODEL_PREVIEW_FPS: u32 = 18;
 
 /// What undo and redo call a channel's content replaced.
-const MAP_REPLACED: &str = "replace material map content";
+const MAP_REPLACED: &str = crate::message!("replace material map content");
 
 /// `image` (premultiplied RGBA8) stretched over a `side` square, read between its pixels. None if
 /// it holds nothing.
@@ -737,7 +737,7 @@ const REACH_GROWN: usize = 2;
 
 /// What undo and redo call a mesh or texture set hidden, shown, locked or unlocked, or meshes
 /// picked.
-const MESHES_SELECTED: &str = "select meshes";
+const MESHES_SELECTED: &str = crate::message!("select meshes");
 
 /// Which part a texel of a `side` square texture holds texture coordinates `uv`: the coordinates
 /// wrapped into the texture, rows running down from v = 1.
@@ -748,8 +748,8 @@ fn texel_of(uv: [f32; 2], side: u32) -> (u32, u32) {
 }
 
 /// What undo and redo call a tile chosen, and the layer's row chosen again.
-const TILE_CHOSEN: &str = "select material layer";
-const ROW_CHOSEN: &str = "deselect material layer";
+const TILE_CHOSEN: &str = crate::message!("select material layer");
+const ROW_CHOSEN: &str = crate::message!("deselect material layer");
 
 /// The step undone (true) or redone by work on `canvas`, from its next undo and redo steps
 /// `before` it.
@@ -998,7 +998,8 @@ impl CanvasSession {
         texture_size: u32,
     ) -> Result<Arc<CanvasSession>, MobileError> {
         let (file, file_name, files) = if extension_of(&file_name) == "zip" {
-            let zipped = unzip_model(&file).ok_or_else(|| file_error("opening the model", "no model in the zip"))?;
+            let zipped = unzip_model(&file)
+                .ok_or_else(|| file_error(crate::message!("opening the model"), crate::tr("no model in the zip")))?;
             let mut all = zipped.files;
             all.extend(files);
             (zipped.model, zipped.name, all)
@@ -1008,7 +1009,7 @@ impl CanvasSession {
         let extension = extension_of(&file_name);
         let (mtl, picked) = companions(&file, &extension, files);
         let mesh = read_model(&file, &extension, mtl.as_deref())
-            .map_err(|e| file_error("opening the model", mesh_error_text(&e)))?;
+            .map_err(|e| file_error(crate::message!("opening the model"), mesh_error_text(&e)))?;
         let side = if texture_size == 0 { DEFAULT_TEXTURE_SIZE } else { texture_size.clamp(64, MOST_TEXTURE_SIZE) };
         let warnings = warnings_of(&mesh);
         let mut scene = Scene::new(mesh, ModelSource { bytes: file, extension, mtl }, side, 0, Vec::new());
@@ -1862,7 +1863,7 @@ impl CanvasSession {
         }
         let bytes = zip.finish();
         write_atomically(Path::new(&path), |p| {
-            crate::storage::write(p, &bytes).map_err(|e| file_error("exporting the model", e))
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("exporting the model"), e))
         })
     }
 
@@ -1873,9 +1874,11 @@ impl CanvasSession {
         self.save(dir.clone())?;
         let root = Path::new(&dir);
         let mut zip = procraft_engine::zip::ZipWriter::new();
-        zip_folder(&mut zip, root, root).map_err(|e| file_error("saving", e))?;
+        zip_folder(&mut zip, root, root).map_err(|e| file_error(crate::message!("saving"), e))?;
         let bytes = zip.finish();
-        write_atomically(Path::new(&path), |p| crate::storage::write(p, &bytes).map_err(|e| file_error("saving", e)))
+        write_atomically(Path::new(&path), |p| {
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("saving"), e))
+        })
     }
 
     /// Writes the model as a glTF binary at `path`, for a viewer that shows it in the room: as
@@ -1910,7 +1913,7 @@ impl CanvasSession {
             .collect();
         let bytes = procraft_engine::gltf::write_glb(&mesh, &parts);
         write_atomically(Path::new(&path), |p| {
-            crate::storage::write(p, &bytes).map_err(|e| file_error("exporting the model", e))
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("exporting the model"), e))
         })
     }
 
@@ -1920,7 +1923,7 @@ impl CanvasSession {
         let files = self.model_files()?;
         let bytes = procraft_engine::usd::write_usdz(&files.mesh, &files.images);
         write_atomically(Path::new(&path), |p| {
-            crate::storage::write(p, &bytes).map_err(|e| file_error("exporting the model", e))
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("exporting the model"), e))
         })
     }
 }
@@ -1933,7 +1936,7 @@ impl CanvasSession {
     pub fn export_model_textures(&self, dir: String) -> Result<Vec<String>, MobileError> {
         let files = self.model_files()?;
         let dir = Path::new(&dir);
-        fs::create_dir_all(dir).map_err(|e| file_error("making the folder", e))?;
+        fs::create_dir_all(dir).map_err(|e| file_error(crate::message!("making the folder"), e))?;
         let mut out = Vec::new();
         for (name, images) in files.names.iter().zip(&files.images) {
             let [colour, roughness, metallic] = images.maps.each_ref().map(|(_, png)| png);
@@ -1944,7 +1947,7 @@ impl CanvasSession {
             for (channel, png) in named {
                 let path = dir.join(format!("{name}-{channel}.png"));
                 write_atomically(&path, |p| {
-                    crate::storage::write(p, png).map_err(|e| file_error("exporting the textures", e))
+                    crate::storage::write(p, png).map_err(|e| file_error(crate::message!("exporting the textures"), e))
                 })?;
                 out.push(path.to_string_lossy().into_owned());
             }
@@ -1958,7 +1961,7 @@ impl CanvasSession {
         let (w, h, rgba) = self.model_picture(transparent)?;
         let png = crate::project::rgba_png(w, h, &rgba);
         write_atomically(Path::new(&path), |p| {
-            crate::storage::write(p, &png).map_err(|e| file_error("rendering the model", e))
+            crate::storage::write(p, &png).map_err(|e| file_error(crate::message!("rendering the model"), e))
         })
     }
 
@@ -1968,7 +1971,7 @@ impl CanvasSession {
         let rgb = crate::project::onto_white(&crate::project::straight_alpha(&rgba))?;
         let bytes = procraft_engine::jpeg::encode(&rgb, w, h, crate::project::JPEG_QUALITY);
         write_atomically(Path::new(&path), |p| {
-            crate::storage::write(p, &bytes).map_err(|e| file_error("rendering the model", e))
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("rendering the model"), e))
         })
     }
 
@@ -1977,7 +1980,7 @@ impl CanvasSession {
         let (w, h, rgba) = self.model_picture(false)?;
         let bytes = procraft_engine::formats::tiff(w, h, 72.0, &[], &rgba);
         write_atomically(Path::new(&path), |p| {
-            crate::storage::write(p, &bytes).map_err(|e| file_error("rendering the model", e))
+            crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("rendering the model"), e))
         })
     }
 }
@@ -1992,11 +1995,11 @@ impl CanvasSession {
         st.settle();
         let (w, h) = st.window_size;
         let (Some(gpu), Some(view)) = (st.gpu.as_ref(), st.scene.as_mut().and_then(|s| s.view.as_mut())) else {
-            return Err(file_error("rendering the model", "the model is not shown yet"));
+            return Err(file_error(crate::message!("rendering the model"), crate::tr("the model is not shown yet")));
         };
         let s = crate::SURROUND;
         let clear = if transparent { [0.0; 4] } else { [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0] };
-        let rgba = view.picture(gpu, w, h, clear).map_err(|e| file_error("rendering the model", e))?;
+        let rgba = view.picture(gpu, w, h, clear).map_err(|e| file_error(crate::message!("rendering the model"), e))?;
         Ok((w, h, rgba))
     }
 }
@@ -2094,7 +2097,7 @@ impl CanvasSession {
         for i in 0..count {
             let t = self
                 .model_turntable_picture(i, count, turntable, width, height, false)
-                .ok_or_else(|| file_error("saving", "the model is not shown yet"))?;
+                .ok_or_else(|| file_error(crate::message!("saving"), crate::tr("the model is not shown yet")))?;
             gif.get_or_insert_with(|| procraft_engine::formats::GifWriter::new(t.width, t.height)).frame(
                 &t.rgba,
                 delay.max(1),
@@ -2102,8 +2105,11 @@ impl CanvasSession {
             );
             self.exported(0.95 * (i + 1) as f32 / count as f32);
         }
-        let bytes = gif.ok_or_else(|| file_error("saving", "there are no frames"))?.finish();
-        write_atomically(Path::new(&path), |f| crate::storage::write(f, &bytes).map_err(|e| file_error("saving", e)))?;
+        let bytes =
+            gif.ok_or_else(|| file_error(crate::message!("saving"), crate::tr("there are no frames")))?.finish();
+        write_atomically(Path::new(&path), |f| {
+            crate::storage::write(f, &bytes).map_err(|e| file_error(crate::message!("saving"), e))
+        })?;
         self.exported(1.0);
         Ok(())
     }
@@ -2122,22 +2128,22 @@ impl CanvasSession {
         let (w, h) = (width.max(1), height.max(1));
         self.exported(0.0);
         write_atomically(Path::new(&path), |f| {
-            let out = fs::File::create(f).map_err(|e| file_error("saving", e))?;
+            let out = fs::File::create(f).map_err(|e| file_error(crate::message!("saving"), e))?;
             let mut encoder = png::Encoder::new(std::io::BufWriter::new(out), w, h);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             encoder.set_compression(png::Compression::Fast);
-            encoder.set_animated(count, 0).map_err(|e| file_error("saving", e))?;
-            encoder.set_frame_delay(delay, 1000).map_err(|e| file_error("saving", e))?;
-            let mut writer = encoder.write_header().map_err(|e| file_error("saving", e))?;
+            encoder.set_animated(count, 0).map_err(|e| file_error(crate::message!("saving"), e))?;
+            encoder.set_frame_delay(delay, 1000).map_err(|e| file_error(crate::message!("saving"), e))?;
+            let mut writer = encoder.write_header().map_err(|e| file_error(crate::message!("saving"), e))?;
             for i in 0..count {
                 let t = self
                     .model_turntable_picture(i, count, turntable, w, h, false)
-                    .ok_or_else(|| file_error("saving", "the model is not shown yet"))?;
-                writer.write_image_data(&t.rgba).map_err(|e| file_error("saving", e))?;
+                    .ok_or_else(|| file_error(crate::message!("saving"), crate::tr("the model is not shown yet")))?;
+                writer.write_image_data(&t.rgba).map_err(|e| file_error(crate::message!("saving"), e))?;
                 self.exported(0.95 * (i + 1) as f32 / count as f32);
             }
-            writer.finish().map_err(|e| file_error("saving", e))
+            writer.finish().map_err(|e| file_error(crate::message!("saving"), e))
         })?;
         self.exported(1.0);
         Ok(())
@@ -2176,7 +2182,9 @@ impl CanvasSession {
             st.finish_stroke();
             st.settle();
             let pictures = st.channel_pictures()?;
-            let Some(scene) = st.scene.as_ref() else { return Err(file_error("exporting the model", "no model")) };
+            let Some(scene) = st.scene.as_ref() else {
+                return Err(file_error(crate::message!("exporting the model"), crate::tr("no model")));
+            };
             let maps = scene.surface_maps.clone();
             (scene.mesh.clone(), scene.set_names(), pictures, maps, scene.texture_size, file_stem(&st.name, "Model"))
         };
@@ -2285,7 +2293,7 @@ impl State {
     /// Each texture set's colour, roughness and metalness as painted (premultiplied RGBA8, the
     /// texture size square), drawn now: none for a channel never painted.
     fn channel_pictures(&mut self) -> Result<Vec<[Option<Vec<u8>>; 3]>, MobileError> {
-        let failed = |e: String| file_error("reading the model's textures", e);
+        let failed = |e: String| file_error(crate::message!("reading the model's textures"), e);
         let gpu = self.gpu.as_ref().ok_or_else(|| failed("the model is not shown yet".to_owned()))?;
         let Some(scene) = self.scene.as_mut() else { return Ok(Vec::new()) };
         let (current, painted) = (scene.current, scene.channel);
@@ -2450,7 +2458,7 @@ fn set_pixels(set: &mut TextureSet, gpu: Option<&procraft_gpu::Gpu>) -> Result<P
             let mut pixels = Vec::new();
             // the layers with pixels (a group has none of its own)
             for id in set.doc.pixel_layer_ids() {
-                let rgba = canvas.read_layer(gpu, id).map_err(|e| file_error("reading a layer", e))?;
+                let rgba = canvas.read_layer(gpu, id).map_err(|e| file_error(crate::message!("reading a layer"), e))?;
                 pixels.push((id, rgba));
             }
             Ok(pixels)
@@ -2545,21 +2553,24 @@ pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapsh
     let file = dir.join(format!("model.{}", model.source.extension));
     if !file.exists() {
         write_atomically(&file, |p| {
-            crate::storage::write(p, &model.source.bytes).map_err(|e| file_error("saving the model", e))
+            crate::storage::write(p, &model.source.bytes)
+                .map_err(|e| file_error(crate::message!("saving the model"), e))
         })?;
     }
     let mtl = dir.join("model.mtl");
     if let Some(text) = model.source.mtl.as_ref()
         && !mtl.exists()
     {
-        write_atomically(&mtl, |p| crate::storage::write(p, text).map_err(|e| file_error("saving the model", e)))?;
+        write_atomically(&mtl, |p| {
+            crate::storage::write(p, text).map_err(|e| file_error(crate::message!("saving the model"), e))
+        })?;
     }
     let side = model.saved.texture_size;
     // the maps, written once: they don't change
     for (part, name, rgba) in &model.maps {
         let path = dir.join("maps").join(format!("{part}-{name}.png"));
         if !path.exists() {
-            fs::create_dir_all(dir.join("maps")).map_err(|e| file_error("making the folder", e))?;
+            fs::create_dir_all(dir.join("maps")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
             write_atomically(&path, |p| write_png(p, side, side, rgba, &[]))?;
         }
     }
@@ -2570,7 +2581,7 @@ pub(crate) fn write_model(saved: &mut SavedSets, dir: &Path, model: &ModelSnapsh
         if channel > 0 {
             folder = folder.join(format!("c{channel}"));
         }
-        fs::create_dir_all(&folder).map_err(|e| file_error("making the folder", e))?;
+        fs::create_dir_all(&folder).map_err(|e| file_error(crate::message!("making the folder"), e))?;
         for (id, rgba) in pixels {
             let hash = pixels_hash(rgba);
             let path = folder.join(format!("{}.png", id.0));
@@ -2625,10 +2636,11 @@ fn read_set_layers(folder: &Path, doc: &Document, side: u32) -> Pixels {
 /// The model saved in the artwork folder `dir`, as `saved` describes it.
 pub(crate) fn open_saved_model(dir: &Path, saved: &SavedModel) -> Result<Scene, MobileError> {
     let extension = extension_of(&format!("model.{}", saved.extension));
-    let bytes = fs::read(dir.join(format!("model.{extension}"))).map_err(|e| file_error("opening the model", e))?;
+    let bytes = fs::read(dir.join(format!("model.{extension}")))
+        .map_err(|e| file_error(crate::message!("opening the model"), e))?;
     let mtl = fs::read_to_string(dir.join("model.mtl")).ok();
     let mesh = read_model(&bytes, &extension, mtl.as_deref())
-        .map_err(|e| file_error("opening the model", mesh_error_text(&e)))?;
+        .map_err(|e| file_error(crate::message!("opening the model"), mesh_error_text(&e)))?;
     let side = saved.texture_size.clamp(64, MOST_TEXTURE_SIZE);
     let waiting = saved
         .sets
@@ -3907,8 +3919,8 @@ impl ModelInfo {
 #[uniffi::export]
 pub fn model_warning_name(warning: ModelWarning) -> String {
     match warning {
-        ModelWarning::OverlappingUvs => "Overlapping UV Coordinates",
-        ModelWarning::RepeatingTextures => "Repeating Textures",
+        ModelWarning::OverlappingUvs => crate::tr("Overlapping UV Coordinates"),
+        ModelWarning::RepeatingTextures => crate::tr("Repeating Textures"),
     }
     .to_owned()
 }

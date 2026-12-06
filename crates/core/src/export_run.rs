@@ -260,7 +260,7 @@ impl crate::Shared {
             if started.elapsed() >= most {
                 let held = self.holder_said();
                 return Err(crate::project::file_error(
-                    "waiting for the canvas",
+                    crate::message!("waiting for the canvas"),
                     format!("it stayed busy for {:.1} s ({held})", most.as_secs_f32()),
                 ));
             }

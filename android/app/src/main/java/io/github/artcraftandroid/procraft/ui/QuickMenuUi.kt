@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
@@ -345,7 +346,7 @@ private fun MenusPopover(
             .clip(RoundedCornerShape(PickerCorner)).background(PickerFill).pointerInput(Unit) { detectTapGestures { } },
     ) {
         Text(
-            "QuickMenu", color = PickerTitleInk, fontSize = 19.3.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+            tr("QuickMenu"), color = PickerTitleInk, fontSize = 19.3.sp, fontWeight = FontWeight.Bold, maxLines = 1,
             modifier = Modifier.padding(start = 21.dp, top = 16.dp),
         )
         // the plus, its bars' ends round
@@ -434,7 +435,7 @@ private fun MenusPopover(
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text("Delete", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(tr("Delete"), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                     Box(
                         Modifier.offset { androidx.compose.ui.unit.IntOffset(offset.roundToInt(), 0) }.fillMaxSize()
@@ -541,7 +542,7 @@ private fun ActionPicker(
             verticalAlignment = Alignment.Top,
         ) {
             if (back != null) {
-                Icon(PcIcons.ChevronLeft, contentDescription = "Back", tint = PickerTitleInk, modifier = Modifier.size(24.dp))
+                Icon(PcIcons.ChevronLeft, contentDescription = tr("Back"), tint = PickerTitleInk, modifier = Modifier.size(24.dp))
                 Spacer(Modifier.width(4.dp))
             }
             Text(title, color = PickerTitleInk, fontSize = 19.3.sp, fontWeight = FontWeight.Bold, maxLines = 1)

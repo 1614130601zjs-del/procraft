@@ -537,7 +537,7 @@ fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
     let side = |k: &str| document.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
     Some(GalleryArtwork {
         dir: dir.to_string_lossy().into_owned(),
-        name: json.get("name").and_then(serde_json::Value::as_str).unwrap_or(UNTITLED).to_owned(),
+        name: json.get("name").and_then(serde_json::Value::as_str).unwrap_or(crate::tr(UNTITLED)).to_owned(),
         width: side("width"),
         height: side("height"),
         modified_ms: modified(&file),
@@ -592,7 +592,7 @@ fn mend_artwork(dir: &Path) -> bool {
 fn write_order(at: &Path, order: &[String]) {
     let text: String = order.iter().map(|n| format!("{n}\n")).collect();
     let kept = crate::project::write_atomically(&at.join(ORDER_FILE), |p| {
-        crate::storage::write(p, &text).map_err(|e| crate::project::file_error("keeping the order", e))
+        crate::storage::write(p, &text).map_err(|e| crate::project::file_error(crate::message!("keeping the order"), e))
     });
     if let Err(e) = kept {
         log::warn!("{e}");
@@ -604,7 +604,7 @@ fn write_stack_name(dir: &Path, name: &str) -> bool {
     let name = if name.trim().is_empty() { STACK } else { name.trim() };
     let text = serde_json::json!({ "name": name }).to_string();
     let named = crate::project::write_atomically(&dir.join(STACK_FILE), |p| {
-        crate::storage::write(p, &text).map_err(|e| crate::project::file_error("naming the stack", e))
+        crate::storage::write(p, &text).map_err(|e| crate::project::file_error(crate::message!("naming the stack"), e))
     });
     named.inspect_err(|e| log::warn!("{e}")).is_ok()
 }
@@ -914,11 +914,12 @@ impl ArtworkStore {
                 .collect();
             write_order(&copy, &inside);
             let named = || {
-                let file =
-                    fs::read(dir.join(STACK_FILE)).map_err(|e| crate::project::file_error("naming the stack", e));
+                let file = fs::read(dir.join(STACK_FILE))
+                    .map_err(|e| crate::project::file_error(crate::message!("naming the stack"), e));
                 file.and_then(|bytes| {
                     crate::project::write_atomically(&copy.join(STACK_FILE), |p| {
-                        crate::storage::write(p, &bytes).map_err(|e| crate::project::file_error("naming the stack", e))
+                        crate::storage::write(p, &bytes)
+                            .map_err(|e| crate::project::file_error(crate::message!("naming the stack"), e))
                     })
                 })
                 .inspect_err(|e| log::warn!("{e}"))
@@ -991,7 +992,8 @@ impl ArtworkStore {
             // written whole or not at all: cut short, the artwork couldn't be opened
             let text = json.to_string();
             let _ = crate::project::write_atomically(&file, |p| {
-                crate::storage::write(p, &text).map_err(|e| crate::project::file_error("renaming the artwork", e))
+                crate::storage::write(p, &text)
+                    .map_err(|e| crate::project::file_error(crate::message!("renaming the artwork"), e))
             });
         }
     }

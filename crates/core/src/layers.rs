@@ -5,7 +5,7 @@ use procraft_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, 
 
 use crate::CanvasSession;
 
-pub(crate) const BLEND_MODE_STEP: &str = "blend mode";
+pub(crate) const BLEND_MODE_STEP: &str = crate::message!("blend mode");
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct LayerInfo {
@@ -77,7 +77,20 @@ pub enum LayerType {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct BlendModeInfo {
     pub id: u32,
+    /// The name used to look up the mode's glyph and abbreviation.
     pub name: String,
+    pub label: String,
+}
+
+impl BlendModeInfo {
+    fn new(id: u32, name: &str) -> Self {
+        let label = match id {
+            id if id == BlendMode::Screen.id() => crate::i18n::tr_key("Screen (blend mode)", name),
+            id if id == BlendMode::Add.id() => crate::i18n::tr_key("Add (blend mode)", name),
+            _ => crate::tr(name),
+        };
+        Self { id, name: name.to_owned(), label: label.to_owned() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -257,10 +270,10 @@ fn lock_name(d: &Document, id: LayerId, on: bool) -> &'static str {
     let by_group = |l: &procraft_engine::document::Layer| !on && !l.locked && !d.locked_groups(id).is_empty();
     let group = d.layer(id).is_some_and(|l| l.kind == LayerKind::Group || by_group(l));
     match (on, group) {
-        (true, false) => "Lock layer",
-        (false, false) => "Unlock layer",
-        (true, true) => "Lock Layer Group",
-        (false, true) => "Unlock Layer Group",
+        (true, false) => crate::message!("Lock layer"),
+        (false, false) => crate::message!("Unlock layer"),
+        (true, true) => crate::message!("Lock Layer Group"),
+        (false, true) => crate::message!("Unlock Layer Group"),
     }
 }
 
@@ -273,95 +286,95 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
     let unlocked = !l.locked;
     let mut rows = Vec::new();
     let mut row = |option, label: &str, switch_on: Option<bool>| {
-        rows.push(LayerOptionRow { option, label: label.to_owned(), enabled: true, switch_on });
+        rows.push(LayerOptionRow { option, label: crate::tr(label).to_owned(), enabled: true, switch_on });
     };
     if unlocked {
-        row(O::Rename, "Rename", None);
+        row(O::Rename, crate::message!("Rename"), None);
     }
     match l.kind {
         LayerType::Group => {
             if unlocked {
-                row(O::Ungroup, "Ungroup", None);
-                row(O::Flatten, "Flatten", None);
+                row(O::Ungroup, crate::message!("Ungroup"), None);
+                row(O::Flatten, crate::message!("Flatten"), None);
             }
         }
         LayerType::Mask => {
             if unlocked {
-                row(O::Select, "Select", None);
-                row(O::Fill, "Fill Layer", None);
-                row(O::Clear, "Clear", None);
-                row(O::Invert, "Invert", None);
+                row(O::Select, crate::message!("Select"), None);
+                row(O::Fill, crate::message!("Fill Layer"), None);
+                row(O::Clear, crate::message!("Clear"), None);
+                row(O::Invert, crate::message!("Invert"), None);
             }
         }
         // a filter layer: its settings; it has no paint to select, copy, fill or invert
         LayerType::Paint if l.filter.is_some() => {
             if unlocked {
-                row(O::FilterSettings, "Filter Settings", None);
+                row(O::FilterSettings, crate::message!("Filter Settings"), None);
             }
             if !masked {
-                row(O::Mask, "Mask", None);
+                row(O::Mask, crate::message!("Mask"), None);
             }
             if l.can_clip {
-                row(O::ClippingMask, "Clipping Mask", Some(l.clipped));
+                row(O::ClippingMask, crate::message!("Clipping Mask"), Some(l.clipped));
             }
         }
         LayerType::Paint => {
-            row(O::Select, "Select", None);
-            row(O::Copy, "Copy", None);
+            row(O::Select, crate::message!("Select"), None);
+            row(O::Copy, crate::message!("Copy"), None);
             // a text layer's pixels come from its text, a plugin's layer's from its items: nothing to
             // fill, clear, lock or invert
             let drawn_from_data = l.text || l.plugin_kind.is_some();
             if !drawn_from_data && unlocked {
-                row(O::Fill, "Fill Layer", None);
-                row(O::Clear, "Clear", None);
-                row(O::AlphaLock, "Alpha Lock", Some(l.alpha_lock));
+                row(O::Fill, crate::message!("Fill Layer"), None);
+                row(O::Clear, crate::message!("Clear"), None);
+                row(O::AlphaLock, crate::message!("Alpha Lock"), Some(l.alpha_lock));
             }
             // one mask each: with one, its Merge Mask comes last instead
             if !masked {
-                row(O::Mask, "Mask", None);
+                row(O::Mask, crate::message!("Mask"), None);
             }
             if l.can_clip {
-                row(O::ClippingMask, "Clipping Mask", Some(l.clipped));
+                row(O::ClippingMask, crate::message!("Clipping Mask"), Some(l.clipped));
             }
             if l.text {
                 if unlocked {
-                    row(O::EditText, "Edit Text", None);
-                    row(O::Rasterize, "Rasterize", None);
+                    row(O::EditText, crate::message!("Edit Text"), None);
+                    row(O::Rasterize, crate::message!("Rasterize"), None);
                 }
             } else if l.plugin_kind.is_some() {
                 if guided || l.assisted {
-                    row(O::DrawingAssist, "Drawing Assist", Some(l.assisted));
+                    row(O::DrawingAssist, crate::message!("Drawing Assist"), Some(l.assisted));
                 }
                 // its strokes cleared, recoloured or restyled as strokes
                 if unlocked {
-                    row(O::Clear, "Clear", None);
-                    row(O::Recolour, "Recolour", None);
-                    row(O::ApplyBrush, "Apply Brush", None);
-                    row(O::Rasterize, "Rasterize", None);
+                    row(O::Clear, crate::message!("Clear"), None);
+                    row(O::Recolour, crate::message!("Recolour"), None);
+                    row(O::ApplyBrush, crate::message!("Apply Brush"), None);
+                    row(O::Rasterize, crate::message!("Rasterize"), None);
                 }
             } else {
                 // offered once the canvas's drawing guide has been on (on or off since), or while
                 // the layer has it
                 if guided || l.assisted {
-                    row(O::DrawingAssist, "Drawing Assist", Some(l.assisted));
+                    row(O::DrawingAssist, crate::message!("Drawing Assist"), Some(l.assisted));
                 }
                 if unlocked {
-                    row(O::Invert, "Invert", None);
+                    row(O::Invert, crate::message!("Invert"), None);
                 }
             }
-            row(O::Reference, "Reference", Some(l.reference));
+            row(O::Reference, crate::message!("Reference layer"), Some(l.reference));
         }
     }
     if l.kind != LayerType::Mask && unlocked {
         if l.can_merge {
-            row(O::MergeDown, "Merge Down", None);
+            row(O::MergeDown, crate::message!("Merge Down"), None);
         }
         if l.can_combine {
-            row(O::CombineDown, "Combine Down", None);
+            row(O::CombineDown, crate::message!("Combine Down"), None);
         }
     }
     if masked && unlocked {
-        row(O::MergeMask, "Merge Mask", None);
+        row(O::MergeMask, crate::message!("Merge Mask"), None);
     }
     rows
 }
@@ -443,34 +456,25 @@ pub fn srgb_profile() -> Vec<u8> {
 /// The layer blend modes in the order the panel lists them.
 #[uniffi::export]
 pub fn blend_modes() -> Vec<BlendModeInfo> {
-    BlendMode::ALL.iter().map(|m| BlendModeInfo { id: m.id(), name: m.name().to_owned() }).collect()
+    BlendMode::ALL.iter().map(|m| BlendModeInfo::new(m.id(), m.name())).collect()
 }
 
 /// The modes a brush and its burnt edges blend by, in the order the studio lists them.
 #[uniffi::export]
 pub fn brush_blend_modes() -> Vec<BlendModeInfo> {
-    procraft_engine::brush::brush_blends()
-        .into_iter()
-        .map(|(id, name)| BlendModeInfo { id, name: name.to_owned() })
-        .collect()
+    procraft_engine::brush::brush_blends().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
 }
 
 /// The modes a dual brush's two strokes combine by, in the order the studio lists them.
 #[uniffi::export]
 pub fn combine_blend_modes() -> Vec<BlendModeInfo> {
-    procraft_engine::brush::combine_modes()
-        .into_iter()
-        .map(|(id, name)| BlendModeInfo { id, name: name.to_owned() })
-        .collect()
+    procraft_engine::brush::combine_modes().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
 }
 
 /// The modes a brush's grain blends by, in the order the studio lists them.
 #[uniffi::export]
 pub fn grain_blend_modes() -> Vec<BlendModeInfo> {
-    procraft_engine::brush::grain_blends()
-        .into_iter()
-        .map(|(id, name)| BlendModeInfo { id, name: name.to_owned() })
-        .collect()
+    procraft_engine::brush::grain_blends().into_iter().map(|(id, name)| BlendModeInfo::new(id, name)).collect()
 }
 
 #[uniffi::export]
@@ -621,7 +625,7 @@ impl CanvasSession {
     /// "Frame N" ("Page N") by the frames there are with it. With a layer inside a group current,
     /// it goes above that group's frame, at the top level, not into the group.
     pub fn add_frame(&self) -> u64 {
-        self.change("new layer", |d| {
+        self.change(crate::message!("new layer"), |d| {
             if !d.has_room(1) {
                 return None;
             }
@@ -654,7 +658,7 @@ impl CanvasSession {
             }
         }
         let ok = self
-            .change("select layer", |d| {
+            .change(crate::message!("select layer"), |d| {
                 d.clear_picks();
                 d.set_current(id).then_some(())
             })
@@ -677,12 +681,12 @@ impl CanvasSession {
 
     /// Picks layer `id` to act on with the current one, or unpicks it: an undo step.
     pub fn pick_layer(&self, id: u64) -> bool {
-        self.change("pick layer", |d| d.toggle_pick(LayerId(id)).then_some(())).is_some()
+        self.change(crate::message!("pick layer"), |d| d.toggle_pick(LayerId(id)).then_some(())).is_some()
     }
 
     /// Picks every layer: an undo step.
     pub fn pick_all_layers(&self) -> bool {
-        self.change("select all layers", |d| d.pick_all().then_some(())).is_some()
+        self.change(crate::message!("select all layers"), |d| d.pick_all().then_some(())).is_some()
     }
 
     /// The current and picked layers, bottom first.
@@ -693,7 +697,7 @@ impl CanvasSession {
     /// Puts the current and picked layers in a new group where the top of them was; returns the
     /// group, or 0.
     pub fn group_picked(&self) -> u64 {
-        self.change("group layers", |d| d.group_chosen().map(|g| g.0)).unwrap_or(0)
+        self.change(crate::message!("group layers"), |d| d.group_chosen().map(|g| g.0)).unwrap_or(0)
     }
 
     /// Copies of the current and picked layers, together above the top of them; the copies are
@@ -728,7 +732,7 @@ impl CanvasSession {
 
     /// Removes the current and picked layers (the last layer stays); nothing while one is locked.
     pub fn delete_picked(&self) -> bool {
-        self.change("delete layers", |d| d.delete_chosen().then_some(())).is_some()
+        self.change(crate::message!("delete layers"), |d| d.delete_chosen().then_some(())).is_some()
     }
 
     /// Merges the picked layers above the bottom one of what is chosen into it.
@@ -747,7 +751,7 @@ impl CanvasSession {
     /// locked one. The canvas keeps a layer: a group holding every layer goes with an empty layer
     /// taking its place, and the last layer stays.
     pub fn delete_layer(&self, id: u64) -> bool {
-        self.change("delete layer", |d| {
+        self.change(crate::message!("delete layer"), |d| {
             let id = LayerId(id);
             if d.layer(id).is_none() || d.is_locked(id) {
                 return None;
@@ -781,7 +785,8 @@ impl CanvasSession {
 
     /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
     pub fn add_mask(&self, id: u64) -> Option<u64> {
-        let mask = self.change("mask", |d| if d.has_room(1) { d.add_mask(LayerId(id)) } else { None })?;
+        let mask =
+            self.change(crate::message!("mask"), |d| if d.has_room(1) { d.add_mask(LayerId(id)) } else { None })?;
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
@@ -799,12 +804,12 @@ impl CanvasSession {
     /// Puts layer or group `id` and what is below it in a new group, or into the group below;
     /// returns the group's id.
     pub fn combine_down(&self, id: u64) -> Option<u64> {
-        self.change("combine down", |d| d.combine_down(LayerId(id))).map(|g| g.0)
+        self.change(crate::message!("combine down"), |d| d.combine_down(LayerId(id))).map(|g| g.0)
     }
 
     /// Takes the layers out of group `id` and removes it.
     pub fn ungroup(&self, id: u64) -> bool {
-        self.change("ungroup", |d| d.ungroup(LayerId(id)).then_some(())).is_some()
+        self.change(crate::message!("ungroup"), |d| d.ungroup(LayerId(id)).then_some(())).is_some()
     }
 
     /// Replaces group `id` with one layer showing the same; returns the layer's id.
@@ -1075,7 +1080,7 @@ impl CanvasSession {
 
     /// Shows or hides layer `id`: one step, named as measured ("Undo Toggle visibility").
     pub fn set_layer_visible(&self, id: u64, visible: bool) -> bool {
-        self.change("Toggle visibility", |d| {
+        self.change(crate::message!("Toggle visibility"), |d| {
             changed(d, id, |l| l.visible != visible)
                 .then(|| d.set_visible(LayerId(id), visible))
                 .filter(|ok| *ok)
@@ -1092,7 +1097,7 @@ impl CanvasSession {
         if solo.is_some_and(|s| self.shared.lock().doc.layer(s).is_none()) {
             return false;
         }
-        self.change("Solo visibility", |d| (d.solo != solo).then(|| d.solo = solo));
+        self.change(crate::message!("Solo visibility"), |d| (d.solo != solo).then(|| d.solo = solo));
         true
     }
 
@@ -1126,7 +1131,7 @@ impl CanvasSession {
         // a plugin moving picked layers together: each of them, if this is one
         let hooks = self.shared.lock().hooks.clone();
         let together = hooks.is_some_and(|hooks| hooks.opacity_together());
-        self.change_live_of("layer opacity", done, Some(LayerId(id)), |d| {
+        self.change_live_of(crate::message!("layer opacity"), done, Some(LayerId(id)), |d| {
             let chosen = d.chosen();
             if !(together && chosen.len() > 1 && chosen.contains(&LayerId(id))) {
                 return d.set_opacity(LayerId(id), opacity);
@@ -1167,7 +1172,8 @@ impl CanvasSession {
 
     /// Turns layer `id`'s alpha lock on or off: one step, named as measured ("Undo Alpha Lock on").
     pub fn set_layer_alpha_lock(&self, id: u64, on: bool) -> bool {
-        self.change(if on { "Alpha Lock on" } else { "Alpha Lock off" }, |d| {
+        let label = if on { crate::message!("Alpha Lock on") } else { crate::message!("Alpha Lock off") };
+        self.change(label, |d| {
             changed(d, id, |l| l.alpha_lock != on)
                 .then(|| d.set_alpha_lock(LayerId(id), on))
                 .filter(|ok| *ok)
@@ -1187,7 +1193,7 @@ impl CanvasSession {
     /// "Lock layer", or "Lock Layer Group" for a group; a layer locked by its group alone unlocks
     /// the group, so "Unlock Layer Group".
     pub fn lock_said(&self, id: u64, on: bool) -> String {
-        lock_name(&self.shared.lock().doc, LayerId(id), on).to_owned()
+        crate::tr(lock_name(&self.shared.lock().doc, LayerId(id), on)).to_owned()
     }
 
     /// Locks layer `id`, or unlocks it: as measured, a layer locked by its group shows locked and
@@ -1196,8 +1202,13 @@ impl CanvasSession {
     /// "Undo lock Layer Group").
     pub fn set_layer_locked(&self, id: u64, on: bool) -> bool {
         let said = lock_name(&self.shared.lock().doc, LayerId(id), on);
-        let name = said[..1].to_lowercase() + &said[1..];
-        self.change(&name, |d| {
+        let name = match said {
+            "Lock layer" => crate::message!("lock layer"),
+            "Unlock layer" => crate::message!("unlock layer"),
+            "Lock Layer Group" => crate::message!("lock Layer Group"),
+            _ => crate::message!("unlock Layer Group"),
+        };
+        self.change(name, |d| {
             let id = LayerId(id);
             let differs = if on { d.layer(id).is_some_and(|l| !l.locked) } else { d.is_locked(id) };
             (differs && d.set_locked(id, on)).then_some(())
@@ -1213,11 +1224,11 @@ impl CanvasSession {
     /// `mark` kept with layer `id` for plugin `owner` (0 takes it off), one step undo takes back;
     /// false if that changed nothing.
     pub(crate) fn set_layer_mark(&self, owner: &str, id: u64, mark: i64) -> bool {
-        self.change("label layer", |d| d.set_mark(LayerId(id), owner, mark).then_some(())).is_some()
+        self.change(crate::message!("label layer"), |d| d.set_mark(LayerId(id), owner, mark).then_some(())).is_some()
     }
 
     pub fn rename_layer(&self, id: u64, name: String) -> bool {
-        self.change("rename layer", |d| {
+        self.change(crate::message!("rename layer"), |d| {
             changed(d, id, |l| l.name != name.trim()).then(|| d.rename(LayerId(id), &name)).filter(|ok| *ok).map(|_| ())
         })
         .is_some()
@@ -1229,7 +1240,7 @@ impl CanvasSession {
         if c.iter().any(|v| !v.is_finite()) {
             return false;
         }
-        self.change_live("change background color", done, |d| {
+        self.change_live(crate::message!("change background color"), done, |d| {
             d.background = c.map(|v| v.clamp(0.0, 1.0));
             true
         })
@@ -1509,7 +1520,7 @@ impl CanvasSession {
                 }
                 let before = st.doc.clone();
                 if let Some(canvas) = st.canvas.as_mut() {
-                    canvas.name_next_step("merge mask");
+                    canvas.name_next_step(crate::message!("merge mask"));
                     canvas.apply_mask(layer, mask, before);
                 }
                 st.doc.delete_layer(mask);
@@ -1541,7 +1552,7 @@ impl CanvasSession {
             };
             if let Some(canvas) = st.canvas.as_mut() {
                 canvas.mark_steps();
-                canvas.name_next_step("merge layers");
+                canvas.name_next_step(crate::message!("merge layers"));
                 canvas.flatten_group(base, flat, before.clone());
             }
             if uppers.is_empty() {
@@ -1588,7 +1599,7 @@ impl CanvasSession {
             .collect();
         let drop_lower = st.doc.layer(lower).is_some_and(|l| !l.visible);
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step("merge layers");
+            canvas.name_next_step(crate::message!("merge layers"));
             canvas.merge_layers_with_masks(uppers.clone(), lower, masks, drop_lower, before, within);
             if flattened {
                 canvas.collapse_steps();
@@ -1871,7 +1882,7 @@ impl CanvasSession {
     /// plugin: for the core's own work that makes one (a picture of a model, a selection copied to a
     /// layer, a plugin's own).
     pub(crate) fn add_layer_quietly(&self) -> u64 {
-        self.change("new layer", |d| d.has_room(1).then(|| d.add_layer().0)).unwrap_or(0)
+        self.change(crate::message!("new layer"), |d| d.has_room(1).then(|| d.add_layer().0)).unwrap_or(0)
     }
 }
 

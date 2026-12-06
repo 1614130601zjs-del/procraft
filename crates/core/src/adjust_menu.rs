@@ -28,22 +28,22 @@ pub enum Adjustment {
 
 /// Each adjustment: its name, whether its amount is swiped, and its amount when first painted on.
 const ADJUSTMENTS: [(Adjustment, &str, bool, Option<f32>); 16] = [
-    (Adjustment::Hsb, "Hue, Saturation, Brightness", false, None),
-    (Adjustment::ColorBalance, "Color Balance", false, None),
-    (Adjustment::Curves, "Curves", false, None),
-    (Adjustment::GradientMap, "Gradient Map", true, None),
-    (Adjustment::GaussianBlur, "Gaussian Blur", true, Some(0.6)),
-    (Adjustment::MotionBlur, "Motion Blur", true, Some(0.6)),
-    (Adjustment::PerspectiveBlur, "Perspective Blur", true, Some(0.4)),
-    (Adjustment::Noise, "Noise", true, Some(0.69)),
-    (Adjustment::Sharpen, "Sharpen", true, Some(0.4)),
-    (Adjustment::Bloom, "Bloom", true, Some(0.5)),
-    (Adjustment::Glitch, "Glitch", true, Some(0.5)),
-    (Adjustment::Halftone, "Halftone", true, Some(0.12)),
-    (Adjustment::ChromaticAberration, "Chromatic Aberration", true, Some(1.0)),
-    (Adjustment::Liquify, "Liquify", false, None),
-    (Adjustment::Clone, "Clone", false, None),
-    (Adjustment::Plugin, "Plugin", false, None),
+    (Adjustment::Hsb, crate::message!("Hue, Saturation, Brightness"), false, None),
+    (Adjustment::ColorBalance, crate::message!("Color Balance"), false, None),
+    (Adjustment::Curves, crate::message!("Curves"), false, None),
+    (Adjustment::GradientMap, crate::message!("Gradient Map"), true, None),
+    (Adjustment::GaussianBlur, crate::message!("Gaussian Blur"), true, Some(0.6)),
+    (Adjustment::MotionBlur, crate::message!("Motion Blur"), true, Some(0.6)),
+    (Adjustment::PerspectiveBlur, crate::message!("Perspective Blur"), true, Some(0.4)),
+    (Adjustment::Noise, crate::message!("Noise"), true, Some(0.69)),
+    (Adjustment::Sharpen, crate::message!("Sharpen"), true, Some(0.4)),
+    (Adjustment::Bloom, crate::message!("Bloom"), true, Some(0.5)),
+    (Adjustment::Glitch, crate::message!("Glitch"), true, Some(0.5)),
+    (Adjustment::Halftone, crate::message!("Halftone"), true, Some(0.12)),
+    (Adjustment::ChromaticAberration, crate::message!("Chromatic Aberration"), true, Some(1.0)),
+    (Adjustment::Liquify, crate::message!("Liquify"), false, None),
+    (Adjustment::Clone, crate::message!("Clone"), false, None),
+    (Adjustment::Plugin, crate::message!("Plugin"), false, None),
 ];
 
 fn entry(a: Adjustment) -> (Adjustment, &'static str, bool, Option<f32>) {
@@ -53,7 +53,7 @@ fn entry(a: Adjustment) -> (Adjustment, &'static str, bool, Option<f32>) {
 /// What the menu calls it.
 #[uniffi::export]
 pub fn adjustment_label(adjustment: Adjustment) -> String {
-    entry(adjustment).1.to_owned()
+    crate::tr(entry(adjustment).1).to_owned()
 }
 
 /// Whether its amount is swiped across the canvas.

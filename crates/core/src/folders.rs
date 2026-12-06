@@ -287,7 +287,8 @@ impl Records {
             let _ = std::fs::create_dir_all(folder);
         }
         let written = crate::project::write_atomically(path, |p| {
-            crate::storage::write(p, &text).map_err(|e| crate::project::file_error("noting the folder", e))
+            crate::storage::write(p, &text)
+                .map_err(|e| crate::project::file_error(crate::message!("noting the folder"), e))
         });
         if let Err(e) = &written {
             log::warn!("{e}");
@@ -583,7 +584,7 @@ impl Folders {
         log::warn!("a plugin's folder: {why}");
         let mut told = locked(&self.told);
         if !std::mem::replace(&mut told.told, true) {
-            told.untold = Some(FOLDER_UNREACHABLE.to_owned());
+            told.untold = Some(crate::tr(FOLDER_UNREACHABLE).to_owned());
         }
     }
 

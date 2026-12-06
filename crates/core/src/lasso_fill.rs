@@ -28,7 +28,7 @@ use procraft_engine::stroke::StrokeBuilder;
 use crate::{PointerKind, State, ToolKind};
 
 /// What undo calls a fill.
-pub(crate) const STEP: &str = "Lasso fill";
+pub(crate) const STEP: &str = crate::message!("Lasso fill");
 
 /// How a fill stroke shows while it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

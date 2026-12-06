@@ -260,7 +260,8 @@ pub(crate) fn keep_ended_in(dir: &Path, ended: &[u32]) {
         && processes_of(&before).any(|run| ended.contains(&run))
     {
         let written = crate::project::write_atomically(&crashed, |p| {
-            crate::storage::write(p, &before).map_err(|e| crate::project::file_error("keeping the log", e))
+            crate::storage::write(p, &before)
+                .map_err(|e| crate::project::file_error(crate::message!("keeping the log"), e))
         });
         if let Err(e) = written {
             log::warn!("{e}");
@@ -441,7 +442,7 @@ impl LogFile {
         let whole = fs::read(&self.path).unwrap_or_default();
         let kept = cut(&whole, HEAD, TAIL);
         let written = crate::project::write_atomically(&self.path, |tmp| {
-            fs::write(tmp, &kept).map_err(|e| crate::project::file_error("the log", e))
+            fs::write(tmp, &kept).map_err(|e| crate::project::file_error(crate::message!("the log"), e))
         });
         // not written (the device full): begun again, rather than let grow past its most
         self.length = match written {

@@ -149,10 +149,12 @@ fn write(folder: &Path, id: u64, pixels: &[u8]) -> bool {
         let _ = fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(SystemTime::now()));
         return true;
     }
-    let written = fs::create_dir_all(folder).map_err(|e| crate::project::file_error("keeping a brush's grain", e));
+    let written = fs::create_dir_all(folder)
+        .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's grain"), e));
     let written = written.and_then(|()| {
         crate::project::write_atomically(&path, |p| {
-            crate::storage::write(p, pixels).map_err(|e| crate::project::file_error("keeping a brush's grain", e))
+            crate::storage::write(p, pixels)
+                .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's grain"), e))
         })
     });
     if let Err(e) = &written {
