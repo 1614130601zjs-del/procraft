@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -80,7 +81,7 @@ fun <T : Any> Alert(
     onAction: (T) -> Unit,
     icon: ImageVector? = null,
     destructive: Boolean = true,
-    cancel: String = "Cancel",
+    cancel: String = tr("Cancel"),
     extra: String? = null,
     onExtra: (T) -> Unit = {},
     first: ((T) -> Unit)? = null,
@@ -217,7 +218,7 @@ private data class CardShown(val progress: Float, val done: Boolean, val detail:
  */
 @Composable
 fun ExportProgress(shown: io.github.artcraftandroid.procraft.canvas.CanvasViewModel.ExportShown?, onCancel: () -> Unit) =
-    ProgressCard(shown?.let { CardShown(it.progress, it.done) }, "Exporting", PcIcons.TabShare, onCancel)
+    ProgressCard(shown?.let { CardShown(it.progress, it.done) }, tr("Exporting"), PcIcons.TabShare, onCancel)
 
 /**
  * The card over everything while a file is brought in ([shown] not null): as the export card, with
@@ -227,7 +228,7 @@ fun ExportProgress(shown: io.github.artcraftandroid.procraft.canvas.CanvasViewMo
 @Composable
 fun ImportProgress(shown: io.github.artcraftandroid.procraft.canvas.CanvasViewModel.ImportShown?, onCancel: () -> Unit) {
     // the title kept as the card goes, as the rest of what it shows is
-    val title = remember { arrayOf("Importing") }
+    val title = remember { arrayOf(tr("Importing")) }
     if (shown != null) title[0] = shown.title
     ProgressCard(shown?.let { CardShown(it.progress, it.done, it.name) }, title[0], PcIcons.TabImport, onCancel)
 }
@@ -238,7 +239,7 @@ fun ImportProgress(shown: io.github.artcraftandroid.procraft.canvas.CanvasViewMo
  */
 @Composable
 fun RecoveryProgress(progress: Float?, done: Boolean) = ProgressCard(
-    progress?.let { CardShown(it, done, "Looking for lost or corrupted artworks") }, "Gallery Recovery", PcIcons.TabImport, null,
+    progress?.let { CardShown(it, done, tr("Looking for lost or corrupted artworks")) }, tr("Gallery Recovery"), PcIcons.TabImport, null,
 )
 
 @Composable
@@ -248,10 +249,10 @@ private fun ProgressCard(shown: CardShown?, title: String, glyph: ImageVector, o
     val appear by animateFloatAsState(
         if (shown != null) 1f else 0f,
         if (shown != null) tween(300, easing = Motion.EaseInOut) else tween(350, easing = CubicBezierEasing(0f, 0f, 0.58f, 1f)),
-        label = "export card",
+        label = tr("export card"),
     )
     val kept = last[0] ?: return
-    val check by animateFloatAsState(if (kept.done) 1f else 0f, tween(EXPORT_CHECK_DRAW_MS), label = "export check")
+    val check by animateFloatAsState(if (kept.done) 1f else 0f, tween(EXPORT_CHECK_DRAW_MS), label = tr("export check"))
     if (appear <= 0f) return
     PcPopup(
         textScale = MATCHED_POPUP_TEXT,
@@ -334,7 +335,7 @@ private fun ProgressCard(shown: CardShown?, title: String, glyph: ImageVector, o
                 }
                 Spacer(Modifier.height(if (onCancel != null) 22.dp else 7.dp))
                 if (onCancel != null) {
-                    AlertButton("Cancel", AlertCancelFill, AlertCancelInk, Modifier.fillMaxWidth()) { if (shown != null && !kept.done) onCancel() }
+                    AlertButton(tr("Cancel"), AlertCancelFill, AlertCancelInk, Modifier.fillMaxWidth()) { if (shown != null && !kept.done) onCancel() }
                 }
             }
         }
@@ -349,14 +350,14 @@ private fun AlertButton(label: String, fill: Color, ink: Color, modifier: Modifi
 }
 
 /** How well a PDF keeps its pictures: JPEG at these qualities, or exactly. */
-enum class PdfQuality(val label: String, val jpeg: Int) { GOOD("Good", 60), BETTER("Better", 85), BEST("Best", 100) }
+enum class PdfQuality(val label: String, val jpeg: Int) { GOOD(tr("Good"), 60), BETTER(tr("Better"), 85), BEST(tr("Best"), 100) }
 
 /** Asks how well a PDF keeps its pictures while [open]: Good, Better or Best. */
 @Composable
 fun PdfQualityAlert(open: Boolean, onCancel: () -> Unit, onPick: (PdfQuality) -> Unit) {
     Alert(
         if (open) Unit else null,
-        title = { "PDF quality" },
+        title = { tr("PDF quality") },
         message = { "" },
         action = PdfQuality.BEST.label,
         onCancel = onCancel,

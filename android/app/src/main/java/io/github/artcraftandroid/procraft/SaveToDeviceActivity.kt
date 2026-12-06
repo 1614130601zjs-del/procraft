@@ -77,7 +77,7 @@ class SaveToDeviceActivity : ComponentActivity() {
             if (missing > 0) AppLog.w("ProCraft", "$missing of the ${asked.size} files to save to the device weren't there any more")
             if (!saved) {
                 AppLog.w("ProCraft", "${paths.joinToString { it.name }} ($type) wasn't saved to the device")
-                android.os.Handler(android.os.Looper.getMainLooper()).post { Toast.makeText(app, "Couldn't save the file", Toast.LENGTH_LONG).show() }
+                android.os.Handler(android.os.Looper.getMainLooper()).post { Toast.makeText(app, tr("Couldn't save the file"), Toast.LENGTH_LONG).show() }
             }
         }
         finish()

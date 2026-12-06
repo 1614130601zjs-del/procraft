@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -119,16 +120,16 @@ fun TimeLapseReplay(vm: CanvasViewModel) {
     ) {
         shown?.let {
             // edge to edge, under the header
-            Image(it, contentDescription = "Time-lapse", contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+            Image(it, contentDescription = tr("Time-lapse"), contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
         }
-        val why = if (missing) CanvasViewModel.TIME_LAPSE_MISSING.removeSuffix(".") else "The time-lapse can't be read on this device"
-        val empty = if (count == 0) "Nothing recorded yet" else why.takeIf { unreadable && shown == null }
+        val why = if (missing) CanvasViewModel.TIME_LAPSE_MISSING.removeSuffix(".") else tr("The time-lapse can't be read on this device")
+        val empty = if (count == 0) tr("Nothing recorded yet") else why.takeIf { unreadable && shown == null }
         if (empty != null) Text(empty, color = Color(0xFF8E8E93), fontSize = 17.sp, modifier = Modifier.align(Alignment.Center))
         // the time into the replay, in frames past the second
         val frames = index
         val seconds = frames / TimeLapse.FPS
         val time = "%02d:%02d:%02d:%02d".format(seconds / 3600, seconds / 60 % 60, seconds % 60, frames % TimeLapse.FPS)
-        ToolHeader("Time-lapse Replay", listOf(ToolButton(time)), onDone = { vm.timeLapseReplaying = false }, colors = if (Pc.light) DarkToolHeader else LightToolHeader)
+        ToolHeader(tr("Time-lapse Replay"), listOf(ToolButton(time)), onDone = { vm.timeLapseReplaying = false }, colors = if (Pc.light) DarkToolHeader else LightToolHeader)
         // how far it has played
         Box(Modifier.padding(top = ToolHeaderHeight).fillMaxWidth().height(4.dp)) {
             val f = if (count > 1) index / (count - 1).toFloat() else 1f

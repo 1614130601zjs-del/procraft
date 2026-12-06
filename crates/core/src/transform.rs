@@ -401,10 +401,10 @@ impl State {
         {
             if commit {
                 canvas.name_next_step(match self.transform_mode {
-                    procraft_engine::transform::TransformMode::Freeform => "non-uniform transform",
-                    procraft_engine::transform::TransformMode::Uniform => "uniform transform",
-                    procraft_engine::transform::TransformMode::Distort => "distort transform",
-                    procraft_engine::transform::TransformMode::Warp => "warp transform",
+                    procraft_engine::transform::TransformMode::Freeform => crate::message!("non-uniform transform"),
+                    procraft_engine::transform::TransformMode::Uniform => crate::message!("uniform transform"),
+                    procraft_engine::transform::TransformMode::Distort => crate::message!("distort transform"),
+                    procraft_engine::transform::TransformMode::Warp => crate::message!("warp transform"),
                 });
             }
             match within {

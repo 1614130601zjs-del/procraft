@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
@@ -151,11 +152,11 @@ fun BoxScope.CropOverlay(vm: CanvasViewModel) {
     }
     SizeReadout(vm)
     ToolHeader(
-        "Crop and Resize",
+        tr("Crop and Resize"),
         listOf(
-            ToolButton("Cancel") { vm.endCrop(false) },
-            ToolButton("Settings", chosen = vm.cropSettingsOpen) { vm.cropSettingsOpen = !vm.cropSettingsOpen },
-            ToolButton("Reset") { vm.resetCrop() },
+            ToolButton(tr("Cancel")) { vm.endCrop(false) },
+            ToolButton(tr("Settings"), chosen = vm.cropSettingsOpen) { vm.cropSettingsOpen = !vm.cropSettingsOpen },
+            ToolButton(tr("Reset")) { vm.resetCrop() },
         ),
         onDone = { vm.endCrop(true) },
         modifier = Modifier.align(Alignment.TopCenter),
@@ -182,8 +183,8 @@ private fun BoxScope.SizeReadout(vm: CanvasViewModel) {
     ) {
         Box(Modifier.size(148.dp, 54.dp).clip(RoundedCornerShape(8.dp)).background(PopoverFill)) {
             // each row's name from its left half, its value to the right; 8 either side of the middle
-            ReadoutRow("Width", shown.width, Modifier.align(Alignment.TopStart).padding(top = 3.dp))
-            ReadoutRow("Height", shown.height, Modifier.align(Alignment.TopStart).padding(top = 35.dp))
+            ReadoutRow(tr("Width"), shown.width, Modifier.align(Alignment.TopStart).padding(top = 3.dp))
+            ReadoutRow(tr("Height"), shown.height, Modifier.align(Alignment.TopStart).padding(top = 35.dp))
         }
     }
 }
@@ -192,7 +193,7 @@ private fun BoxScope.SizeReadout(vm: CanvasViewModel) {
 private fun ReadoutRow(name: String, value: UInt, modifier: Modifier) {
     Row(modifier.padding(horizontal = 10.dp).fillMaxWidth().height(16.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(name, color = SettingsInk, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 4.dp))
-        Text("${value}px", color = SettingsInk, fontSize = 13.sp, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 4.dp, end = 4.dp))
+        Text(tr("{0}px", value), color = SettingsInk, fontSize = 13.sp, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 4.dp, end = 4.dp))
     }
 }
 
@@ -202,25 +203,25 @@ private fun CropSettings(vm: CanvasViewModel, modifier: Modifier) {
     Popover(348.dp, 174.5.dp, modifier, fill = PopoverFill, corner = 24.dp) {
         Column(Modifier.padding(10.dp)) {
             Box(Modifier.height(40.dp), contentAlignment = Alignment.CenterStart) {
-                Text("Settings", color = SettingsInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp))
+                Text(tr("Settings"), color = SettingsInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 14.dp))
             }
             val (w, h) = vm.cropSize
             Row(Modifier.padding(top = 10.dp).fillMaxWidth().height(44.dp).padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                 NumberField(w.toString(), "px", Modifier.width(137.dp)) { it.toIntOrNull()?.let { v -> vm.changeCropSize(v, null) } }
                 Box(Modifier.padding(horizontal = 8.dp).size(34.dp, 40.dp).clickable { vm.changeCropAspectLocked(!vm.cropAspectLocked) }, contentAlignment = Alignment.Center) {
-                    Icon(PcIcons.Link, contentDescription = "Aspect lock", tint = if (vm.cropAspectLocked) Pc.Accent else SettingsInk, modifier = Modifier.size(20.dp))
+                    Icon(PcIcons.Link, contentDescription = tr("Aspect lock"), tint = if (vm.cropAspectLocked) Pc.Accent else SettingsInk, modifier = Modifier.size(20.dp))
                 }
                 NumberField(h.toString(), "px", Modifier.width(137.dp)) { it.toIntOrNull()?.let { v -> vm.changeCropSize(null, v) } }
             }
             Column(Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(GroupFill)) {
                 Row(Modifier.fillMaxWidth().height(44.dp).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("DPI", color = SettingsInk, fontSize = 17.sp, modifier = Modifier.weight(1f))
+                    Text(tr("DPI"), color = SettingsInk, fontSize = 17.sp, modifier = Modifier.weight(1f))
                     NumberField("%.1f".format(vm.cropDpi), null, Modifier.width(80.dp).height(36.dp)) { it.toFloatOrNull()?.let(vm::changeCropDpi) }
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
-                SwitchRow("Resample canvas", vm.cropResample, vm::changeCropResample)
+                SwitchRow(tr("Resample canvas"), vm.cropResample, vm::changeCropResample)
                 Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
-                SwitchRow("Snapping", vm.cropSnapping, vm::changeCropSnapping)
+                SwitchRow(tr("Snapping"), vm.cropSnapping, vm::changeCropSnapping)
             }
             Box(Modifier.padding(top = 10.dp).fillMaxWidth().height(64.dp).clip(RoundedCornerShape(14.dp)).background(GroupFill)) {
                 RotationSlider(vm.cropAngle) { vm.changeCropAngle(it) }
@@ -269,8 +270,8 @@ private fun RotationSlider(radians: Float, onChange: (Float) -> Unit) {
     val degrees = Math.toDegrees(radians.toDouble()).toFloat()
     Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
         Row {
-            Text("Rotation", color = SettingsInk, fontSize = 17.sp, modifier = Modifier.weight(1f))
-            Text("%.1f°".format(degrees), color = SettingsInk, fontSize = 17.sp)
+            Text(tr("Rotation"), color = SettingsInk, fontSize = 17.sp, modifier = Modifier.weight(1f))
+            Text(tr("{0}°", "%.1f".format(degrees)), color = SettingsInk, fontSize = 17.sp)
         }
         Box(
             Modifier.fillMaxWidth().height(22.dp).pointerInput(Unit) {

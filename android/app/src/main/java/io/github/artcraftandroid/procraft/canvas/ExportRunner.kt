@@ -1,5 +1,7 @@
 package io.github.artcraftandroid.procraft.canvas
 
+import io.github.artcraftandroid.procraft.tr
+
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -157,4 +159,5 @@ internal class ExportRunner(
  * shared (they were left out without a word).
  */
 internal fun galleryMissedNote(missed: Int, of: Int): String =
-    if (missed == 1) "1 of $of artworks couldn't be exported and was left out." else "$missed of $of artworks couldn't be exported and were left out."
+    if (missed == 1) tr("1 of {0} artworks couldn't be exported and was left out.", of)
+    else tr("{0} of {1} artworks couldn't be exported and were left out.", missed, of)

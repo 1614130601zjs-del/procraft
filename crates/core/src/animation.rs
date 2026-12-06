@@ -208,9 +208,12 @@ impl CanvasSession {
             self.exported(start + (0.95 - start) * next as f32 / units.len() as f32);
         }
         run.stage("finishing the file", "")?;
-        let bytes = gif.ok_or_else(|| file_error("saving", "there are no frames"))?.finish();
+        let bytes =
+            gif.ok_or_else(|| file_error(crate::message!("saving"), crate::tr("there are no frames")))?.finish();
         run.stage("writing", "")?;
-        write_atomically(Path::new(path), |f| crate::storage::write(f, &bytes).map_err(|e| file_error("saving", e)))?;
+        write_atomically(Path::new(path), |f| {
+            crate::storage::write(f, &bytes).map_err(|e| file_error(crate::message!("saving"), e))
+        })?;
         self.exported(1.0);
         Ok(())
     }
@@ -227,7 +230,7 @@ impl CanvasSession {
         run.say(&format!("{} frames, {} at most", units.len(), max_side));
         let count = u32::try_from(units.len()).unwrap_or(u32::MAX);
         let Some((&first, rest)) = units.split_first() else {
-            return Err(file_error("saving", "there are no frames"));
+            return Err(file_error(crate::message!("saving"), crate::tr("there are no frames")));
         };
         // as the GIF's: the frames to 0.95, the file to 1
         self.exported(0.0);
@@ -237,26 +240,26 @@ impl CanvasSession {
         // a frame lasts 1/fps seconds, in thousandths
         let delay = (1000.0 / fps.clamp(0.1, 1000.0)).round().clamp(1.0, 65535.0) as u16;
         write_atomically(Path::new(path), |f| {
-            let out = fs::File::create(f).map_err(|e| file_error("saving", e))?;
+            let out = fs::File::create(f).map_err(|e| file_error(crate::message!("saving"), e))?;
             let mut encoder = png::Encoder::new(BufWriter::new(out), w, h);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             encoder.set_compression(png::Compression::Fast);
-            encoder.set_animated(count, 0).map_err(|e| file_error("saving", e))?;
-            encoder.set_frame_delay(delay, 1000).map_err(|e| file_error("saving", e))?;
-            let mut writer = encoder.write_header().map_err(|e| file_error("saving", e))?;
-            writer.write_image_data(&rgba).map_err(|e| file_error("saving", e))?;
+            encoder.set_animated(count, 0).map_err(|e| file_error(crate::message!("saving"), e))?;
+            encoder.set_frame_delay(delay, 1000).map_err(|e| file_error(crate::message!("saving"), e))?;
+            let mut writer = encoder.write_header().map_err(|e| file_error(crate::message!("saving"), e))?;
+            writer.write_image_data(&rgba).map_err(|e| file_error(crate::message!("saving"), e))?;
             made(1);
             for (k, &unit) in rest.iter().enumerate() {
                 run.stage("drawing and writing frames", format!("{} of {count}", k + 2))?;
                 let (fw, fh, frame) = self.render_frame(unit, transparent, max_side)?;
                 if (fw, fh) != (w, h) {
-                    return Err(file_error("saving", "the frames differ in size"));
+                    return Err(file_error(crate::message!("saving"), crate::tr("the frames differ in size")));
                 }
-                writer.write_image_data(&frame).map_err(|e| file_error("saving", e))?;
+                writer.write_image_data(&frame).map_err(|e| file_error(crate::message!("saving"), e))?;
                 made(k + 2);
             }
-            writer.finish().map_err(|e| file_error("saving", e))
+            writer.finish().map_err(|e| file_error(crate::message!("saving"), e))
         })?;
         self.exported(1.0);
         Ok(())
@@ -318,7 +321,10 @@ impl CanvasSession {
             }
             let (w, h) = (doc.width(), doc.height());
             let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else {
-                return Err(file_error("reading the picture", "the canvas is not shown yet"));
+                return Err(file_error(
+                    crate::message!("reading the picture"),
+                    crate::tr("the canvas is not shown yet"),
+                ));
             };
             // drawn as playing shows it: the frame plain, not an onion skin of the current one
             let playing = canvas.play_frame();
@@ -330,7 +336,7 @@ impl CanvasSession {
             canvas.invalidate();
             canvas.render(gpu, &mut st.doc, None);
             self.shared.frame(st);
-            (w, h, rgba.map_err(|e| file_error("reading the picture", e))?)
+            (w, h, rgba.map_err(|e| file_error(crate::message!("reading the picture"), e))?)
         };
         let side = if max_side == 0 { w.max(h) } else { max_side.min(w.max(h)) };
         Ok(thumbnail(&rgba, w, h, side))
@@ -564,7 +570,7 @@ impl CanvasSession {
     /// Holds the frame of layer `id` so many more frames as its slider moves; `done` ends the drag
     /// (one undo step for the whole drag).
     pub fn change_frame_hold(&self, id: u64, frames: u32, done: bool) -> bool {
-        self.change_live("hold frame length", done, |d| {
+        self.change_live(crate::message!("hold frame length"), done, |d| {
             d.animation.as_mut().is_some_and(|a| {
                 a.set_hold(LayerId(id), frames);
                 true
@@ -574,7 +580,7 @@ impl CanvasSession {
 
     /// Delete on a held place: the frame of layer `id` held one frame less.
     pub fn drop_held_frame(&self, id: u64) -> bool {
-        self.change("hold frame length", |d| {
+        self.change(crate::message!("hold frame length"), |d| {
             let a = d.animation.as_mut()?;
             let hold = a.hold(LayerId(id)).checked_sub(1)?;
             a.set_hold(LayerId(id), hold);

@@ -53,7 +53,7 @@ pub fn opening_ended_run(dir: String) -> Option<u32> {
 /// The title of what is asked before an artwork whose opening closed the app opens again.
 #[uniffi::export]
 pub fn opening_ended_app_title() -> String {
-    "ProCraft closed while opening this artwork".to_owned()
+    crate::tr("ProCraft closed while opening this artwork").to_owned()
 }
 
 /// What is asked, by how that run ended: the device short of memory (`low_memory`), when closing
@@ -80,11 +80,13 @@ pub enum RunEnd {
 #[uniffi::export]
 pub fn opening_ended_app_said_after(end: RunEnd) -> String {
     match end {
-        RunEnd::LowMemory => "Your device ran low on memory. Closing other apps first may help.",
+        RunEnd::LowMemory => crate::tr("Your device ran low on memory. Closing other apps first may help."),
         RunEnd::Crashed => {
-            "It crashed. It may crash again if you open it now. Share the log so the problem can be found."
+            crate::tr("It crashed. It may crash again if you open it now. Share the log so the problem can be found.")
         }
-        RunEnd::Unknown => "It may close again if you open it now. Share the log so the problem can be found.",
+        RunEnd::Unknown => {
+            crate::tr("It may close again if you open it now. Share the log so the problem can be found.")
+        }
     }
     .to_owned()
 }
@@ -206,7 +208,8 @@ fn read(file: &Path) -> Vec<(u32, String)> {
 fn write(file: &Path, marks: &[(u32, String)]) {
     let text: String = marks.iter().map(|(run, name)| format!("{run} {name}\n")).collect();
     let written = crate::project::write_atomically(file, |p| {
-        crate::storage::write(p, &text).map_err(|e| crate::project::file_error("noting the artwork being opened", e))
+        crate::storage::write(p, &text)
+            .map_err(|e| crate::project::file_error(crate::message!("noting the artwork being opened"), e))
     });
     if let Err(e) = written {
         log::warn!("{e}");

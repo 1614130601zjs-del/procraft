@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -116,7 +117,7 @@ private fun GesturePagesCard(page: GesturePurpose, onPage: (GesturePurpose) -> U
     val shape = RoundedCornerShape(20.dp)
     val scroll = rememberScrollState()
     Column(Modifier.padding(start = 10.dp, top = 10.dp, bottom = 10.dp).width(320.dp).fillMaxHeight().clip(shape).background(RailFill).border(1.dp, CardEdge, shape)) {
-        Text("Gesture controls", color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp))
+        Text(tr("Gesture controls"), color = Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 24.dp, top = 19.dp))
         Column(
             Modifier.scrollHint(scroll).kineticVerticalScroll(scroll).padding(start = 8.dp, end = 8.dp, top = 17.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -197,7 +198,7 @@ fun GestureControls(vm: CanvasViewModel) {
             Modifier.align(Alignment.TopEnd).padding(top = 20.dp, end = 20.dp).size(44.dp, 45.dp).clip(CircleShape).background(DoneBlue).clickable { vm.gestureControlsOpen = false },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(PcIcons.DoneTick, contentDescription = "Done", tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+            Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
         }
         Column(Modifier.padding(start = if (wide) WideContentStart else 105.dp, end = if (wide) WideContentEnd else 24.dp, top = 100.dp).kineticVerticalScroll(rememberScrollState())) {
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(25.dp)).background(CardFill)) {
@@ -216,7 +217,7 @@ fun GestureControls(vm: CanvasViewModel) {
                     Modifier.fillMaxWidth().height(50.dp).clip(RoundedCornerShape(25.dp)).background(CardFill).clickable { resetting = true },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text("Reset to defaults", color = Ink, fontSize = 15.sp, maxLines = 1)
+                    Text(tr("Reset to defaults"), color = Ink, fontSize = 15.sp, maxLines = 1)
                 }
             }
             Spacer(Modifier.height(40.dp))
@@ -224,9 +225,9 @@ fun GestureControls(vm: CanvasViewModel) {
     }
     Alert(
         if (resetting) Unit else null,
-        title = { "Reset gesture controls?" },
-        message = { "Every gesture goes back to how the app starts out." },
-        action = "Reset",
+        title = { tr("Reset gesture controls?") },
+        message = { tr("Every gesture goes back to how the app starts out.") },
+        action = tr("Reset"),
         onCancel = { resetting = false },
         onAction = {
             settings.resetAll()
@@ -254,7 +255,7 @@ private fun DelayRow(seconds: Float, enabled: Boolean, onChange: (Float) -> Unit
     val span = GestureSettings.MAX_DELAY_S - GestureSettings.MIN_DELAY_S
     val fraction = ((seconds - GestureSettings.MIN_DELAY_S) / span).coerceIn(0f, 1f)
     Row(Modifier.fillMaxWidth().height(50.dp).padding(start = 28.dp, end = 24.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text("Delay", color = Ink, fontSize = 15.sp, modifier = Modifier.width(74.dp))
+        Text(tr("Delay"), color = Ink, fontSize = 15.sp, modifier = Modifier.width(74.dp))
         Box(
             Modifier.weight(1f).fillMaxHeight()
                 .then(
@@ -290,6 +291,6 @@ private fun DelayRow(seconds: Float, enabled: Boolean, onChange: (Float) -> Unit
                     }
                 },
         )
-        Text("%.2fs".format(seconds), color = Ink, fontSize = 15.sp, modifier = Modifier.padding(start = 16.dp))
+        Text(tr("{0}s", "%.2f".format(seconds)), color = Ink, fontSize = 15.sp, modifier = Modifier.padding(start = 16.dp))
     }
 }

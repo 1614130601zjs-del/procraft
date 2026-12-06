@@ -132,7 +132,7 @@ impl CanvasSession {
         }
         let before = st.selection.take();
         st.selection = Some(mask);
-        st.record_selection(before, "select layer contents");
+        st.record_selection(before, crate::message!("select layer contents"));
         self.shared.frame(st);
         true
     }
@@ -169,7 +169,7 @@ impl CanvasSession {
         // read back or sent)
         if mask.is_none() && !layer.alpha_lock {
             let Some(canvas) = st.canvas.as_mut() else { return false };
-            canvas.name_next_step("fill layer");
+            canvas.name_next_step(crate::message!("fill layer"));
             canvas.fill_layer(id, [r, g, b].map(|c| c as u8));
             st.revision += 1;
             self.shared.frame(st);
@@ -188,7 +188,7 @@ impl CanvasSession {
             }
         }
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step("fill layer");
+            canvas.name_next_step(crate::message!("fill layer"));
         }
         st.rewrite_layer(id, rect, pixels);
         self.shared.frame(st);
@@ -206,7 +206,7 @@ impl CanvasSession {
         // only what is painted changes, inverted on the GPU (nothing read back)
         let Some(rect) = st.painted_box(id) else { return false };
         let Some(canvas) = st.canvas.as_mut() else { return false };
-        canvas.name_next_step("invert");
+        canvas.name_next_step(crate::message!("invert"));
         canvas.invert_layer(id, rect);
         st.revision += 1;
         self.shared.frame(st);
@@ -223,7 +223,11 @@ impl CanvasSession {
             return false;
         }
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step(if on { "reference layer on" } else { "reference layer off" });
+            canvas.name_next_step(if on {
+                crate::message!("reference layer on")
+            } else {
+                crate::message!("reference layer off")
+            });
             canvas.record_document(before);
         }
         st.revision += 1;

@@ -213,7 +213,12 @@ pub fn time_lapse_bits_per_pixel(s: TimeLapseSettings) -> u32 {
 /// codec (Good, 1080p, H.264).
 #[uniffi::export]
 pub fn time_lapse_setting_names(s: TimeLapseSettings) -> Vec<String> {
-    let quality = ["Low", "Good", "Studio", "Lossless"].get(s.quality as usize).copied().unwrap_or("Good");
+    let quality = match s.quality {
+        0 => crate::tr("Low"),
+        2 => crate::tr("Studio"),
+        3 => crate::tr("Lossless"),
+        _ => crate::tr("Good"),
+    };
     let resolution = ["1080p", "2K", "4K"].get(s.resolution as usize).copied().unwrap_or("1080p");
     let codec = if s.hevc { "HEVC" } else { "H.264" };
     vec![quality.to_owned(), resolution.to_owned(), codec.to_owned()]
@@ -311,8 +316,9 @@ enum Problem {
 }
 
 /// What [`TimeLapse::take_problem`] says.
-const PROBLEM_TEXT: &str =
-    "The time-lapse couldn't be kept. The disk may be full: replay and export leave out what wasn't kept.";
+const PROBLEM_TEXT: &str = crate::message!(
+    "The time-lapse couldn't be kept. The disk may be full: replay and export leave out what wasn't kept."
+);
 
 struct State {
     /// Frames kept so far, and the last picture's hash (a picture the same as it isn't kept).
@@ -377,7 +383,7 @@ impl TimeLapse {
         let json = serde_json::json!({ "resolution": s.resolution, "quality": s.quality, "hevc": s.hevc });
         let written = fs::create_dir_all(&self.dir).map_err(|e| e.to_string()).and_then(|()| {
             write_atomically(&self.dir.join("settings.json"), |p| {
-                crate::storage::write(p, json.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, json.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
             })
             .map_err(|e| e.to_string())
         });
@@ -635,12 +641,12 @@ impl TimeLapse {
         let told = Problem::Told as u8;
         if self.problem.compare_exchange(Problem::UntoldFull as u8, told, Relaxed, Relaxed).is_ok() {
             // the storage full is told once, by this or a save, whichever meets it first
-            return crate::storage::tell_full().then(|| crate::storage::NO_ROOM.to_owned());
+            return crate::storage::tell_full().then(|| crate::tr(crate::storage::NO_ROOM).to_owned());
         }
         self.problem
             .compare_exchange(Problem::Untold as u8, told, Relaxed, Relaxed)
             .is_ok()
-            .then(|| PROBLEM_TEXT.to_owned())
+            .then(|| crate::tr(PROBLEM_TEXT).to_owned())
     }
 
     /// Frame `i`, straight RGBA (opaque); none if there is no such frame.
@@ -1194,7 +1200,7 @@ impl TimeLapse {
             let plan = serde_json::json!({ "moves": moves, "placing": false, "videos": videos, "note": after });
             log::info!("a time-lapse's {m} videos set aside, {total} frames made before it, put back in front of it");
             let kept = write_atomically(&self.dir.join(RENUMBERING), |p| {
-                crate::storage::write(p, plan.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, plan.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
             });
             if kept.is_err() || !self.finish_renumbering() {
                 return;
@@ -1307,7 +1313,7 @@ impl TimeLapse {
         let moves: Vec<(u32, u32)> = pictures.iter().zip(from..).map(|(&(_, was), now)| (was, now)).collect();
         let plan = serde_json::json!({ "moves": moves, "placing": false });
         let written = write_atomically(&self.dir.join(RENUMBERING), |p| {
-            crate::storage::write(p, plan.to_string()).map_err(|e| file_error("saving", e))
+            crate::storage::write(p, plan.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
         });
         if let Err(e) = written {
             log::warn!("numbering a time-lapse's pictures again: {e}");
@@ -1339,7 +1345,7 @@ impl TimeLapse {
                 p.insert("placing".to_owned(), serde_json::Value::Bool(true));
             }
             let written = write_atomically(&note, |p| {
-                crate::storage::write(p, placing.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, placing.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
             });
             if written.is_err() {
                 return false;
@@ -1362,7 +1368,7 @@ impl TimeLapse {
         }
         if let Some(after) = plan.get("note") {
             let kept = write_atomically(&self.dir.join("segments.json"), |p| {
-                crate::storage::write(p, after.to_string()).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, after.to_string()).map_err(|e| file_error(crate::message!("saving"), e))
             });
             if kept.is_err() {
                 return false;
@@ -1377,7 +1383,7 @@ impl TimeLapse {
     fn write_segments(&self, k: &Segments) {
         let written = serde_json::to_string(k).map_err(|e| e.to_string()).and_then(|text| {
             write_atomically(&self.dir.join("segments.json"), |p| {
-                crate::storage::write(p, text).map_err(|e| file_error("saving", e))
+                crate::storage::write(p, text).map_err(|e| file_error(crate::message!("saving"), e))
             })
             .map_err(|e| e.to_string())
         });

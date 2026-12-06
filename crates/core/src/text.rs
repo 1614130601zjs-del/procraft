@@ -474,7 +474,7 @@ impl CanvasSession {
         let keep = keep && !(new && empty) && !unchanged;
         if let Some(canvas) = st.canvas.as_mut() {
             if keep {
-                canvas.name_next_step("Text editing");
+                canvas.name_next_step(crate::message!("Text editing"));
             }
             canvas.release_layer(keep, keep.then(|| before.clone()));
         }
@@ -603,7 +603,7 @@ impl CanvasSession {
 
     /// Makes text layer `id` an ordinary layer, its pixels kept, as one undo step.
     pub fn rasterize_layer(&self, id: u64) -> bool {
-        self.change("rasterize", |d| d.rasterize(LayerId(id)).then_some(())).is_some()
+        self.change(crate::message!("rasterize"), |d| d.rasterize(LayerId(id)).then_some(())).is_some()
     }
 }
 

@@ -505,97 +505,115 @@ impl Entry {
 /// The list, by group ("{command}" in a drag's keys: the platform's command key).
 const SHORTCUTS: &[(&str, &[Entry])] = &[
     (
-        "Edit",
+        crate::message!("Edit"),
         &[
-            entry(&[command("z")], "Undo"),
-            entry(&[(true, true, false, "z")], "Redo").not_mac(&[command("y")]),
-            entry(&[command("c")], "Copy the layer"),
-            entry(&[command("x")], "Cut the layer"),
-            entry(&[command("v")], "Paste"),
-            entry(&[command("a")], "Copy the canvas"),
-            entry(&[alone("j"), command("j")], "Duplicate the layer"),
-            entry(&[command("delete"), command("backspace")], "Clear the layer"),
-            entry(&[alone("d"), command("d")], "Deselect"),
+            entry(&[command("z")], crate::message!("Undo")),
+            entry(&[(true, true, false, "z")], crate::message!("Redo")).not_mac(&[command("y")]),
+            entry(&[command("c")], crate::message!("Copy the layer")),
+            entry(&[command("x")], crate::message!("Cut the layer")),
+            entry(&[command("v")], crate::message!("Paste")),
+            entry(&[command("a")], crate::message!("Copy the canvas")),
+            entry(&[alone("j"), command("j")], crate::message!("Duplicate the layer")),
+            entry(&[command("delete"), command("backspace")], crate::message!("Clear the layer")),
+            entry(&[alone("d"), command("d")], crate::message!("Deselect")),
         ],
     ),
     (
-        "Tools",
+        crate::message!("Tools"),
         &[
-            entry(&[alone("b")], "Paint"),
-            entry(&[alone("e")], "Erase"),
-            entry(&[alone("m")], "Eyedropper: the next touch picks a colour"),
+            entry(&[alone("b")], crate::message!("Paint")),
+            entry(&[alone("e")], crate::message!("Erase")),
+            entry(&[alone("m")], crate::message!("Eyedropper: the next touch picks a colour")),
             // held by itself, as the apps take it: never a shortcut's key, and no plugin's to rebind
-            entry(&[alone(MODIFY_KEY)], "The modify button □, as long as it is held").fixed(),
-            entry(&[alone("s")], "Selection"),
-            entry(&[alone("v")], "Transform"),
-            entry(&[alone("u"), command("u")], "Hue, Saturation, Brightness"),
-            entry(&[command("b")], "Color Balance"),
-            entry(&[command(";")], "Perspective guide on or off"),
-            entry(&[alone("x")], "Swap the colours"),
-            entry(&[alone("left"), alone("right"), alone("up"), alone("down")], "Transforming: move it a pixel").each(
-                &[
-                    "Transforming: move it left",
-                    "Transforming: move it right",
-                    "Transforming: move it up",
-                    "Transforming: move it down",
-                ],
+            entry(&[alone(MODIFY_KEY)], crate::message!("The modify button □, as long as it is held")).fixed(),
+            entry(&[alone("s")], crate::message!("Selection")),
+            entry(&[alone("v")], crate::message!("Transform")),
+            entry(&[alone("u"), command("u")], crate::message!("Hue, Saturation, Brightness")),
+            entry(&[command("b")], crate::message!("Color Balance")),
+            entry(&[command(";")], crate::message!("Perspective guide on or off")),
+            entry(&[alone("x")], crate::message!("Swap the colours")),
+            entry(
+                &[alone("left"), alone("right"), alone("up"), alone("down")],
+                crate::message!("Transforming: move it a pixel"),
+            )
+            .each(&[
+                crate::message!("Transforming: move it left"),
+                crate::message!("Transforming: move it right"),
+                crate::message!("Transforming: move it up"),
+                crate::message!("Transforming: move it down"),
+            ]),
+        ],
+    ),
+    (
+        crate::message!("Panels"),
+        &[
+            entry(&[alone("c")], crate::message!("Colours")),
+            entry(&[alone("k"), command("k")], crate::message!("Actions")),
+            entry(&[alone("l")], crate::message!("Layers")),
+            entry(&[alone("space")], crate::message!("QuickMenu")),
+            entry(&[alone("0")], crate::message!("Hide or show the interface")),
+        ],
+    ),
+    (
+        crate::message!("Brush size"),
+        &[
+            entry(&[command("["), command("]")], crate::message!("Smaller or bigger by 1%"))
+                .each(&[crate::message!("Smaller by 1%"), crate::message!("Bigger by 1%")]),
+            entry(&[alone("["), alone("]")], crate::message!("By 5%"))
+                .each(&[crate::message!("Smaller by 5%"), crate::message!("Bigger by 5%")]),
+            entry(&[(false, true, false, "["), (false, true, false, "]")], crate::message!("By 10%"))
+                .each(&[crate::message!("Smaller by 10%"), crate::message!("Bigger by 10%")]),
+        ],
+    ),
+    (
+        crate::message!("View"),
+        &[
+            entry(&[command("g")], crate::message!("Grey view, to check values")),
+            desktop(&[command("="), command("-")], crate::message!("Zoom in or out"))
+                .each(&[crate::message!("Zoom in"), crate::message!("Zoom out")]),
+            desktop(&[command("0")], crate::message!("Fit the canvas")),
+            drag("{command}Space and drag", &[command("space")], crate::message!("Zoom")),
+            desktop(
+                &[alone("r"), (false, true, false, "r")],
+                crate::message!("Turn the canvas 15° (with Shift, back)"),
+            )
+            .fixed(),
+            drag(
+                crate::message!("R and drag"),
+                &[alone("r")],
+                crate::message!("Turn the canvas (with Shift, in 15° steps)"),
             ),
-        ],
-    ),
-    (
-        "Panels",
-        &[
-            entry(&[alone("c")], "Colours"),
-            entry(&[alone("k"), command("k")], "Actions"),
-            entry(&[alone("l")], "Layers"),
-            entry(&[alone("space")], "QuickMenu"),
-            entry(&[alone("0")], "Hide or show the interface"),
-        ],
-    ),
-    (
-        "Brush size",
-        &[
-            entry(&[command("["), command("]")], "Smaller or bigger by 1%").each(&["Smaller by 1%", "Bigger by 1%"]),
-            entry(&[alone("["), alone("]")], "By 5%").each(&["Smaller by 5%", "Bigger by 5%"]),
-            entry(&[(false, true, false, "["), (false, true, false, "]")], "By 10%")
-                .each(&["Smaller by 10%", "Bigger by 10%"]),
-        ],
-    ),
-    (
-        "View",
-        &[
-            entry(&[command("g")], "Grey view, to check values"),
-            desktop(&[command("="), command("-")], "Zoom in or out").each(&["Zoom in", "Zoom out"]),
-            desktop(&[command("0")], "Fit the canvas"),
-            drag("{command}Space and drag", &[command("space")], "Zoom"),
-            desktop(&[alone("r"), (false, true, false, "r")], "Turn the canvas 15° (with Shift, back)").fixed(),
-            drag("R and drag", &[alone("r")], "Turn the canvas (with Shift, in 15° steps)"),
-            desktop(&[alone("escape")], "Close what is open, or set the canvas upright").fixed(),
-            desktop(&[alone("f11")], "Full screen, or back to a window")
+            desktop(&[alone("escape")], crate::message!("Close what is open, or set the canvas upright")).fixed(),
+            desktop(&[alone("f11")], crate::message!("Full screen, or back to a window"))
                 .not_mac(&[(false, false, true, "enter")])
                 .fixed(),
             // the view's own moves, with keys only as a plugin gives them (off the desktop, its
             // zooming and fitting too)
-            view(&[alone("view:zoom-in"), alone("view:zoom-out")], "Zoom in or out")
-                .each(&["Zoom in", "Zoom out"])
+            view(&[alone("view:zoom-in"), alone("view:zoom-out")], crate::message!("Zoom in or out"))
+                .each(&[crate::message!("Zoom in"), crate::message!("Zoom out")])
                 .not_desktop(),
-            view(&[alone("view:fit")], "Fit the canvas").not_desktop(),
-            view(&[alone("view:turn:15"), alone("view:turn:-15")], "Turn the canvas a step")
-                .each(&["Turn the canvas a step", "Turn it back a step"]),
+            view(&[alone("view:fit")], crate::message!("Fit the canvas")).not_desktop(),
+            view(&[alone("view:turn:15"), alone("view:turn:-15")], crate::message!("Turn the canvas a step"))
+                .each(&[crate::message!("Turn the canvas a step"), crate::message!("Turn it back a step")]),
             view(
                 &[alone("view:pan-left"), alone("view:pan-right"), alone("view:pan-up"), alone("view:pan-down")],
-                "Pan",
+                crate::message!("Pan"),
             )
-            .each(&["Pan left", "Pan right", "Pan up", "Pan down"]),
+            .each(&[
+                crate::message!("Pan left"),
+                crate::message!("Pan right"),
+                crate::message!("Pan up"),
+                crate::message!("Pan down"),
+            ]),
         ],
     ),
     (
-        "Files",
+        crate::message!("Files"),
         &[
-            desktop(&[command("n")], "New canvas"),
-            desktop(&[command("o")], "Open or import"),
-            desktop(&[command("s")], "Save"),
-            desktop(&[(true, true, false, "s")], "Save as"),
+            desktop(&[command("n")], crate::message!("New canvas")),
+            desktop(&[command("o")], crate::message!("Open or import")),
+            desktop(&[command("s")], crate::message!("Save")),
+            desktop(&[(true, true, false, "s")], crate::message!("Save as")),
         ],
     ),
 ];
@@ -607,20 +625,20 @@ pub(crate) const MODIFY_KEY: &str = "alt";
 /// How `key` (a name as [`key_shortcut`] takes it) is written: a Mac's symbols if `mac`.
 fn key_label(key: &str, mac: bool) -> String {
     match (key, mac) {
-        (MODIFY_KEY, false) => "Alt".into(),
+        (MODIFY_KEY, false) => crate::tr("Alt").into(),
         (MODIFY_KEY, true) => "⌥".into(),
-        ("delete", false) => "Delete".into(),
+        ("delete", false) => crate::tr("Delete").into(),
         ("delete", true) => "⌦".into(),
-        ("backspace", false) => "Backspace".into(),
+        ("backspace", false) => crate::tr("Backspace").into(),
         ("backspace", true) => "⌫".into(),
-        ("escape", false) => "Esc".into(),
+        ("escape", false) => crate::tr("Esc").into(),
         ("escape", true) => "⎋".into(),
         ("left", _) => "←".into(),
         ("right", _) => "→".into(),
         ("up", _) => "↑".into(),
         ("down", _) => "↓".into(),
-        ("space", _) => "Space".into(),
-        ("enter", _) => "Enter".into(),
+        ("space", _) => crate::tr("Space").into(),
+        ("enter", _) => crate::tr("Enter").into(),
         ("=", _) => "+".into(),
         ("-", _) => "−".into(),
         ("plus", _) => "+".into(),
@@ -637,7 +655,7 @@ fn press_label(command: bool, shift: bool, alt: bool, key: &str, mac: bool) -> S
         s.push_str(&key);
         s
     } else {
-        let mods = [(command, "Ctrl"), (alt, "Alt"), (shift, "Shift")];
+        let mods = [(command, crate::tr("Ctrl")), (alt, crate::tr("Alt")), (shift, crate::tr("Shift"))];
         let mut parts: Vec<&str> = mods.iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
         parts.push(&key);
         parts.join("+")
@@ -674,7 +692,7 @@ pub(crate) fn shortcut_list_now(
                 .filter(|e| e.on(desktop))
                 .filter_map(|e| {
                     if e.presses.is_empty() {
-                        let keys = e.drag.replace("{command}", if mac { "⌘" } else { "Ctrl+" });
+                        let keys = e.drag.replace("{command}", if mac { "⌘" } else { crate::tr("Ctrl+") });
                         return Some(ShortcutRow { keys, combos: Vec::new(), does: e.does.into() });
                     }
                     let mut combos: Vec<KeyCombo> = Vec::new();
@@ -716,6 +734,8 @@ pub(crate) fn shortcuts_told(desktop: bool, mac: bool) -> String {
         for e in entries.iter().filter(|e| e.on(desktop)) {
             let mut line = |does: &str, presses: &[Press], fixed: bool| {
                 let presses: Vec<String> = presses.iter().map(|p| combo(p).text()).collect();
+                let heading = crate::tr(heading).replace(['\t', '\r', '\n'], " ");
+                let does = crate::tr(does).replace(['\t', '\r', '\n'], " ");
                 told.push_str(&format!("{heading}\t{does}\t{}\t{}\n", presses.join(" "), u8::from(fixed)));
             };
             let presses = e.presses(mac);

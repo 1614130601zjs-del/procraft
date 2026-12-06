@@ -614,11 +614,11 @@ fn read(folder: &Path, id: u64) -> Option<Picture> {
 fn write(folder: &Path, id: u64, pixels: &[u8]) {
     let packed = procraft_engine::applz4::encode(pixels);
     let written = std::fs::create_dir_all(folder)
-        .map_err(|e| crate::project::file_error("keeping a brush's big picture", e))
+        .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's big picture"), e))
         .and_then(|()| {
             crate::project::write_atomically(&file(folder, id), |p| {
                 crate::storage::write(p, &packed)
-                    .map_err(|e| crate::project::file_error("keeping a brush's big picture", e))
+                    .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's big picture"), e))
             })
         });
     if let Err(e) = written {

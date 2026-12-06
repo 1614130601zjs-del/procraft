@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use procraft_engine::palette::{self, Palette};
 
+use crate::{message, tr, trf};
+
 /// A palette as the panels show it: its name and its thirty swatches (empty slots none).
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct PaletteInfo {
@@ -60,7 +62,7 @@ impl Palettes {
 
     /// A new empty palette at the end.
     pub fn add(&self) {
-        self.change(|p, _| p.push(Palette::empty("Untitled Palette")));
+        self.change(|p, _| p.push(Palette::empty(tr("Untitled Palette"))));
     }
 
     /// Our example palettes back, those missing added at the end.
@@ -89,7 +91,7 @@ impl Palettes {
         self.change(|p, _| {
             let i = index as usize;
             if let Some(q) = p.get(i).cloned() {
-                p.insert(i + 1, Palette { name: format!("{} copy", q.name), ..q });
+                p.insert(i + 1, Palette { name: trf("{name} copy", &[("name", &q.name)]), ..q });
             }
         });
     }
@@ -168,7 +170,7 @@ impl Palettes {
         if colours.is_empty() {
             return false;
         }
-        self.change(|p, _| p.push(Palette::new("Palette from image", colours.into_iter().map(Some))));
+        self.change(|p, _| p.push(Palette::new(tr("Palette from image"), colours.into_iter().map(Some))));
         true
     }
 }
@@ -183,17 +185,17 @@ pub fn colour_name(rgb: u32) -> String {
     let saturation = if max > 0.0 { (max - min) / max } else { 0.0 };
     if saturation < 0.05 {
         let grey = if lightness > 0.98 {
-            "White"
+            message!("White")
         } else if lightness > 0.75 {
-            "Light Gray"
+            message!("Light Gray")
         } else if lightness > 0.35 {
-            "Gray"
+            message!("Gray")
         } else if lightness > 0.08 {
-            "Dark Gray"
+            message!("Dark Gray")
         } else {
-            "Black"
+            message!("Black")
         };
-        return grey.to_owned();
+        return tr(grey).to_owned();
     }
     // the hue in degrees, as a colour picker reads it
     let d = max - min;
@@ -206,32 +208,32 @@ pub fn colour_name(rgb: u32) -> String {
     };
     // each name up to the hue it ends at
     const NAMES: [(f32, &str); 18] = [
-        (8.0, "Red"),
-        (20.0, "Red Orange"),
-        (40.0, "Orange"),
-        (50.0, "Yellow Orange"),
-        (65.0, "Yellow"),
-        (80.0, "Yellow Green"),
-        (150.0, "Green"),
-        (170.0, "Green Cyan"),
-        (195.0, "Cyan"),
-        (220.0, "Sky Blue"),
-        (250.0, "Blue"),
-        (275.0, "Violet"),
-        (290.0, "Purple"),
-        (320.0, "Magenta"),
-        (325.0, "Magenta Pink"),
-        (342.0, "Pink"),
-        (352.0, "Pink Red"),
-        (361.0, "Red"),
+        (8.0, message!("Red")),
+        (20.0, message!("Red Orange")),
+        (40.0, message!("Orange")),
+        (50.0, message!("Yellow Orange")),
+        (65.0, message!("Yellow")),
+        (80.0, message!("Yellow Green")),
+        (150.0, message!("Green")),
+        (170.0, message!("Green Cyan")),
+        (195.0, message!("Cyan")),
+        (220.0, message!("Sky Blue")),
+        (250.0, message!("Blue")),
+        (275.0, message!("Violet")),
+        (290.0, message!("Purple")),
+        (320.0, message!("Magenta")),
+        (325.0, message!("Magenta Pink")),
+        (342.0, message!("Pink")),
+        (352.0, message!("Pink Red")),
+        (361.0, message!("Red")),
     ];
-    let name = NAMES.iter().find(|(end, _)| hue < *end).map_or("Red", |(_, n)| n);
+    let name = tr(NAMES.iter().find(|(end, _)| hue < *end).map_or("Red", |(_, n)| n));
     if saturation < 0.2 {
-        format!("Grayish {name}")
+        trf("Grayish {name}", &[("name", &name)])
     } else if lightness < 0.5 {
-        format!("Dark {name}")
+        trf("Dark {name}", &[("name", &name)])
     } else if lightness > 0.8 {
-        format!("Light {name}")
+        trf("Light {name}", &[("name", &name)])
     } else {
         name.to_owned()
     }

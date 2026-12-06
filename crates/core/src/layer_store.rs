@@ -42,7 +42,8 @@ pub(crate) fn encode(
     out.extend_from_slice(&u32::try_from(planes.len()).unwrap_or(u32::MAX).to_le_bytes());
     for plane in planes {
         let png = crate::project::png_of(width, height, plane)?;
-        let len = u32::try_from(png.len()).map_err(|e| crate::project::file_error("saving a layer's store", e))?;
+        let len = u32::try_from(png.len())
+            .map_err(|e| crate::project::file_error(crate::message!("saving a layer's store"), e))?;
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&png);
     }

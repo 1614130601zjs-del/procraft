@@ -423,10 +423,11 @@ fn keep_in(brushes: &Path, folder: PathBuf, key: u64, png: &[u8]) {
         listed.folder.clone()
     };
     let written = std::fs::create_dir_all(&folder)
-        .map_err(|e| crate::project::file_error("keeping a brush's preview", e))
+        .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's preview"), e))
         .and_then(|()| {
             crate::project::write_atomically(&file_in(&folder, key), |p| {
-                crate::storage::write(p, png).map_err(|e| crate::project::file_error("keeping a brush's preview", e))
+                crate::storage::write(p, png)
+                    .map_err(|e| crate::project::file_error(crate::message!("keeping a brush's preview"), e))
             })
         });
     match written {

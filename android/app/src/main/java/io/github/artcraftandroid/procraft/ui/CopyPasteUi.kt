@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -53,17 +54,17 @@ fun BoxScope.CopyPastePanel(vm: CanvasViewModel) {
                 .pointerInput(Unit) { detectTapGestures { } },
         ) {
             Box(Modifier.align(Alignment.TopCenter).padding(top = 5.dp).size(40.dp, 4.dp).clip(CircleShape).background(Color(0xFF7C7C7C)))
-            Text("Copy & Paste", color = PanelTitleInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.offset(x = 18.dp, y = 12.dp))
+            Text(tr("Copy & Paste"), color = PanelTitleInk, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.offset(x = 18.dp, y = 12.dp))
             Box(Modifier.offset(x = 453.dp, y = 6.dp).size(40.dp).clip(CircleShape).background(CloseFill).clickable { vm.copyPasteOpen = false }, contentAlignment = Alignment.Center) {
-                Icon(PcIcons.Cross, contentDescription = "Close", tint = ButtonInk, modifier = Modifier.size(18.dp))
+                Icon(PcIcons.Cross, contentDescription = tr("Close"), tint = ButtonInk, modifier = Modifier.size(18.dp))
             }
             Row(Modifier.offset(y = 48.dp)) {
-                PanelButton(PcIcons.CopyCut, "Cut") { act(vm::cutLayer) }
-                PanelButton(PcIcons.CopyOne, "Copy") { act(vm::copyLayer) }
-                PanelButton(PcIcons.CopyAll, "Copy All") { act(vm::copyCanvas) }
-                PanelButton(PcIcons.CopyDuplicate, "Duplicate") { act(vm::duplicateCurrent) }
-                PanelButton(PcIcons.CutPaste, "Cut & Paste") { act(vm::cutAndPaste) }
-                PanelButton(PcIcons.PasteDown, "Paste", enabled = vm.canPaste) { act(vm::paste) }
+                PanelButton(PcIcons.CopyCut, tr("Cut")) { act(vm::cutLayer) }
+                PanelButton(PcIcons.CopyOne, tr("Copy")) { act(vm::copyLayer) }
+                PanelButton(PcIcons.CopyAll, tr("Copy All")) { act(vm::copyCanvas) }
+                PanelButton(PcIcons.CopyDuplicate, tr("Duplicate")) { act(vm::duplicateCurrent) }
+                PanelButton(PcIcons.CutPaste, tr("Cut & Paste")) { act(vm::cutAndPaste) }
+                PanelButton(PcIcons.PasteDown, tr("Paste"), enabled = vm.canPaste) { act(vm::paste) }
             }
         }
     }

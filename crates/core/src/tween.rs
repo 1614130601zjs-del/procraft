@@ -57,7 +57,7 @@ impl CanvasSession {
         let n = animation::frames(&st.doc).len();
         st.doc.rename(made, &format!("Frame {n}"));
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step("in-between");
+            canvas.name_next_step(crate::message!("in-between"));
             canvas.write_layer_parts_and_document(vec![(made, within, part)], before);
         }
         st.revision += 1;

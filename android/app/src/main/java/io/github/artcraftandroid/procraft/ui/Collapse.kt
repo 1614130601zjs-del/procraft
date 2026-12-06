@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -78,7 +79,7 @@ private fun DrawScope.chevron(edge: WindowEdge, size: Float, ink: Color) {
 @Composable
 internal fun FloatingCollapse(modifier: Modifier, edge: WindowEdge, onCollapse: () -> Unit) {
     Box(
-        modifier.size(40.dp).semantics { contentDescription = "Collapse" }.clickable(onClick = onCollapse).drawBehind {
+        modifier.size(40.dp).semantics { contentDescription = tr("Collapse") }.clickable(onClick = onCollapse).drawBehind {
             drawCircle(Color.White.copy(alpha = 0.15f), 8.5.dp.toPx())
             chevron(edge, 7.dp.toPx(), Color.Black.copy(alpha = 0.3f))
         },
@@ -111,7 +112,7 @@ internal fun CollapseControls(vm: CanvasViewModel) {
                 if (at != null && place != null) {
                     Box(
                         Modifier.at(at, px).clip(CircleShape).background(Pc.Bar).keepsItsTouches()
-                            .semantics { contentDescription = "Collapse" }
+                            .semantics { contentDescription = tr("Collapse") }
                             .clickable { vm.collapseBar(bar, true) }
                             .drawBehind { chevron(place.edge, size.width * 0.4f, Pc.BarGlyph) },
                     )
@@ -139,7 +140,7 @@ private fun CollapsedTab(collapse: EdgeCollapse, px: Float, onTap: () -> Unit, o
     Box(
         Modifier.at(r, px).graphicsLayer { alpha = shown.value }.clip(RoundedCornerShape(50))
             .background(Pc.Bar)
-            .semantics { contentDescription = "Collapsed" }
+            .semantics { contentDescription = tr("Collapsed") }
             .pointerInput(Unit) { detectTapGestures { tap() } }
             .pointerInput(Unit) {
                 var total = Offset.Zero

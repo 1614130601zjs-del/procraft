@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -81,19 +82,19 @@ fun BoxScope.TouchCompanion(vm: CanvasViewModel) {
                 Box(Modifier.size(40.dp, 5.dp).clip(CircleShape).background(CompanionGrab))
             }
             Row(Modifier.padding(start = 8.dp)) {
-                CompanionButton(PcIcons.Undo, "Undo", false, 30.dp) { vm.undo() }
+                CompanionButton(PcIcons.Undo, tr("Undo"), false, 30.dp) { vm.undo() }
                 Spacer(Modifier.width(CompanionButtonGap))
-                CompanionButton(PcIcons.Redo, "Redo", false, 30.dp) { vm.redo() }
+                CompanionButton(PcIcons.Redo, tr("Redo"), false, 30.dp) { vm.redo() }
                 Spacer(Modifier.width(CompanionButtonGap))
-                CompanionButton(PcIcons.Zoom, "Zoom", vm.companionMode == CanvasViewModel.CompanionMode.ZOOM, 22.dp) {
+                CompanionButton(PcIcons.Zoom, tr("Zoom"), vm.companionMode == CanvasViewModel.CompanionMode.ZOOM, 22.dp) {
                     vm.toggleCompanionMode(CanvasViewModel.CompanionMode.ZOOM)
                 }
                 Spacer(Modifier.width(CompanionButtonGap))
-                CompanionButton(PcIcons.MoveCanvas, "Move", vm.companionMode == CanvasViewModel.CompanionMode.MOVE, 22.dp) {
+                CompanionButton(PcIcons.MoveCanvas, tr("Move"), vm.companionMode == CanvasViewModel.CompanionMode.MOVE, 22.dp) {
                     vm.toggleCompanionMode(CanvasViewModel.CompanionMode.MOVE)
                 }
                 Spacer(Modifier.width(CompanionButtonGap))
-                CompanionButton(PcIcons.FitCanvas, "Fit Canvas", false, 22.dp) { vm.settleToFit() }
+                CompanionButton(PcIcons.FitCanvas, tr("Fit Canvas"), false, 22.dp) { vm.settleToFit() }
             }
         }
     }

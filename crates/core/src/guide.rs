@@ -417,7 +417,11 @@ impl CanvasSession {
             let before = st.doc.clone();
             st.doc.set_assisted(owner, assisted);
             if let Some(canvas) = st.canvas.as_mut() {
-                canvas.name_next_step(if assisted { "Drawing Assist on" } else { "Drawing Assist off" });
+                canvas.name_next_step(if assisted {
+                    crate::message!("Drawing Assist on")
+                } else {
+                    crate::message!("Drawing Assist off")
+                });
                 canvas.record_document(before);
             }
         }

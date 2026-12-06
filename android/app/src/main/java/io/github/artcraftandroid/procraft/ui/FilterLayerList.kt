@@ -1,5 +1,6 @@
 package io.github.artcraftandroid.procraft.ui
 
+import io.github.artcraftandroid.procraft.tr
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -69,8 +70,8 @@ internal fun FilterLayerList(filters: List<PluginLayerFilter>, onPick: (String) 
                     .pointerInput(Unit) { awaitEachGesture { awaitFirstDown(requireUnconsumed = false).consume() } },
             ) {
                 Row(Modifier.fillMaxWidth().padding(start = 19.dp, end = 19.dp, top = 30.dp).height(39.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Filter Layer", color = FiltersTitle, fontSize = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
-                    Text("Cancel", color = FiltersDim, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable(onClick = onClose))
+                    Text(tr("Filter Layer"), color = FiltersTitle, fontSize = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
+                    Text(tr("Cancel"), color = FiltersDim, fontSize = 17.sp, maxLines = 1, modifier = Modifier.clickable(onClick = onClose))
                 }
                 LazyColumn(
                     Modifier.fillMaxWidth().padding(start = 19.dp, end = 19.dp, top = 14.dp, bottom = 19.dp),

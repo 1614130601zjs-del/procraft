@@ -108,7 +108,10 @@ impl Shared {
         let dir = saving.folder().to_path_buf();
         let saved = !dir.as_os_str().is_empty() && dir.join("artwork.json").is_file();
         let fresh = if gpu.is_lost() {
-            Err(file_error("opening the artwork again", "the new graphics device was lost too"))
+            Err(file_error(
+                crate::message!("opening the artwork again"),
+                crate::tr("the new graphics device was lost too"),
+            ))
         } else if saved {
             CanvasSession::open(dir.to_string_lossy().into_owned())
         } else {
@@ -122,7 +125,7 @@ impl Shared {
                 let mut st = self.lock();
                 st.gpu = Some(gpu);
                 st.error = Some(e.to_string());
-                st.crop_edit.failure = Some(REOPEN_FAILED_SAID.to_owned());
+                st.crop_edit.failure = Some(crate::tr(REOPEN_FAILED_SAID).to_owned());
                 st.needs_frame = true;
                 return Err(e);
             }
@@ -196,21 +199,32 @@ impl CanvasSession {
 }
 
 /// What is told when the artwork couldn't be opened again after its device was lost.
-const REOPEN_FAILED_SAID: &str = "The graphics stopped working, and the artwork couldn't be opened again. \
-It is kept as it was last saved: go back to the gallery and open it again.";
+const REOPEN_FAILED_SAID: &str = crate::message!(
+    "The graphics stopped working, and the artwork couldn't be opened again. \
+It is kept as it was last saved: go back to the gallery and open it again."
+);
 
 /// What is told once the artwork is opened again after its device was lost: from its folder
 /// `dir`, saved there how long ago; never saved (none).
 fn reopened_said(dir: Option<&Path>) -> String {
     match dir {
-        Some(dir) => format!(
-            "The graphics stopped working and were started again. The artwork is back as it was last saved{}; \
-             changes made after that couldn't be kept.",
-            saved_ago(dir).map(|ago| format!(", {ago}")).unwrap_or_default()
-        ),
-        None => "The graphics stopped working and were started again. The artwork hadn't been saved yet, so its \
-                 layers start again empty."
+        Some(dir) => match saved_ago(dir) {
+            Some(ago) => crate::trf(
+                "The graphics stopped working and were started again. The artwork is back as it was last saved, {0}; \
+                 changes made after that couldn't be kept.",
+                &[("0", &ago)],
+            ),
+            None => crate::tr(
+                "The graphics stopped working and were started again. The artwork is back as it was last saved; \
+                 changes made after that couldn't be kept.",
+            )
             .to_owned(),
+        },
+        None => crate::tr(
+            "The graphics stopped working and were started again. The artwork hadn't been saved yet, so its \
+                 layers start again empty.",
+        )
+        .to_owned(),
     }
 }
 
@@ -218,12 +232,20 @@ fn reopened_said(dir: Option<&Path>) -> String {
 /// there how long ago; never saved (none).
 fn left_lost_said(dir: Option<&Path>) -> String {
     match dir {
-        Some(dir) => format!(
-            "The graphics stopped working, so the latest changes couldn't be saved. The artwork is kept as it was \
-             last saved{}.",
-            saved_ago(dir).map(|ago| format!(", {ago}")).unwrap_or_default()
-        ),
-        None => "The graphics stopped working before this artwork was first saved, so it couldn't be kept.".to_owned(),
+        Some(dir) => match saved_ago(dir) {
+            Some(ago) => crate::trf(
+                "The graphics stopped working, so the latest changes couldn't be saved. The artwork is kept as it was \
+                 last saved, {0}.",
+                &[("0", &ago)],
+            ),
+            None => crate::tr(
+                "The graphics stopped working, so the latest changes couldn't be saved. The artwork is kept as it was \
+                 last saved.",
+            )
+            .to_owned(),
+        },
+        None => crate::tr("The graphics stopped working before this artwork was first saved, so it couldn't be kept.")
+            .to_owned(),
     }
 }
 
@@ -238,12 +260,12 @@ fn saved_ago(dir: &Path) -> Option<String> {
 /// `seconds` ago, in words.
 fn ago(seconds: u64) -> String {
     match seconds {
-        0..=1 => "a moment ago".to_owned(),
-        2..=59 => format!("{seconds} seconds ago"),
-        60..=119 => "a minute ago".to_owned(),
-        120..=3599 => format!("{} minutes ago", seconds / 60),
-        3600..=7199 => "an hour ago".to_owned(),
-        _ => format!("{} hours ago", seconds / 3600),
+        0..=1 => crate::tr("a moment ago").to_owned(),
+        2..=59 => crate::trf("{0} seconds ago", &[("0", &seconds.to_string())]),
+        60..=119 => crate::tr("a minute ago").to_owned(),
+        120..=3599 => crate::trf("{0} minutes ago", &[("0", &(seconds / 60).to_string())]),
+        3600..=7199 => crate::tr("an hour ago").to_owned(),
+        _ => crate::trf("{0} hours ago", &[("0", &(seconds / 3600).to_string())]),
     }
 }
 
