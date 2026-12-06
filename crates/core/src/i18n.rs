@@ -6,6 +6,8 @@ use std::sync::{
 
 mod simplified_chinese;
 
+type Messages = [(&'static str, &'static str)];
+
 static LANGUAGE: LazyLock<RwLock<HashMap<&'static str, &'static str>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 static SIMPLIFIED_CHINESE: AtomicBool = AtomicBool::new(false);
@@ -20,7 +22,10 @@ fn is_simplified_chinese(tag: &str) -> bool {
     matches!(
         tag.as_str(),
         "zh" | "zh-cn" | "zh-sg" | "zh-my" | "zh-hans"
-    ) || tag.starts_with("zh-hans-")
+    ) || tag.starts_with("zh-cn-")
+        || tag.starts_with("zh-sg-")
+        || tag.starts_with("zh-my-")
+        || tag.starts_with("zh-hans-")
 }
 
 #[uniffi::export]
