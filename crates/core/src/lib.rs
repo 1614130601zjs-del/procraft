@@ -1920,10 +1920,10 @@ fn close_stroke(
 ) {
     // what undo calls it
     canvas.name_next_step(match canvas.stroke_tool() {
-        Some(StrokeTool::Erase) => "Erase stroke",
-        Some(StrokeTool::Smudge) => "Smudge stroke",
+        Some(StrokeTool::Erase) => crate::message!("Erase stroke"),
+        Some(StrokeTool::Smudge) => crate::message!("Smudge stroke"),
         _ if canvas.is_pencil() => FILTER_STROKE,
-        _ => "Paint stroke",
+        _ => crate::message!("Paint stroke"),
     });
     lay_stroke(canvas, builder, second, guide);
 }
@@ -4673,7 +4673,7 @@ impl CanvasSession {
             _ => None,
         };
         if let Some(canvas) = st.canvas.as_mut() {
-            canvas.name_next_step("clear layer");
+            canvas.name_next_step(crate::message!("clear layer"));
             match painted {
                 Some(painted) => canvas.clear_layer_within(current, painted),
                 None => canvas.clear_layer(current),
